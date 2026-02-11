@@ -83,6 +83,20 @@ class AccountDeviceServiceTests(unittest.TestCase):
         self.assertEqual(updated["trust_state"], "lost")
         self.assertEqual(updated["key_state"], "revoked")
 
+    def test_server_chat_membership(self) -> None:
+        server = self.service.create_server(self.user_id, "My Server")
+        channel = self.service.create_channel(self.user_id, server["server_id"], "general")
+        msg = self.service.send_channel_message(self.user_id, channel["channel_id"], "hello")
+        self.assertEqual(msg["content"], "hello")
+
+        messages = self.service.list_channel_messages(self.user_id, channel["channel_id"])
+        self.assertEqual(len(messages), 1)
+
+        user2 = self.service.register_password("other@example.com", "VeryStrongPass123!")
+        self.service.verify_email(user2)
+        with self.assertRaises(ValueError):
+            self.service.list_channel_messages(user2, channel["channel_id"])
+
 
 class AccountDeviceApiTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -115,13 +129,12 @@ class AccountDeviceApiTests(unittest.TestCase):
             parsed = decoded
         return statuses[0], parsed
 
-
     def test_ui_root_page_served(self) -> None:
         status, body = self._request("GET", "/")
         self.assertEqual(status, "200 OK")
-        self.assertIn("VenCord Auth Skeleton", body)
+        self.assertIn("VenCord Local Skeleton", body)
 
-    def test_api_happy_path(self) -> None:
+    def test_api_happy_path_with_server_chat(self) -> None:
         status, data = self._request(
             "POST", "/v1/auth/register/password", {"email": "api@example.com", "password": "VeryStrongPass123!"}
         )
@@ -150,9 +163,27 @@ class AccountDeviceApiTests(unittest.TestCase):
         )
         self.assertIn("device_id", enrolled)
 
-        status, listed = self._request("GET", "/v1/devices", query={"user_id": user_id})
+        status, server = self._request("POST", "/v1/servers", {"user_id": user_id, "name": "Api Server"})
+        self.assertEqual(status, "201 Created")
+
+        status, channel = self._request(
+            "POST", "/v1/channels", {"user_id": user_id, "server_id": server["server_id"], "name": "general"}
+        )
+        self.assertEqual(status, "201 Created")
+
+        status, message = self._request(
+            "POST",
+            "/v1/messages",
+            {"user_id": user_id, "channel_id": channel["channel_id"], "content": "hello from api"},
+        )
+        self.assertEqual(status, "201 Created")
+        self.assertEqual(message["content"], "hello from api")
+
+        status, listed = self._request(
+            "GET", "/v1/messages", query={"user_id": user_id, "channel_id": channel["channel_id"]}
+        )
         self.assertEqual(status, "200 OK")
-        self.assertEqual(len(listed["devices"]), 1)
+        self.assertEqual(len(listed["messages"]), 1)
 
 
 class AccountDeviceServerBootstrapTests(unittest.TestCase):

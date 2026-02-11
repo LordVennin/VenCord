@@ -653,3 +653,8 @@ The implementation covers:
 > Note: the signature verifier remains intentionally development-only (`HmacDevelopmentSignatureVerifier`). Production builds must replace it with real asymmetric signature verification (for example Ed25519/WebAuthn assertions) and hardened key-directory integration.
 
 For local manual testing, see `docs/protocol/account-device-local-setup.md`.
+
+
+### Follow-on implementation note
+
+The local skeleton now also includes basic server/chat endpoints (`/v1/servers`, `/v1/channels`, `/v1/messages`) to support early integration testing after login.

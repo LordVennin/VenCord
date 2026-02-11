@@ -101,3 +101,32 @@ curl -sS -X POST http://127.0.0.1:8080/v1/devices/lost \
 - This is a development skeleton; signatures currently use `HmacDevelopmentSignatureVerifier`.
 - Replace with asymmetric verification (for example Ed25519/WebAuthn assertions) before production.
 - `POST /v1/auth/verify-email` is a dev helper, not a production email verification flow.
+
+
+## 10) Create a server
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/servers   -H 'Content-Type: application/json'   -d '{"user_id":"REPLACE_USER_ID","name":"My Test Server"}'
+```
+
+Copy `server_id` from the response.
+
+## 11) Create a channel
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/channels   -H 'Content-Type: application/json'   -d '{"user_id":"REPLACE_USER_ID","server_id":"REPLACE_SERVER_ID","name":"general"}'
+```
+
+Copy `channel_id` from the response.
+
+## 12) Send a server message
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/messages   -H 'Content-Type: application/json'   -d '{"user_id":"REPLACE_USER_ID","channel_id":"REPLACE_CHANNEL_ID","content":"Hello from skeleton chat"}'
+```
+
+## 13) List server messages
+
+```bash
+curl -sS "http://127.0.0.1:8080/v1/messages?user_id=REPLACE_USER_ID&channel_id=REPLACE_CHANNEL_ID"
+```

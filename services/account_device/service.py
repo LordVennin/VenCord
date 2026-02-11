@@ -13,7 +13,6 @@ from urllib.parse import parse_qs
 
 
 TrustState = Literal["active", "pending_verification", "revoked", "lost", "compromised"]
-TokenState = Literal["active", "rotated", "revoked", "expired"]
 
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -35,12 +34,7 @@ class SignatureVerifier:
 
 
 class HmacDevelopmentSignatureVerifier(SignatureVerifier):
-    """
-    Development verifier only.
-
-    Uses HMAC-SHA256(public_key:nonce, secret). In production, replace with
-    asymmetric signature verification (e.g. Ed25519/WebAuthn assertions).
-    """
+    """Development verifier only; replace with asymmetric verification in production."""
 
     def __init__(self, secret: str) -> None:
         self.secret = secret.encode()
@@ -102,6 +96,39 @@ class SQLiteAccountDeviceStore:
               last_seen_at TEXT NOT NULL,
               FOREIGN KEY(user_id) REFERENCES accounts(user_id)
             );
+            CREATE TABLE IF NOT EXISTS servers (
+              server_id TEXT PRIMARY KEY,
+              owner_user_id TEXT NOT NULL,
+              name TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY(owner_user_id) REFERENCES accounts(user_id)
+            );
+            CREATE TABLE IF NOT EXISTS server_members (
+              server_id TEXT NOT NULL,
+              user_id TEXT NOT NULL,
+              joined_at TEXT NOT NULL,
+              PRIMARY KEY(server_id, user_id),
+              FOREIGN KEY(server_id) REFERENCES servers(server_id),
+              FOREIGN KEY(user_id) REFERENCES accounts(user_id)
+            );
+            CREATE TABLE IF NOT EXISTS channels (
+              channel_id TEXT PRIMARY KEY,
+              server_id TEXT NOT NULL,
+              name TEXT NOT NULL,
+              created_by TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY(server_id) REFERENCES servers(server_id),
+              FOREIGN KEY(created_by) REFERENCES accounts(user_id)
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+              message_id TEXT PRIMARY KEY,
+              channel_id TEXT NOT NULL,
+              sender_user_id TEXT NOT NULL,
+              content TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY(channel_id) REFERENCES channels(channel_id),
+              FOREIGN KEY(sender_user_id) REFERENCES accounts(user_id)
+            );
             """
         )
         self.conn.commit()
@@ -123,6 +150,18 @@ class AccountDeviceService:
     @staticmethod
     def _hash_password(password: str, salt: str) -> str:
         return hashlib.scrypt(password.encode(), salt=salt.encode(), n=2**14, r=8, p=1).hex()
+
+    def _require_user(self, user_id: str) -> None:
+        row = self.store.conn.execute("SELECT 1 FROM accounts WHERE user_id=?", (user_id,)).fetchone()
+        if not row:
+            raise ValueError("unknown user")
+
+    def _require_server_member(self, server_id: str, user_id: str) -> None:
+        row = self.store.conn.execute(
+            "SELECT 1 FROM server_members WHERE server_id=? AND user_id=?", (server_id, user_id)
+        ).fetchone()
+        if not row:
+            raise ValueError("user not a server member")
 
     def register_password(self, email: str, password: str) -> str:
         if not EMAIL_REGEX.match(email):
@@ -269,9 +308,7 @@ class AccountDeviceService:
         payload_nonce: str,
         signature: str,
     ) -> dict[str, Any]:
-        exists = self.store.conn.execute("SELECT 1 FROM accounts WHERE user_id=?", (user_id,)).fetchone()
-        if not exists:
-            raise ValueError("unknown user")
+        self._require_user(user_id)
         if not self.verifier.verify(device_public_key, payload_nonce, signature):
             raise ValueError("invalid device registration signature")
 
@@ -352,9 +389,122 @@ class AccountDeviceService:
         )
         self.store.conn.commit()
 
+    def create_server(self, owner_user_id: str, name: str) -> dict[str, Any]:
+        self._require_user(owner_user_id)
+        if not name.strip():
+            raise ValueError("server name required")
+        server_id = f"srv_{secrets.token_hex(6)}"
+        now = _utc_now().isoformat()
+        self.store.conn.execute(
+            "INSERT INTO servers(server_id,owner_user_id,name,created_at) VALUES(?,?,?,?)",
+            (server_id, owner_user_id, name.strip(), now),
+        )
+        self.store.conn.execute(
+            "INSERT INTO server_members(server_id,user_id,joined_at) VALUES(?,?,?)",
+            (server_id, owner_user_id, now),
+        )
+        self.store.conn.commit()
+        return {"server_id": server_id, "owner_user_id": owner_user_id, "name": name.strip(), "created_at": now}
+
+    def join_server(self, user_id: str, server_id: str) -> None:
+        self._require_user(user_id)
+        exists = self.store.conn.execute("SELECT 1 FROM servers WHERE server_id=?", (server_id,)).fetchone()
+        if not exists:
+            raise ValueError("server not found")
+        self.store.conn.execute(
+            "INSERT OR IGNORE INTO server_members(server_id,user_id,joined_at) VALUES(?,?,?)",
+            (server_id, user_id, _utc_now().isoformat()),
+        )
+        self.store.conn.commit()
+
+    def list_user_servers(self, user_id: str) -> list[dict[str, Any]]:
+        rows = self.store.conn.execute(
+            """
+            SELECT s.server_id, s.name, s.owner_user_id, s.created_at
+            FROM servers s
+            INNER JOIN server_members sm ON sm.server_id = s.server_id
+            WHERE sm.user_id=?
+            ORDER BY s.created_at ASC
+            """,
+            (user_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def create_channel(self, user_id: str, server_id: str, name: str) -> dict[str, Any]:
+        self._require_server_member(server_id, user_id)
+        if not name.strip():
+            raise ValueError("channel name required")
+        channel_id = f"chn_{secrets.token_hex(6)}"
+        now = _utc_now().isoformat()
+        self.store.conn.execute(
+            "INSERT INTO channels(channel_id,server_id,name,created_by,created_at) VALUES(?,?,?,?,?)",
+            (channel_id, server_id, name.strip(), user_id, now),
+        )
+        self.store.conn.commit()
+        return {
+            "channel_id": channel_id,
+            "server_id": server_id,
+            "name": name.strip(),
+            "created_by": user_id,
+            "created_at": now,
+        }
+
+    def list_server_channels(self, user_id: str, server_id: str) -> list[dict[str, Any]]:
+        self._require_server_member(server_id, user_id)
+        rows = self.store.conn.execute(
+            "SELECT channel_id, server_id, name, created_by, created_at FROM channels WHERE server_id=? ORDER BY created_at ASC",
+            (server_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def send_channel_message(self, user_id: str, channel_id: str, content: str) -> dict[str, Any]:
+        channel = self.store.conn.execute(
+            "SELECT server_id FROM channels WHERE channel_id=?", (channel_id,)
+        ).fetchone()
+        if not channel:
+            raise ValueError("channel not found")
+        self._require_server_member(channel["server_id"], user_id)
+        if not content.strip():
+            raise ValueError("message content required")
+
+        message_id = f"msg_{secrets.token_hex(8)}"
+        now = _utc_now().isoformat()
+        self.store.conn.execute(
+            "INSERT INTO messages(message_id,channel_id,sender_user_id,content,created_at) VALUES(?,?,?,?,?)",
+            (message_id, channel_id, user_id, content, now),
+        )
+        self.store.conn.commit()
+        return {
+            "message_id": message_id,
+            "channel_id": channel_id,
+            "sender_user_id": user_id,
+            "content": content,
+            "created_at": now,
+        }
+
+    def list_channel_messages(self, user_id: str, channel_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        channel = self.store.conn.execute(
+            "SELECT server_id FROM channels WHERE channel_id=?", (channel_id,)
+        ).fetchone()
+        if not channel:
+            raise ValueError("channel not found")
+        self._require_server_member(channel["server_id"], user_id)
+        safe_limit = max(1, min(limit, 200))
+        rows = self.store.conn.execute(
+            """
+            SELECT message_id, channel_id, sender_user_id, content, created_at
+            FROM messages
+            WHERE channel_id=?
+            ORDER BY created_at ASC
+            LIMIT ?
+            """,
+            (channel_id, safe_limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
 
 class AccountDeviceApi:
-    """Minimal WSGI app exposing Task 1 endpoints."""
+    """Minimal WSGI app exposing auth/device and basic server chat endpoints."""
 
     def __init__(self, service: AccountDeviceService):
         self.service = service
@@ -364,40 +514,41 @@ class AccountDeviceApi:
 <head>
   <meta charset=\"utf-8\" />
   <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
-  <title>VenCord Auth Skeleton</title>
+  <title>VenCord Skeleton</title>
   <style>
-    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 720px; padding: 0 1rem; background: #0e1117; color: #f3f4f6; }
+    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 860px; padding: 0 1rem; background: #0e1117; color: #f3f4f6; }
     .card { background: #171b22; border: 1px solid #30363d; border-radius: 12px; padding: 1rem; margin-bottom: 1rem; }
     h1,h2 { margin-top: 0; }
     label { display:block; margin:.5rem 0 .2rem; }
-    input { width:100%; padding:.55rem; border-radius:8px; border:1px solid #30363d; background:#0d1117; color:#f3f4f6; }
+    input, textarea { width:100%; padding:.55rem; border-radius:8px; border:1px solid #30363d; background:#0d1117; color:#f3f4f6; }
     button { margin-top:.8rem; padding:.55rem .9rem; border:none; border-radius:8px; background:#3b82f6; color:#fff; cursor:pointer; }
     pre { white-space: pre-wrap; word-break: break-word; background:#0d1117; border-radius:8px; padding:.8rem; border:1px solid #30363d; }
   </style>
 </head>
 <body>
-  <h1>VenCord Auth Skeleton</h1>
-  <p>Quick UI for register + verify + login against local API.</p>
+  <h1>VenCord Local Skeleton</h1>
 
   <div class=\"card\">
-    <h2>Create account</h2>
-    <label>Email</label><input id=\"reg-email\" type=\"email\" value=\"user@example.com\" />
-    <label>Password</label><input id=\"reg-password\" type=\"password\" value=\"VeryStrongPass123!\" />
+    <h2>Auth</h2>
+    <label>Email</label><input id=\"email\" type=\"email\" value=\"user@example.com\" />
+    <label>Password</label><input id=\"password\" type=\"password\" value=\"VeryStrongPass123!\" />
+    <label>User ID</label><input id=\"user-id\" />
     <button onclick=\"registerAccount()\">Register</button>
-  </div>
-
-  <div class=\"card\">
-    <h2>Verify email (dev helper)</h2>
-    <label>User ID</label><input id=\"verify-user-id\" />
-    <button onclick=\"verifyEmail()\">Verify</button>
-  </div>
-
-  <div class=\"card\">
-    <h2>Login</h2>
-    <label>Email</label><input id=\"login-email\" type=\"email\" value=\"user@example.com\" />
-    <label>Password</label><input id=\"login-password\" type=\"password\" value=\"VeryStrongPass123!\" />
-    <label>Device ID</label><input id=\"login-device-id\" value=\"dev_ui\" />
+    <button onclick=\"verifyEmail()\">Verify Email</button>
     <button onclick=\"login()\">Login</button>
+  </div>
+
+  <div class=\"card\">
+    <h2>Server Chat Skeleton</h2>
+    <label>Server name</label><input id=\"server-name\" value=\"My Test Server\" />
+    <button onclick=\"createServer()\">Create Server</button>
+    <label>Server ID</label><input id=\"server-id\" />
+    <label>Channel name</label><input id=\"channel-name\" value=\"general\" />
+    <button onclick=\"createChannel()\">Create Channel</button>
+    <label>Channel ID</label><input id=\"channel-id\" />
+    <label>Message</label><textarea id=\"message\">hello world</textarea>
+    <button onclick=\"sendMessage()\">Send Message</button>
+    <button onclick=\"listMessages()\">List Messages</button>
   </div>
 
   <h2>Response</h2>
@@ -407,39 +558,63 @@ class AccountDeviceApi:
     const out = document.getElementById('out');
     const pretty = (obj) => JSON.stringify(obj, null, 2);
 
-    async function post(path, body) {
-      const res = await fetch(path, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      });
+    async function request(method, path, body) {
+      const opts = { method, headers: { 'Content-Type': 'application/json' } };
+      if (body) opts.body = JSON.stringify(body);
+      const res = await fetch(path, opts);
       const data = await res.json();
       out.textContent = pretty({ status: res.status, body: data });
       return data;
     }
 
     async function registerAccount() {
-      const data = await post('/v1/auth/register/password', {
-        email: document.getElementById('reg-email').value,
-        password: document.getElementById('reg-password').value
+      const data = await request('POST', '/v1/auth/register/password', {
+        email: document.getElementById('email').value,
+        password: document.getElementById('password').value,
       });
-      if (data.user_id) {
-        document.getElementById('verify-user-id').value = data.user_id;
-      }
+      if (data.user_id) document.getElementById('user-id').value = data.user_id;
     }
 
     async function verifyEmail() {
-      await post('/v1/auth/verify-email', {
-        user_id: document.getElementById('verify-user-id').value
-      });
+      await request('POST', '/v1/auth/verify-email', { user_id: document.getElementById('user-id').value });
     }
 
     async function login() {
-      await post('/v1/auth/login/password', {
-        email: document.getElementById('login-email').value,
-        password: document.getElementById('login-password').value,
-        device_id: document.getElementById('login-device-id').value
+      await request('POST', '/v1/auth/login/password', {
+        email: document.getElementById('email').value,
+        password: document.getElementById('password').value,
       });
+    }
+
+    async function createServer() {
+      const data = await request('POST', '/v1/servers', {
+        user_id: document.getElementById('user-id').value,
+        name: document.getElementById('server-name').value,
+      });
+      if (data.server_id) document.getElementById('server-id').value = data.server_id;
+    }
+
+    async function createChannel() {
+      const data = await request('POST', '/v1/channels', {
+        user_id: document.getElementById('user-id').value,
+        server_id: document.getElementById('server-id').value,
+        name: document.getElementById('channel-name').value,
+      });
+      if (data.channel_id) document.getElementById('channel-id').value = data.channel_id;
+    }
+
+    async function sendMessage() {
+      await request('POST', '/v1/messages', {
+        user_id: document.getElementById('user-id').value,
+        channel_id: document.getElementById('channel-id').value,
+        content: document.getElementById('message').value,
+      });
+    }
+
+    async function listMessages() {
+      const userId = encodeURIComponent(document.getElementById('user-id').value);
+      const channelId = encodeURIComponent(document.getElementById('channel-id').value);
+      await request('GET', `/v1/messages?user_id=${userId}&channel_id=${channelId}`);
     }
   </script>
 </body>
@@ -517,6 +692,50 @@ class AccountDeviceApi:
                 body = self._read_json(environ)
                 self.service.mark_device_lost(body["user_id"], body["device_id"], body.get("revoke_all_sessions", False))
                 return self._json_response(start_response, "200 OK", {"status": "revoked"})
+
+            if method == "POST" and path == "/v1/servers":
+                body = self._read_json(environ)
+                created = self.service.create_server(body["user_id"], body["name"])
+                return self._json_response(start_response, "201 Created", created)
+
+            if method == "POST" and path == "/v1/servers/join":
+                body = self._read_json(environ)
+                self.service.join_server(body["user_id"], body["server_id"])
+                return self._json_response(start_response, "200 OK", {"status": "joined"})
+
+            if method == "GET" and path == "/v1/servers":
+                query = parse_qs(environ.get("QUERY_STRING", ""))
+                user_id = (query.get("user_id") or [""])[0]
+                return self._json_response(start_response, "200 OK", {"servers": self.service.list_user_servers(user_id)})
+
+            if method == "POST" and path == "/v1/channels":
+                body = self._read_json(environ)
+                created = self.service.create_channel(body["user_id"], body["server_id"], body["name"])
+                return self._json_response(start_response, "201 Created", created)
+
+            if method == "GET" and path == "/v1/channels":
+                query = parse_qs(environ.get("QUERY_STRING", ""))
+                user_id = (query.get("user_id") or [""])[0]
+                server_id = (query.get("server_id") or [""])[0]
+                return self._json_response(
+                    start_response, "200 OK", {"channels": self.service.list_server_channels(user_id, server_id)}
+                )
+
+            if method == "POST" and path == "/v1/messages":
+                body = self._read_json(environ)
+                msg = self.service.send_channel_message(body["user_id"], body["channel_id"], body["content"])
+                return self._json_response(start_response, "201 Created", msg)
+
+            if method == "GET" and path == "/v1/messages":
+                query = parse_qs(environ.get("QUERY_STRING", ""))
+                user_id = (query.get("user_id") or [""])[0]
+                channel_id = (query.get("channel_id") or [""])[0]
+                limit = int((query.get("limit") or ["50"])[0])
+                return self._json_response(
+                    start_response,
+                    "200 OK",
+                    {"messages": self.service.list_channel_messages(user_id, channel_id, limit=limit)},
+                )
 
             return self._json_response(
                 start_response,
