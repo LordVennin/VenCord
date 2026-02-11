@@ -1,0 +1,196 @@
+import hmac
+import hashlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from urllib.parse import urlencode
+
+from services.account_device.server import create_app
+from services.account_device.service import (
+    AccountDeviceApi,
+    AccountDeviceService,
+    HmacDevelopmentSignatureVerifier,
+    SQLiteAccountDeviceStore,
+)
+
+
+def _make_signature(secret: str, public_key: str, nonce: str) -> str:
+    payload = f"{public_key}:{nonce}".encode()
+    return hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+
+
+class AccountDeviceServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.secret = "test-secret"
+        self.db_file = tempfile.NamedTemporaryFile(delete=False)
+        self.db_file.close()
+        store = SQLiteAccountDeviceStore(self.db_file.name)
+        verifier = HmacDevelopmentSignatureVerifier(self.secret)
+        self.service = AccountDeviceService(store=store, verifier=verifier)
+        self.user_id = self.service.register_password("user@example.com", "VeryStrongPass123!")
+        self.service.verify_email(self.user_id)
+
+    def tearDown(self) -> None:
+        os.unlink(self.db_file.name)
+
+    def test_login_and_refresh_rotation(self) -> None:
+        session = self.service.login_password("user@example.com", "VeryStrongPass123!")
+        rotated = self.service.refresh_session(session["refresh_token"])
+        self.assertIn("access_token", rotated)
+        self.assertEqual(rotated["previous_refresh_state"], "rotated")
+
+    def test_refresh_reuse_revokes_sessions(self) -> None:
+        session = self.service.login_password("user@example.com", "VeryStrongPass123!")
+        old_refresh = session["refresh_token"]
+        self.service.refresh_session(old_refresh)
+
+        with self.assertRaises(ValueError):
+            self.service.refresh_session(old_refresh)
+
+        rows = self.service.store.conn.execute("SELECT revoked FROM sessions").fetchall()
+        self.assertTrue(all(row[0] == 1 for row in rows))
+
+    def test_persistence_across_service_restarts(self) -> None:
+        self.service.login_password("user@example.com", "VeryStrongPass123!", device_id="dev_persist")
+
+        restarted = AccountDeviceService(
+            store=SQLiteAccountDeviceStore(self.db_file.name),
+            verifier=HmacDevelopmentSignatureVerifier(self.secret),
+        )
+        session = restarted.login_password("user@example.com", "VeryStrongPass123!", device_id="dev_persist2")
+        self.assertEqual(session["user_id"], self.user_id)
+
+    def test_device_enrollment_and_lost(self) -> None:
+        signature = _make_signature(self.secret, "device-public-key-1", "nonce-1")
+        device = self.service.enroll_device(
+            user_id=self.user_id,
+            display_name="MacBook",
+            platform="macos",
+            app_version="0.1.0",
+            device_public_key="device-public-key-1",
+            payload_nonce="nonce-1",
+            signature=signature,
+        )
+
+        devices = self.service.list_devices(self.user_id, current_device_id=device["device_id"])
+        self.assertEqual(len(devices), 1)
+        self.assertTrue(devices[0]["is_current_device"])
+
+        self.service.mark_device_lost(self.user_id, device["device_id"])
+        updated = self.service.list_devices(self.user_id)[0]
+        self.assertEqual(updated["trust_state"], "lost")
+        self.assertEqual(updated["key_state"], "revoked")
+
+    def test_server_chat_membership(self) -> None:
+        server = self.service.create_server(self.user_id, "My Server")
+        channel = self.service.create_channel(self.user_id, server["server_id"], "general")
+        msg = self.service.send_channel_message(self.user_id, channel["channel_id"], "hello")
+        self.assertEqual(msg["content"], "hello")
+
+        messages = self.service.list_channel_messages(self.user_id, channel["channel_id"])
+        self.assertEqual(len(messages), 1)
+
+        user2 = self.service.register_password("other@example.com", "VeryStrongPass123!")
+        self.service.verify_email(user2)
+        with self.assertRaises(ValueError):
+            self.service.list_channel_messages(user2, channel["channel_id"])
+
+
+class AccountDeviceApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        secret = "api-secret"
+        service = AccountDeviceService(
+            store=SQLiteAccountDeviceStore(), verifier=HmacDevelopmentSignatureVerifier(secret)
+        )
+        self.secret = secret
+        self.api = AccountDeviceApi(service)
+
+    def _request(self, method: str, path: str, payload: dict | None = None, query: dict | None = None):
+        body = json.dumps(payload or {}).encode()
+        statuses = []
+
+        def start_response(status, headers):
+            statuses.append(status)
+
+        environ = {
+            "REQUEST_METHOD": method,
+            "PATH_INFO": path,
+            "QUERY_STRING": urlencode(query or {}),
+            "CONTENT_LENGTH": str(len(body)),
+            "wsgi.input": io.BytesIO(body),
+        }
+        resp = b"".join(self.api(environ, start_response))
+        decoded = resp.decode()
+        try:
+            parsed = json.loads(decoded)
+        except json.JSONDecodeError:
+            parsed = decoded
+        return statuses[0], parsed
+
+    def test_ui_root_page_served(self) -> None:
+        status, body = self._request("GET", "/")
+        self.assertEqual(status, "200 OK")
+        self.assertIn("VenCord Local Skeleton", body)
+
+    def test_api_happy_path_with_server_chat(self) -> None:
+        status, data = self._request(
+            "POST", "/v1/auth/register/password", {"email": "api@example.com", "password": "VeryStrongPass123!"}
+        )
+        self.assertEqual(status, "201 Created")
+        user_id = data["user_id"]
+
+        self._request("POST", "/v1/auth/verify-email", {"user_id": user_id})
+        _, login = self._request(
+            "POST", "/v1/auth/login/password", {"email": "api@example.com", "password": "VeryStrongPass123!"}
+        )
+        self.assertIn("refresh_token", login)
+
+        signature = _make_signature(self.secret, "pub-api", "nonce-api")
+        _, enrolled = self._request(
+            "POST",
+            "/v1/devices/enroll",
+            {
+                "user_id": user_id,
+                "display_name": "API Device",
+                "platform": "linux",
+                "app_version": "0.1.0",
+                "device_public_key": "pub-api",
+                "payload_nonce": "nonce-api",
+                "signature": signature,
+            },
+        )
+        self.assertIn("device_id", enrolled)
+
+        status, server = self._request("POST", "/v1/servers", {"user_id": user_id, "name": "Api Server"})
+        self.assertEqual(status, "201 Created")
+
+        status, channel = self._request(
+            "POST", "/v1/channels", {"user_id": user_id, "server_id": server["server_id"], "name": "general"}
+        )
+        self.assertEqual(status, "201 Created")
+
+        status, message = self._request(
+            "POST",
+            "/v1/messages",
+            {"user_id": user_id, "channel_id": channel["channel_id"], "content": "hello from api"},
+        )
+        self.assertEqual(status, "201 Created")
+        self.assertEqual(message["content"], "hello from api")
+
+        status, listed = self._request(
+            "GET", "/v1/messages", query={"user_id": user_id, "channel_id": channel["channel_id"]}
+        )
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(len(listed["messages"]), 1)
+
+
+class AccountDeviceServerBootstrapTests(unittest.TestCase):
+    def test_create_app_bootstrap(self) -> None:
+        app = create_app(db_path=":memory:", dev_hmac_secret="bootstrap-secret")
+        self.assertIsInstance(app, AccountDeviceApi)
+
+
+if __name__ == "__main__":
+    unittest.main()
