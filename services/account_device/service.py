@@ -129,6 +129,32 @@ class SQLiteAccountDeviceStore:
               FOREIGN KEY(channel_id) REFERENCES channels(channel_id),
               FOREIGN KEY(sender_user_id) REFERENCES accounts(user_id)
             );
+            CREATE TABLE IF NOT EXISTS dm_conversations (
+              dm_id TEXT PRIMARY KEY,
+              created_by TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY(created_by) REFERENCES accounts(user_id)
+            );
+            CREATE TABLE IF NOT EXISTS dm_members (
+              dm_id TEXT NOT NULL,
+              user_id TEXT NOT NULL,
+              joined_at TEXT NOT NULL,
+              PRIMARY KEY(dm_id, user_id),
+              FOREIGN KEY(dm_id) REFERENCES dm_conversations(dm_id),
+              FOREIGN KEY(user_id) REFERENCES accounts(user_id)
+            );
+            CREATE TABLE IF NOT EXISTS dm_messages (
+              dm_message_id TEXT PRIMARY KEY,
+              dm_id TEXT NOT NULL,
+              sender_user_id TEXT NOT NULL,
+              ciphertext TEXT NOT NULL,
+              nonce TEXT NOT NULL,
+              aad TEXT,
+              key_ref TEXT,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY(dm_id) REFERENCES dm_conversations(dm_id),
+              FOREIGN KEY(sender_user_id) REFERENCES accounts(user_id)
+            );
             """
         )
         self.conn.commit()
@@ -162,6 +188,11 @@ class AccountDeviceService:
         ).fetchone()
         if not row:
             raise ValueError("user not a server member")
+
+    def _require_dm_member(self, dm_id: str, user_id: str) -> None:
+        row = self.store.conn.execute("SELECT 1 FROM dm_members WHERE dm_id=? AND user_id=?", (dm_id, user_id)).fetchone()
+        if not row:
+            raise ValueError("user not a dm member")
 
     def register_password(self, email: str, password: str) -> str:
         if not EMAIL_REGEX.match(email):
@@ -502,9 +533,104 @@ class AccountDeviceService:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def create_dm_conversation(self, user_id: str, peer_user_id: str) -> dict[str, Any]:
+        self._require_user(user_id)
+        self._require_user(peer_user_id)
+        if user_id == peer_user_id:
+            raise ValueError("peer must be different user")
+
+        existing = self.store.conn.execute(
+            """
+            SELECT dm_id FROM dm_members WHERE user_id=?
+            INTERSECT
+            SELECT dm_id FROM dm_members WHERE user_id=?
+            """,
+            (user_id, peer_user_id),
+        ).fetchone()
+        if existing:
+            dm_id = existing["dm_id"]
+            row = self.store.conn.execute("SELECT created_by, created_at FROM dm_conversations WHERE dm_id=?", (dm_id,)).fetchone()
+            return {"dm_id": dm_id, "created_by": row["created_by"], "created_at": row["created_at"]}
+
+        dm_id = f"dm_{secrets.token_hex(6)}"
+        now = _utc_now().isoformat()
+        self.store.conn.execute(
+            "INSERT INTO dm_conversations(dm_id,created_by,created_at) VALUES(?,?,?)",
+            (dm_id, user_id, now),
+        )
+        self.store.conn.execute(
+            "INSERT INTO dm_members(dm_id,user_id,joined_at) VALUES(?,?,?)",
+            (dm_id, user_id, now),
+        )
+        self.store.conn.execute(
+            "INSERT INTO dm_members(dm_id,user_id,joined_at) VALUES(?,?,?)",
+            (dm_id, peer_user_id, now),
+        )
+        self.store.conn.commit()
+        return {"dm_id": dm_id, "created_by": user_id, "created_at": now}
+
+    def list_dm_conversations(self, user_id: str) -> list[dict[str, Any]]:
+        self._require_user(user_id)
+        rows = self.store.conn.execute(
+            """
+            SELECT dc.dm_id, dc.created_by, dc.created_at
+            FROM dm_conversations dc
+            INNER JOIN dm_members dm ON dm.dm_id = dc.dm_id
+            WHERE dm.user_id=?
+            ORDER BY dc.created_at ASC
+            """,
+            (user_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def send_dm_message(
+        self, user_id: str, dm_id: str, ciphertext: str, nonce: str, aad: Optional[str], key_ref: Optional[str]
+    ) -> dict[str, Any]:
+        self._require_dm_member(dm_id, user_id)
+        if not ciphertext.strip():
+            raise ValueError("ciphertext required")
+        if not nonce.strip():
+            raise ValueError("nonce required")
+
+        dm_message_id = f"dmm_{secrets.token_hex(8)}"
+        now = _utc_now().isoformat()
+        self.store.conn.execute(
+            """
+            INSERT INTO dm_messages(dm_message_id,dm_id,sender_user_id,ciphertext,nonce,aad,key_ref,created_at)
+            VALUES(?,?,?,?,?,?,?,?)
+            """,
+            (dm_message_id, dm_id, user_id, ciphertext, nonce, aad, key_ref, now),
+        )
+        self.store.conn.commit()
+        return {
+            "dm_message_id": dm_message_id,
+            "dm_id": dm_id,
+            "sender_user_id": user_id,
+            "ciphertext": ciphertext,
+            "nonce": nonce,
+            "aad": aad,
+            "key_ref": key_ref,
+            "created_at": now,
+        }
+
+    def list_dm_messages(self, user_id: str, dm_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        self._require_dm_member(dm_id, user_id)
+        safe_limit = max(1, min(limit, 200))
+        rows = self.store.conn.execute(
+            """
+            SELECT dm_message_id, dm_id, sender_user_id, ciphertext, nonce, aad, key_ref, created_at
+            FROM dm_messages
+            WHERE dm_id=?
+            ORDER BY created_at ASC
+            LIMIT ?
+            """,
+            (dm_id, safe_limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
 
 class AccountDeviceApi:
-    """Minimal WSGI app exposing auth/device and basic server chat endpoints."""
+    """Minimal WSGI app exposing auth/device, server chat, and encrypted-DM skeleton endpoints."""
 
     def __init__(self, service: AccountDeviceService):
         self.service = service
@@ -516,12 +642,12 @@ class AccountDeviceApi:
   <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
   <title>VenCord Skeleton</title>
   <style>
-    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 860px; padding: 0 1rem; background: #0e1117; color: #f3f4f6; }
+    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 960px; padding: 0 1rem; background: #0e1117; color: #f3f4f6; }
     .card { background: #171b22; border: 1px solid #30363d; border-radius: 12px; padding: 1rem; margin-bottom: 1rem; }
     h1,h2 { margin-top: 0; }
     label { display:block; margin:.5rem 0 .2rem; }
     input, textarea { width:100%; padding:.55rem; border-radius:8px; border:1px solid #30363d; background:#0d1117; color:#f3f4f6; }
-    button { margin-top:.8rem; padding:.55rem .9rem; border:none; border-radius:8px; background:#3b82f6; color:#fff; cursor:pointer; }
+    button { margin-top:.8rem; margin-right:.4rem; padding:.55rem .9rem; border:none; border-radius:8px; background:#3b82f6; color:#fff; cursor:pointer; }
     pre { white-space: pre-wrap; word-break: break-word; background:#0d1117; border-radius:8px; padding:.8rem; border:1px solid #30363d; }
   </style>
 </head>
@@ -551,6 +677,22 @@ class AccountDeviceApi:
     <button onclick=\"listMessages()\">List Messages</button>
   </div>
 
+  <div class=\"card\">
+    <h2>Encrypted DM Skeleton</h2>
+    <label>Peer user ID</label><input id=\"peer-user-id\" />
+    <button onclick=\"createDmConversation()\">Create/Open DM</button>
+    <label>DM ID</label><input id=\"dm-id\" />
+    <label>Local encrypt passphrase (demo only)</label><input id=\"dm-passphrase\" type=\"password\" value=\"demo-pass\" />
+    <label>Plaintext draft (local only)</label><textarea id=\"dm-plaintext\">hello encrypted dm</textarea>
+    <button onclick=\"encryptDraft()\">Encrypt Draft Locally</button>
+    <label>Ciphertext (base64)</label><textarea id=\"dm-ciphertext\"></textarea>
+    <label>Nonce (base64)</label><input id=\"dm-nonce\" />
+    <label>AAD</label><input id=\"dm-aad\" value=\"v1\" />
+    <label>Key Ref</label><input id=\"dm-key-ref\" value=\"local-demo-key\" />
+    <button onclick=\"sendDmMessage()\">Send Encrypted DM</button>
+    <button onclick=\"listDmMessages()\">List Encrypted DMs</button>
+  </div>
+
   <h2>Response</h2>
   <pre id=\"out\">No requests yet.</pre>
 
@@ -565,6 +707,33 @@ class AccountDeviceApi:
       const data = await res.json();
       out.textContent = pretty({ status: res.status, body: data });
       return data;
+    }
+
+    async function sha256Bytes(input) {
+      const data = new TextEncoder().encode(input);
+      const digest = await crypto.subtle.digest('SHA-256', data);
+      return new Uint8Array(digest);
+    }
+
+    function bytesToBase64(bytes) {
+      let binary = '';
+      bytes.forEach((b) => { binary += String.fromCharCode(b); });
+      return btoa(binary);
+    }
+
+    async function encryptDraft() {
+      const passphrase = document.getElementById('dm-passphrase').value;
+      const plaintext = document.getElementById('dm-plaintext').value;
+      const keyMaterial = await sha256Bytes(passphrase);
+      const key = await crypto.subtle.importKey('raw', keyMaterial, { name: 'AES-GCM' }, false, ['encrypt']);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const encrypted = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv },
+        key,
+        new TextEncoder().encode(plaintext)
+      );
+      document.getElementById('dm-ciphertext').value = bytesToBase64(new Uint8Array(encrypted));
+      document.getElementById('dm-nonce').value = bytesToBase64(iv);
     }
 
     async function registerAccount() {
@@ -615,6 +784,31 @@ class AccountDeviceApi:
       const userId = encodeURIComponent(document.getElementById('user-id').value);
       const channelId = encodeURIComponent(document.getElementById('channel-id').value);
       await request('GET', `/v1/messages?user_id=${userId}&channel_id=${channelId}`);
+    }
+
+    async function createDmConversation() {
+      const data = await request('POST', '/v1/dm/conversations', {
+        user_id: document.getElementById('user-id').value,
+        peer_user_id: document.getElementById('peer-user-id').value,
+      });
+      if (data.dm_id) document.getElementById('dm-id').value = data.dm_id;
+    }
+
+    async function sendDmMessage() {
+      await request('POST', '/v1/dm/messages', {
+        user_id: document.getElementById('user-id').value,
+        dm_id: document.getElementById('dm-id').value,
+        ciphertext: document.getElementById('dm-ciphertext').value,
+        nonce: document.getElementById('dm-nonce').value,
+        aad: document.getElementById('dm-aad').value,
+        key_ref: document.getElementById('dm-key-ref').value,
+      });
+    }
+
+    async function listDmMessages() {
+      const userId = encodeURIComponent(document.getElementById('user-id').value);
+      const dmId = encodeURIComponent(document.getElementById('dm-id').value);
+      await request('GET', `/v1/dm/messages?user_id=${userId}&dm_id=${dmId}`);
     }
   </script>
 </body>
@@ -735,6 +929,41 @@ class AccountDeviceApi:
                     start_response,
                     "200 OK",
                     {"messages": self.service.list_channel_messages(user_id, channel_id, limit=limit)},
+                )
+
+            if method == "POST" and path == "/v1/dm/conversations":
+                body = self._read_json(environ)
+                convo = self.service.create_dm_conversation(body["user_id"], body["peer_user_id"])
+                return self._json_response(start_response, "201 Created", convo)
+
+            if method == "GET" and path == "/v1/dm/conversations":
+                query = parse_qs(environ.get("QUERY_STRING", ""))
+                user_id = (query.get("user_id") or [""])[0]
+                return self._json_response(start_response, "200 OK", {"conversations": self.service.list_dm_conversations(user_id)})
+
+            if method == "POST" and path == "/v1/dm/messages":
+                body = self._read_json(environ)
+                if "content" in body:
+                    raise ValueError("plaintext content is not allowed for DM messages")
+                dm_msg = self.service.send_dm_message(
+                    user_id=body["user_id"],
+                    dm_id=body["dm_id"],
+                    ciphertext=body["ciphertext"],
+                    nonce=body["nonce"],
+                    aad=body.get("aad"),
+                    key_ref=body.get("key_ref"),
+                )
+                return self._json_response(start_response, "201 Created", dm_msg)
+
+            if method == "GET" and path == "/v1/dm/messages":
+                query = parse_qs(environ.get("QUERY_STRING", ""))
+                user_id = (query.get("user_id") or [""])[0]
+                dm_id = (query.get("dm_id") or [""])[0]
+                limit = int((query.get("limit") or ["50"])[0])
+                return self._json_response(
+                    start_response,
+                    "200 OK",
+                    {"messages": self.service.list_dm_messages(user_id, dm_id, limit=limit)},
                 )
 
             return self._json_response(

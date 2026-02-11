@@ -97,6 +97,25 @@ class AccountDeviceServiceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.service.list_channel_messages(user2, channel["channel_id"])
 
+    def test_encrypted_dm_flow(self) -> None:
+        peer = self.service.register_password("peer@example.com", "VeryStrongPass123!")
+        self.service.verify_email(peer)
+        dm = self.service.create_dm_conversation(self.user_id, peer)
+        sent = self.service.send_dm_message(
+            user_id=self.user_id,
+            dm_id=dm["dm_id"],
+            ciphertext="base64-ciphertext",
+            nonce="base64-nonce",
+            aad="v1",
+            key_ref="key-1",
+        )
+        self.assertEqual(sent["ciphertext"], "base64-ciphertext")
+
+        messages = self.service.list_dm_messages(peer, dm["dm_id"])
+        self.assertEqual(len(messages), 1)
+        self.assertIn("ciphertext", messages[0])
+        self.assertNotIn("content", messages[0])
+
 
 class AccountDeviceApiTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -132,7 +151,7 @@ class AccountDeviceApiTests(unittest.TestCase):
     def test_ui_root_page_served(self) -> None:
         status, body = self._request("GET", "/")
         self.assertEqual(status, "200 OK")
-        self.assertIn("VenCord Local Skeleton", body)
+        self.assertIn("Encrypted DM Skeleton", body)
 
     def test_api_happy_path_with_server_chat(self) -> None:
         status, data = self._request(
@@ -184,6 +203,35 @@ class AccountDeviceApiTests(unittest.TestCase):
         )
         self.assertEqual(status, "200 OK")
         self.assertEqual(len(listed["messages"]), 1)
+
+    def test_api_encrypted_dm_rejects_plaintext_field(self) -> None:
+        _, user = self._request(
+            "POST", "/v1/auth/register/password", {"email": "dm1@example.com", "password": "VeryStrongPass123!"}
+        )
+        _, peer = self._request(
+            "POST", "/v1/auth/register/password", {"email": "dm2@example.com", "password": "VeryStrongPass123!"}
+        )
+        self._request("POST", "/v1/auth/verify-email", {"user_id": user["user_id"]})
+        self._request("POST", "/v1/auth/verify-email", {"user_id": peer["user_id"]})
+        _, dm = self._request(
+            "POST",
+            "/v1/dm/conversations",
+            {"user_id": user["user_id"], "peer_user_id": peer["user_id"]},
+        )
+
+        status, body = self._request(
+            "POST",
+            "/v1/dm/messages",
+            {
+                "user_id": user["user_id"],
+                "dm_id": dm["dm_id"],
+                "content": "plaintext-not-allowed",
+                "ciphertext": "abc",
+                "nonce": "123",
+            },
+        )
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("plaintext content is not allowed", body["error"]["message"])
 
 
 class AccountDeviceServerBootstrapTests(unittest.TestCase):

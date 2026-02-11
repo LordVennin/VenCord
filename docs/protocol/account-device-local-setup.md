@@ -130,3 +130,33 @@ curl -sS -X POST http://127.0.0.1:8080/v1/messages   -H 'Content-Type: applicati
 ```bash
 curl -sS "http://127.0.0.1:8080/v1/messages?user_id=REPLACE_USER_ID&channel_id=REPLACE_CHANNEL_ID"
 ```
+
+
+## 14) Create/open DM conversation
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/dm/conversations   -H 'Content-Type: application/json'   -d '{"user_id":"REPLACE_USER_ID","peer_user_id":"REPLACE_PEER_USER_ID"}'
+```
+
+Copy `dm_id` from response.
+
+## 15) Send encrypted DM payload
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/dm/messages   -H 'Content-Type: application/json'   -d '{
+    "user_id":"REPLACE_USER_ID",
+    "dm_id":"REPLACE_DM_ID",
+    "ciphertext":"BASE64_CIPHERTEXT",
+    "nonce":"BASE64_NONCE",
+    "aad":"v1",
+    "key_ref":"demo-key-1"
+  }'
+```
+
+> The DM endpoint rejects plaintext `content` payloads by design.
+
+## 16) List encrypted DM payloads
+
+```bash
+curl -sS "http://127.0.0.1:8080/v1/dm/messages?user_id=REPLACE_USER_ID&dm_id=REPLACE_DM_ID"
+```
