@@ -644,8 +644,10 @@ The implementation covers:
 1. Email/password registration and verification,
 2. Login with session issuance,
 3. Refresh-token rotation with token-reuse compromise handling,
-4. Device enrollment with signed payload verification (development verifier),
+4. Device enrollment with signed payload verification (HMAC development verifier),
 5. Device listing with trust/key state fields,
-6. Device loss handling with session/token invalidation.
+6. Device loss handling with session/token invalidation,
+7. Minimal HTTP API handlers for `/v1/auth/*` and `/v1/devices/*` task surfaces,
+8. SQLite-backed persistence for accounts/sessions/tokens/devices.
 
-> Note: the signature verifier is intentionally development-only (`DevelopmentSignatureVerifier`). Production builds must replace it with real asymmetric signature verification (for example Ed25519/WebAuthn assertions) and hardened key-directory integration.
+> Note: the signature verifier remains intentionally development-only (`HmacDevelopmentSignatureVerifier`). Production builds must replace it with real asymmetric signature verification (for example Ed25519/WebAuthn assertions) and hardened key-directory integration.
