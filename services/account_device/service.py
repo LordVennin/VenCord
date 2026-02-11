@@ -1,0 +1,440 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import sqlite3
+from typing import Any, Callable, Literal, Optional
+
+
+TrustState = Literal["active", "pending_verification", "revoked", "lost", "compromised"]
+TokenState = Literal["active", "rotated", "revoked", "expired"]
+
+EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+@dataclass
+class Session:
+    session_id: str
+    user_id: str
+    device_id: str
+
+
+class SignatureVerifier:
+    def verify(self, public_key: str, payload_nonce: str, signature: str) -> bool:
+        raise NotImplementedError
+
+
+class HmacDevelopmentSignatureVerifier(SignatureVerifier):
+    """
+    Development verifier only.
+
+    Uses HMAC-SHA256(public_key:nonce, secret). In production, replace with
+    asymmetric signature verification (e.g. Ed25519/WebAuthn assertions).
+    """
+
+    def __init__(self, secret: str) -> None:
+        self.secret = secret.encode()
+
+    def verify(self, public_key: str, payload_nonce: str, signature: str) -> bool:
+        payload = f"{public_key}:{payload_nonce}".encode()
+        expected = hmac.new(self.secret, payload, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, signature)
+
+
+class SQLiteAccountDeviceStore:
+    def __init__(self, db_path: str = ":memory:") -> None:
+        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        cur = self.conn.cursor()
+        cur.executescript(
+            """
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS accounts (
+              user_id TEXT PRIMARY KEY,
+              email TEXT UNIQUE NOT NULL,
+              password_hash TEXT NOT NULL,
+              password_salt TEXT NOT NULL,
+              email_verified INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+              session_id TEXT PRIMARY KEY,
+              user_id TEXT NOT NULL,
+              device_id TEXT NOT NULL,
+              revoked INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY(user_id) REFERENCES accounts(user_id)
+            );
+            CREATE TABLE IF NOT EXISTS refresh_tokens (
+              token TEXT PRIMARY KEY,
+              token_id TEXT NOT NULL,
+              session_id TEXT NOT NULL,
+              user_id TEXT NOT NULL,
+              device_id TEXT NOT NULL,
+              expires_at TEXT NOT NULL,
+              state TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY(session_id) REFERENCES sessions(session_id),
+              FOREIGN KEY(user_id) REFERENCES accounts(user_id)
+            );
+            CREATE TABLE IF NOT EXISTS devices (
+              device_id TEXT PRIMARY KEY,
+              user_id TEXT NOT NULL,
+              display_name TEXT NOT NULL,
+              platform TEXT NOT NULL,
+              app_version TEXT NOT NULL,
+              device_public_key TEXT NOT NULL,
+              trust_state TEXT NOT NULL,
+              key_state TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              last_seen_at TEXT NOT NULL,
+              FOREIGN KEY(user_id) REFERENCES accounts(user_id)
+            );
+            """
+        )
+        self.conn.commit()
+
+
+class AccountDeviceService:
+    def __init__(
+        self,
+        store: Optional[SQLiteAccountDeviceStore] = None,
+        verifier: Optional[SignatureVerifier] = None,
+        access_ttl_minutes: int = 10,
+        refresh_ttl_days: int = 30,
+    ) -> None:
+        self.store = store or SQLiteAccountDeviceStore()
+        self.verifier = verifier or HmacDevelopmentSignatureVerifier("dev-secret")
+        self.access_ttl = timedelta(minutes=access_ttl_minutes)
+        self.refresh_ttl = timedelta(days=refresh_ttl_days)
+
+    @staticmethod
+    def _hash_password(password: str, salt: str) -> str:
+        return hashlib.scrypt(password.encode(), salt=salt.encode(), n=2**14, r=8, p=1).hex()
+
+    def register_password(self, email: str, password: str) -> str:
+        if not EMAIL_REGEX.match(email):
+            raise ValueError("invalid email")
+        if len(password) < 12:
+            raise ValueError("password too short")
+
+        user_id = f"usr_{secrets.token_hex(6)}"
+        salt = secrets.token_hex(16)
+        password_hash = self._hash_password(password, salt)
+
+        try:
+            self.store.conn.execute(
+                "INSERT INTO accounts(user_id,email,password_hash,password_salt,email_verified) VALUES(?,?,?,?,0)",
+                (user_id, email, password_hash, salt),
+            )
+            self.store.conn.commit()
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("account exists") from exc
+
+        return user_id
+
+    def verify_email(self, user_id: str) -> None:
+        updated = self.store.conn.execute(
+            "UPDATE accounts SET email_verified=1 WHERE user_id=?", (user_id,)
+        ).rowcount
+        self.store.conn.commit()
+        if updated == 0:
+            raise ValueError("unknown user")
+
+    def _get_account_by_email(self, email: str) -> Optional[sqlite3.Row]:
+        return self.store.conn.execute("SELECT * FROM accounts WHERE email=?", (email,)).fetchone()
+
+    def login_password(self, email: str, password: str, device_id: Optional[str] = None) -> dict[str, Any]:
+        account = self._get_account_by_email(email)
+        if not account:
+            raise ValueError("invalid credentials")
+        if account["email_verified"] == 0:
+            raise ValueError("email not verified")
+
+        expected = self._hash_password(password, account["password_salt"])
+        if not hmac.compare_digest(expected, account["password_hash"]):
+            raise ValueError("invalid credentials")
+
+        device_id = device_id or f"dev_{secrets.token_hex(6)}"
+        session = Session(
+            session_id=f"sess_{secrets.token_hex(8)}", user_id=account["user_id"], device_id=device_id
+        )
+        self.store.conn.execute(
+            "INSERT INTO sessions(session_id,user_id,device_id,revoked,created_at) VALUES(?,?,?,?,?)",
+            (session.session_id, session.user_id, session.device_id, 0, _utc_now().isoformat()),
+        )
+        self.store.conn.commit()
+
+        access = self._mint_access_token(session)
+        refresh = self._mint_refresh_token(session)
+        return {
+            "user_id": session.user_id,
+            "session_id": session.session_id,
+            "device_id": session.device_id,
+            "access_token": access,
+            "refresh_token": refresh,
+        }
+
+    def _mint_access_token(self, session: Session) -> dict[str, str]:
+        return {
+            "token": f"atk_{secrets.token_urlsafe(24)}",
+            "sub": session.user_id,
+            "sid": session.session_id,
+            "did": session.device_id,
+            "exp": (_utc_now() + self.access_ttl).isoformat(),
+        }
+
+    def _mint_refresh_token(self, session: Session) -> str:
+        token = f"rtk_{secrets.token_urlsafe(32)}"
+        self.store.conn.execute(
+            """
+            INSERT INTO refresh_tokens(token,token_id,session_id,user_id,device_id,expires_at,state,created_at)
+            VALUES(?,?,?,?,?,?,?,?)
+            """,
+            (
+                token,
+                f"rti_{secrets.token_hex(8)}",
+                session.session_id,
+                session.user_id,
+                session.device_id,
+                (_utc_now() + self.refresh_ttl).isoformat(),
+                "active",
+                _utc_now().isoformat(),
+            ),
+        )
+        self.store.conn.commit()
+        return token
+
+    def refresh_session(self, refresh_token: str) -> dict[str, Any]:
+        refresh = self.store.conn.execute(
+            "SELECT * FROM refresh_tokens WHERE token=?", (refresh_token,)
+        ).fetchone()
+        if not refresh:
+            raise ValueError("invalid refresh token")
+
+        if refresh["state"] == "rotated":
+            self.revoke_all_sessions_for_user(refresh["user_id"])
+            raise ValueError("refresh token reuse detected")
+
+        if refresh["state"] != "active":
+            raise ValueError("refresh token not active")
+
+        if datetime.fromisoformat(refresh["expires_at"]) <= _utc_now():
+            self.store.conn.execute(
+                "UPDATE refresh_tokens SET state='expired' WHERE token=?", (refresh_token,)
+            )
+            self.store.conn.commit()
+            raise ValueError("refresh token not active")
+
+        session = self.store.conn.execute(
+            "SELECT * FROM sessions WHERE session_id=?", (refresh["session_id"],)
+        ).fetchone()
+        if not session or session["revoked"] == 1:
+            raise ValueError("session revoked")
+
+        self.store.conn.execute("UPDATE refresh_tokens SET state='rotated' WHERE token=?", (refresh_token,))
+        self.store.conn.commit()
+
+        session_obj = Session(
+            session_id=session["session_id"], user_id=session["user_id"], device_id=session["device_id"]
+        )
+        new_refresh = self._mint_refresh_token(session_obj)
+        access = self._mint_access_token(session_obj)
+
+        return {
+            "access_token": access,
+            "refresh_token": new_refresh,
+            "previous_refresh_state": "rotated",
+        }
+
+    def enroll_device(
+        self,
+        user_id: str,
+        display_name: str,
+        platform: str,
+        app_version: str,
+        device_public_key: str,
+        payload_nonce: str,
+        signature: str,
+    ) -> dict[str, Any]:
+        exists = self.store.conn.execute("SELECT 1 FROM accounts WHERE user_id=?", (user_id,)).fetchone()
+        if not exists:
+            raise ValueError("unknown user")
+        if not self.verifier.verify(device_public_key, payload_nonce, signature):
+            raise ValueError("invalid device registration signature")
+
+        device_id = f"dev_{secrets.token_hex(6)}"
+        now = _utc_now().isoformat()
+        self.store.conn.execute(
+            """
+            INSERT INTO devices(device_id,user_id,display_name,platform,app_version,device_public_key,
+                                trust_state,key_state,created_at,last_seen_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                device_id,
+                user_id,
+                display_name,
+                platform,
+                app_version,
+                device_public_key,
+                "active",
+                "current",
+                now,
+                now,
+            ),
+        )
+        self.store.conn.commit()
+        return {
+            "device_id": device_id,
+            "user_id": user_id,
+            "display_name": display_name,
+            "platform": platform,
+            "app_version": app_version,
+            "trust_state": "active",
+            "key_state": "current",
+            "created_at": now,
+            "last_seen_at": now,
+        }
+
+    def list_devices(self, user_id: str, current_device_id: Optional[str] = None) -> list[dict[str, Any]]:
+        rows = self.store.conn.execute(
+            "SELECT * FROM devices WHERE user_id=? ORDER BY created_at ASC", (user_id,)
+        ).fetchall()
+        return [
+            {
+                "device_id": row["device_id"],
+                "display_name": row["display_name"],
+                "platform": row["platform"],
+                "created_at": row["created_at"],
+                "last_seen_at": row["last_seen_at"],
+                "trust_state": row["trust_state"],
+                "key_state": row["key_state"],
+                "is_current_device": row["device_id"] == current_device_id,
+            }
+            for row in rows
+        ]
+
+    def mark_device_lost(self, user_id: str, device_id: str, revoke_all_sessions: bool = False) -> None:
+        updated = self.store.conn.execute(
+            "UPDATE devices SET trust_state='lost', key_state='revoked' WHERE user_id=? AND device_id=?",
+            (user_id, device_id),
+        ).rowcount
+        if updated == 0:
+            self.store.conn.commit()
+            raise ValueError("device not found")
+
+        self.store.conn.execute("UPDATE sessions SET revoked=1 WHERE device_id=?", (device_id,))
+        self.store.conn.execute(
+            "UPDATE refresh_tokens SET state='revoked' WHERE device_id=? AND state='active'", (device_id,)
+        )
+        self.store.conn.commit()
+
+        if revoke_all_sessions:
+            self.revoke_all_sessions_for_user(user_id)
+
+    def revoke_all_sessions_for_user(self, user_id: str) -> None:
+        self.store.conn.execute("UPDATE sessions SET revoked=1 WHERE user_id=?", (user_id,))
+        self.store.conn.execute(
+            "UPDATE refresh_tokens SET state='revoked' WHERE user_id=? AND state='active'", (user_id,)
+        )
+        self.store.conn.commit()
+
+
+class AccountDeviceApi:
+    """Minimal WSGI app exposing Task 1 endpoints."""
+
+    def __init__(self, service: AccountDeviceService):
+        self.service = service
+
+    @staticmethod
+    def _json_response(start_response: Callable[..., Any], status: str, body: dict[str, Any]) -> list[bytes]:
+        payload = json.dumps(body).encode()
+        start_response(status, [("Content-Type", "application/json"), ("Content-Length", str(len(payload)))])
+        return [payload]
+
+    @staticmethod
+    def _read_json(environ: dict[str, Any]) -> dict[str, Any]:
+        length = int(environ.get("CONTENT_LENGTH") or "0")
+        raw = environ["wsgi.input"].read(length) if length else b"{}"
+        return json.loads(raw.decode() or "{}")
+
+    def __call__(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
+        method = environ.get("REQUEST_METHOD", "GET")
+        path = environ.get("PATH_INFO", "")
+
+        try:
+            if method == "POST" and path == "/v1/auth/register/password":
+                body = self._read_json(environ)
+                user_id = self.service.register_password(body["email"], body["password"])
+                return self._json_response(
+                    start_response, "201 Created", {"user_id": user_id, "status": "pending_email_verification"}
+                )
+
+            if method == "POST" and path == "/v1/auth/verify-email":
+                body = self._read_json(environ)
+                self.service.verify_email(body["user_id"])
+                return self._json_response(start_response, "200 OK", {"status": "verified"})
+
+            if method == "POST" and path == "/v1/auth/login/password":
+                body = self._read_json(environ)
+                result = self.service.login_password(body["email"], body["password"], body.get("device_id"))
+                return self._json_response(start_response, "200 OK", result)
+
+            if method == "POST" and path == "/v1/auth/token/refresh":
+                body = self._read_json(environ)
+                result = self.service.refresh_session(body["refresh_token"])
+                return self._json_response(start_response, "200 OK", result)
+
+            if method == "POST" and path == "/v1/devices/enroll":
+                body = self._read_json(environ)
+                result = self.service.enroll_device(
+                    body["user_id"],
+                    body["display_name"],
+                    body["platform"],
+                    body["app_version"],
+                    body["device_public_key"],
+                    body["payload_nonce"],
+                    body["signature"],
+                )
+                return self._json_response(start_response, "200 OK", result)
+
+            if method == "GET" and path == "/v1/devices":
+                user_id = environ.get("QUERY_STRING", "").split("user_id=")[-1].split("&")[0]
+                current = environ.get("QUERY_STRING", "").split("current_device_id=")[-1].split("&")[0]
+                current = current if current != environ.get("QUERY_STRING", "") else None
+                return self._json_response(start_response, "200 OK", {"devices": self.service.list_devices(user_id, current)})
+
+            if method == "POST" and path == "/v1/devices/lost":
+                body = self._read_json(environ)
+                self.service.mark_device_lost(body["user_id"], body["device_id"], body.get("revoke_all_sessions", False))
+                return self._json_response(start_response, "200 OK", {"status": "revoked"})
+
+            return self._json_response(
+                start_response,
+                "404 Not Found",
+                {"error": {"code": "NOT_FOUND", "message": "endpoint not found", "retryable": False}},
+            )
+        except (ValueError, KeyError) as exc:
+            return self._json_response(
+                start_response,
+                "400 Bad Request",
+                {
+                    "error": {
+                        "code": "BAD_REQUEST",
+                        "message": str(exc),
+                        "retryable": False,
+                    }
+                },
+            )
