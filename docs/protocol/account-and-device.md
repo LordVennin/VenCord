@@ -1,0 +1,633 @@
+# Account and Device Protocol
+
+## Purpose and scope
+This document specifies account authentication and device lifecycle behavior for:
+
+- account registration and login (email/password or passkey),
+- token issuance and refresh/invalidation,
+- device enrollment and signed device-key publication,
+- device trust-state retrieval,
+- device removal/loss handling,
+- required API surfaces in the API gateway and key directory service,
+- baseline security controls and audit events.
+
+This specification is normative for the **Client**, **API gateway**, and **Key directory service** trust boundaries and must be implemented consistently with the constraints defined in `docs/security/architecture.md` sections **Trust Boundaries** and **Key Lifecycle**.
+
+## Normative constraints from security architecture
+
+The following constraints are mandatory:
+
+1. The **Client**, **API gateway**, and **Key directory service** are separate security principals; all cross-boundary calls must be authenticated, authorized, and logged.
+2. Private keys remain on client devices; only public keys and key metadata are published to the key directory service.
+3. Each device has a distinct device key bound to the user identity.
+4. New devices require authenticated enrollment and key publication.
+5. Device removal/loss must revoke the corresponding device key and invalidate sessions.
+6. Revoked keys must be refused for new sessions by clients.
+
+## Roles and identifiers
+
+- `user_id` (string): immutable account identifier.
+- `device_id` (string): immutable server-issued identifier for a client device.
+- `device_key` (public key): long-lived signing key for a device.
+- `identity_key` (public key): account identity key material used by client cryptographic policy.
+- `session_id` (string): identifier for an authenticated session bound to one device.
+- `refresh_token_id` (string): server-side handle for refresh token state.
+
+## Authentication methods
+
+Two primary factors are supported:
+
+1. **Email + password**
+2. **Passkey** (WebAuthn/FIDO2 resident/discoverable credentials)
+
+Either method may be combined with MFA policy hooks (see Security controls).
+
+## Token model
+
+The API gateway issues the following tokens after successful authentication:
+
+- **Access token** (JWT or opaque reference token)
+  - short-lived (recommended: 5–15 minutes),
+  - audience restricted to gateway-protected APIs,
+  - includes `sub=user_id`, `sid=session_id`, `did=device_id`, auth method, and assurance level claims.
+- **Refresh token** (opaque, high-entropy)
+  - long-lived (recommended: 30–90 days, policy controlled),
+  - rotation-on-use required,
+  - stored server-side with status (`active`, `rotated`, `revoked`, `expired`),
+  - bound to `session_id` and `device_id`.
+
+### Refresh behavior
+
+1. Client sends refresh token to API gateway.
+2. Gateway verifies token is active, unexpired, and bound to current session/device context.
+3. Gateway issues new access token and new refresh token (rotation).
+4. Gateway marks prior refresh token as `rotated` and unusable.
+5. Reuse of an already-rotated refresh token is treated as token theft signal:
+   - revoke all active refresh tokens for the same session or user (policy based),
+   - invalidate corresponding sessions,
+   - emit high-severity audit event.
+
+### Invalidation behavior
+
+Sessions/tokens must be invalidated when any of the following occurs:
+
+- explicit sign-out from a device,
+- account password reset or passkey reset policy event,
+- detected credential compromise,
+- device removal/loss flow,
+- administrator or automated risk action.
+
+Invalidation semantics:
+
+- access tokens become unusable at verification time via session denylist/version check,
+- refresh tokens are revoked immediately in token store,
+- forced reauthentication is required.
+
+## Flow 1: Account registration
+
+### 1A. Email/password registration
+
+1. Client submits email, password, and optional profile bootstrap data to API gateway.
+2. Gateway enforces input policy (format, password strength, breached-password checks) and rate limits.
+3. Gateway creates pending account and sends email verification challenge.
+4. Client confirms challenge.
+5. Gateway activates account and returns registration completion status (optionally with bootstrap auth if policy allows).
+
+Password handling requirements:
+
+- Passwords must be salted and hashed with an adaptive KDF (Argon2id preferred; scrypt/bcrypt acceptable by policy).
+- Raw passwords must never be logged or persisted.
+
+### 1B. Passkey registration
+
+1. Client requests passkey registration options from API gateway.
+2. Gateway creates WebAuthn `PublicKeyCredentialCreationOptions` challenge.
+3. Client completes authenticator ceremony locally.
+4. Client submits attestation result to gateway.
+5. Gateway verifies challenge, origin/rpId, and attestation policy; stores credential public key and metadata.
+6. Gateway activates account/passkey method and returns completion status.
+
+## Flow 2: Login and session issuance
+
+### 2A. Email/password login
+
+1. Client submits email and password.
+2. Gateway validates credentials and applies brute-force/risk checks.
+3. If required by policy, gateway issues MFA challenge.
+4. On success, gateway creates `session_id` bound to `device_id` context (new or existing).
+5. Gateway returns access + refresh tokens.
+
+### 2B. Passkey login
+
+1. Client requests passkey authentication options.
+2. Gateway issues WebAuthn `PublicKeyCredentialRequestOptions` challenge.
+3. Client signs challenge with authenticator.
+4. Client submits assertion.
+5. Gateway validates challenge, origin/rpId, signature counter/risk signals.
+6. Gateway creates session and returns access + refresh tokens.
+
+## Flow 3: Device enrollment with signed device key registration
+
+This flow is required when a new device is introduced.
+
+1. Client authenticates the user via registration/login flow and obtains a valid session.
+2. Client generates device keypair locally using platform cryptographic APIs.
+3. Client constructs `device_registration_payload` containing:
+   - `user_id`,
+   - device metadata (`display_name`, platform type, app version),
+   - `device_key` (public),
+   - optional `identity_key` reference or linkage metadata,
+   - timestamp and nonce.
+4. Client signs payload with proof of possession:
+   - primary: signature by the **new device private key** over payload,
+   - optional cross-signature by an already-trusted existing device key (if available),
+   - optional user-presence assertion from passkey ceremony for high-assurance enrollment.
+5. Client submits payload/signatures to API gateway.
+6. Gateway validates session, policy checks, anti-replay, and signature correctness.
+7. Gateway forwards key publication request (authenticated service-to-service) to key directory service.
+8. Key directory service stores device public key record with trust metadata and status `active` (or `pending_verification` by policy).
+9. Gateway returns `device_id`, trust state, and enrollment result to client.
+
+Enrollment must be logged in audit systems at both gateway and key directory service boundaries.
+
+## Flow 4: Device list and trust-state retrieval
+
+A signed-in client can retrieve all devices bound to the account.
+
+Returned per-device fields:
+
+- `device_id`
+- `display_name`
+- `platform`
+- `created_at`, `last_seen_at`
+- `trust_state` (`active`, `pending_verification`, `revoked`, `lost`, `compromised`)
+- `key_state` (`current`, `rotating`, `revoked`)
+- `is_current_device` boolean
+- optional `risk_flags` array
+
+Data sources:
+
+- session/device metadata from API gateway account/session store,
+- key/trust status from key directory service.
+
+## Flow 5: Device removal/loss and forced invalidation
+
+1. User (or admin/risk engine) initiates remove/lost action for `device_id`.
+2. Gateway requires strong reauthentication for destructive action (policy: recent auth/MFA/passkey assertion).
+3. Gateway marks device as `lost` or `revoked` in account/device store.
+4. Gateway requests key directory service to revoke associated device key(s).
+5. Key directory service marks key records revoked and timestamps revocation reason.
+6. Gateway invalidates all sessions and refresh tokens bound to target device.
+7. If compromise is suspected, gateway may invalidate all account sessions.
+8. Gateway emits audit events and returns operation result.
+
+Client behavior requirement:
+
+- Clients must refuse revoked device keys for new secure sessions and trigger re-verification/rekey workflows.
+
+## Required API endpoints
+
+The following endpoints are minimum required surfaces. Paths are illustrative but normative in behavior.
+
+### API gateway endpoints
+
+#### `POST /v1/auth/register/password`
+Create account with email/password.
+
+Request:
+
+```json
+{
+  "email": "user@example.com",
+  "password": "string",
+  "profile": {
+    "display_name": "User"
+  }
+}
+```
+
+Response `201`:
+
+```json
+{
+  "user_id": "usr_123",
+  "status": "pending_email_verification"
+}
+```
+
+#### `POST /v1/auth/register/passkey/options`
+Start passkey registration ceremony.
+
+Request:
+
+```json
+{
+  "email": "user@example.com"
+}
+```
+
+Response `200`:
+
+```json
+{
+  "challenge": "base64url",
+  "rp": { "id": "example.com", "name": "Example" },
+  "user": { "id": "base64url-user-handle", "name": "user@example.com" },
+  "pubKeyCredParams": [{ "type": "public-key", "alg": -7 }],
+  "timeout": 60000
+}
+```
+
+#### `POST /v1/auth/register/passkey/verify`
+Finalize passkey registration.
+
+Request:
+
+```json
+{
+  "email": "user@example.com",
+  "credential": {
+    "id": "credential-id",
+    "rawId": "base64url",
+    "response": {
+      "clientDataJSON": "base64url",
+      "attestationObject": "base64url"
+    },
+    "type": "public-key"
+  }
+}
+```
+
+Response `201`:
+
+```json
+{
+  "user_id": "usr_123",
+  "status": "active"
+}
+```
+
+#### `POST /v1/auth/login/password`
+Authenticate with email/password.
+
+Request:
+
+```json
+{
+  "email": "user@example.com",
+  "password": "string",
+  "device_context": {
+    "device_name": "Alice Laptop",
+    "platform": "desktop"
+  }
+}
+```
+
+Response `200`:
+
+```json
+{
+  "access_token": "...",
+  "expires_in": 900,
+  "refresh_token": "...",
+  "session_id": "ses_123",
+  "mfa_required": false
+}
+```
+
+#### `POST /v1/auth/login/passkey/options`
+Start passkey login challenge.
+
+Request:
+
+```json
+{
+  "email": "user@example.com"
+}
+```
+
+Response `200`:
+
+```json
+{
+  "challenge": "base64url",
+  "rpId": "example.com",
+  "allowCredentials": [{ "id": "credential-id", "type": "public-key" }],
+  "timeout": 60000
+}
+```
+
+#### `POST /v1/auth/login/passkey/verify`
+Finalize passkey login.
+
+Request:
+
+```json
+{
+  "email": "user@example.com",
+  "credential": {
+    "id": "credential-id",
+    "rawId": "base64url",
+    "response": {
+      "clientDataJSON": "base64url",
+      "authenticatorData": "base64url",
+      "signature": "base64url",
+      "userHandle": "base64url"
+    },
+    "type": "public-key"
+  },
+  "device_context": {
+    "device_name": "Alice Phone",
+    "platform": "mobile"
+  }
+}
+```
+
+Response `200`: same token payload as password login.
+
+#### `POST /v1/auth/token/refresh`
+Rotate refresh token and mint new access token.
+
+Request:
+
+```json
+{
+  "refresh_token": "..."
+}
+```
+
+Response `200`:
+
+```json
+{
+  "access_token": "...",
+  "expires_in": 900,
+  "refresh_token": "...",
+  "session_id": "ses_123"
+}
+```
+
+#### `POST /v1/auth/logout`
+Invalidate current session tokens.
+
+Request:
+
+```json
+{
+  "session_id": "ses_123"
+}
+```
+
+Response `204`.
+
+#### `POST /v1/devices/enroll`
+Register device metadata and signed device key.
+
+Request:
+
+```json
+{
+  "device": {
+    "display_name": "Alice Laptop",
+    "platform": "desktop",
+    "app_version": "1.0.0"
+  },
+  "keys": {
+    "device_key": {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "base64url"
+    },
+    "identity_key_ref": "idk_abc"
+  },
+  "proofs": {
+    "device_signature": "base64url",
+    "signed_fields": ["device", "keys", "nonce", "timestamp"],
+    "cross_signature": "base64url-optional"
+  },
+  "nonce": "base64url",
+  "timestamp": "2026-01-01T00:00:00Z"
+}
+```
+
+Response `201`:
+
+```json
+{
+  "device_id": "dev_123",
+  "trust_state": "active",
+  "key_directory_status": "published"
+}
+```
+
+#### `GET /v1/devices`
+List account devices with trust/key state.
+
+Response `200`:
+
+```json
+{
+  "devices": [
+    {
+      "device_id": "dev_123",
+      "display_name": "Alice Laptop",
+      "platform": "desktop",
+      "created_at": "2026-01-01T00:00:00Z",
+      "last_seen_at": "2026-01-10T00:00:00Z",
+      "trust_state": "active",
+      "key_state": "current",
+      "is_current_device": true,
+      "risk_flags": []
+    }
+  ]
+}
+```
+
+#### `POST /v1/devices/{device_id}/remove`
+Remove/lost device and force invalidation.
+
+Request:
+
+```json
+{
+  "reason": "lost",
+  "force_all_sessions": false,
+  "reauth_proof": {
+    "method": "passkey",
+    "assertion": "base64url"
+  }
+}
+```
+
+Response `200`:
+
+```json
+{
+  "device_id": "dev_456",
+  "status": "revoked",
+  "sessions_invalidated": 3,
+  "global_invalidation": false
+}
+```
+
+### Key directory service endpoints
+
+These are internal service endpoints callable by the API gateway (mutual authentication required).
+
+#### `POST /internal/v1/keys/devices/publish`
+Publish or update device public key record.
+
+Request:
+
+```json
+{
+  "user_id": "usr_123",
+  "device_id": "dev_123",
+  "device_key": {
+    "kty": "OKP",
+    "crv": "Ed25519",
+    "x": "base64url"
+  },
+  "trust_state": "active",
+  "proofs": {
+    "device_signature": "base64url",
+    "cross_signature": "base64url-optional"
+  },
+  "published_at": "2026-01-01T00:00:00Z"
+}
+```
+
+Response `201`:
+
+```json
+{
+  "record_id": "kdr_123",
+  "status": "active"
+}
+```
+
+#### `POST /internal/v1/keys/devices/revoke`
+Revoke one or more device keys.
+
+Request:
+
+```json
+{
+  "user_id": "usr_123",
+  "device_ids": ["dev_456"],
+  "reason": "lost",
+  "revoked_at": "2026-01-10T00:00:00Z"
+}
+```
+
+Response `200`:
+
+```json
+{
+  "revoked": ["dev_456"],
+  "status": "ok"
+}
+```
+
+#### `GET /internal/v1/keys/devices?user_id={user_id}`
+Fetch key/trust states for user devices.
+
+Response `200`:
+
+```json
+{
+  "devices": [
+    {
+      "device_id": "dev_123",
+      "trust_state": "active",
+      "key_state": "current",
+      "public_key": {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": "base64url"
+      },
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  ]
+}
+```
+
+## Security controls
+
+### Rate limits
+
+At minimum, enforce:
+
+- registration endpoints: per-IP and per-email throttles,
+- login endpoints: strict per-account + per-IP throttles with progressive backoff,
+- token refresh endpoint: per-session/device throttles,
+- device enrollment/removal: per-account throttles with anomaly checks.
+
+Suggested response on limit hit: `429` with retry hints and opaque error messages.
+
+### MFA hooks
+
+The gateway must expose policy hooks to require step-up authentication for:
+
+- suspicious login risk,
+- first-time/new-network login,
+- device enrollment,
+- device removal/loss,
+- recovery and credential changes.
+
+Supported hooks may include TOTP, passkey assertion, push approval, or external risk engine decisioning.
+
+### Brute-force protections
+
+- Credential stuffing detection (IP reputation, ASN velocity, fingerprint correlation).
+- Progressive delays and temporary lockouts after repeated failures.
+- Generic authentication error responses (no user enumeration).
+- Optional CAPTCHA/human challenge after risk threshold.
+- Refresh token reuse detection and automatic containment actions.
+
+### Audit events
+
+All critical events across trust boundaries must be logged with correlation IDs and actor/context metadata.
+
+Minimum event set:
+
+- `auth.register.password.started|completed|failed`
+- `auth.register.passkey.started|completed|failed`
+- `auth.login.password.succeeded|failed`
+- `auth.login.passkey.succeeded|failed`
+- `auth.mfa.challenge.issued|verified|failed`
+- `auth.token.refresh.succeeded|failed|reuse_detected`
+- `auth.logout.completed`
+- `device.enroll.requested|published|failed`
+- `device.list.requested`
+- `device.revoke.requested|completed|failed`
+- `keys.device.publish.succeeded|failed`
+- `keys.device.revoke.succeeded|failed`
+
+Audit log requirements:
+
+- include `user_id` (when known), `device_id` (when applicable), request ID, source IP/device fingerprint (policy constrained), and outcome.
+- ensure tamper-evident storage and retention per compliance policy.
+
+## Error model
+
+Endpoints should return structured errors:
+
+```json
+{
+  "error": {
+    "code": "AUTH_INVALID_CREDENTIALS",
+    "message": "Authentication failed",
+    "retryable": false,
+    "correlation_id": "req_abc"
+  }
+}
+```
+
+Sensitive details must not be disclosed in client-facing error messages.
+
+## Compliance and interoperability notes
+
+- Cryptographic algorithms, key sizes, and token signing methods must be centrally policy-managed and upgradable.
+- Wire schemas should be versioned (`/v1`) and backward-compatible where feasible.
+- Any extension to trust states or key states must preserve secure defaults (`deny on unknown revoked-like state`).
