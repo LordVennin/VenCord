@@ -636,69 +636,165 @@ class AccountDeviceApi:
         self.service = service
 
     LOGIN_UI_HTML = """<!doctype html>
-<html lang=\"en\">
+<html lang="en">
 <head>
-  <meta charset=\"utf-8\" />
-  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>VenCord Skeleton</title>
   <style>
-    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 960px; padding: 0 1rem; background: #0e1117; color: #f3f4f6; }
-    .card { background: #171b22; border: 1px solid #30363d; border-radius: 12px; padding: 1rem; margin-bottom: 1rem; }
-    h1,h2 { margin-top: 0; }
-    label { display:block; margin:.5rem 0 .2rem; }
-    input, textarea { width:100%; padding:.55rem; border-radius:8px; border:1px solid #30363d; background:#0d1117; color:#f3f4f6; }
-    button { margin-top:.8rem; margin-right:.4rem; padding:.55rem .9rem; border:none; border-radius:8px; background:#3b82f6; color:#fff; cursor:pointer; }
-    pre { white-space: pre-wrap; word-break: break-word; background:#0d1117; border-radius:8px; padding:.8rem; border:1px solid #30363d; }
+    body { font-family: system-ui, sans-serif; margin: 1.25rem auto; max-width: 1100px; padding: 0 1rem; background: #0e1117; color: #f3f4f6; }
+    .grid { display:grid; gap:1rem; grid-template-columns: repeat(auto-fit,minmax(320px,1fr)); }
+    .card { background: #171b22; border: 1px solid #30363d; border-radius: 12px; padding: 1rem; }
+    h1,h2,h3 { margin-top: 0; }
+    label { display:block; margin:.45rem 0 .15rem; font-size:.9rem; color:#cbd5e1; }
+    input, textarea, select { width:100%; padding:.52rem; border-radius:8px; border:1px solid #30363d; background:#0d1117; color:#f3f4f6; }
+    textarea { min-height:70px; }
+    button { margin-top:.55rem; margin-right:.4rem; padding:.48rem .85rem; border:none; border-radius:8px; background:#3b82f6; color:#fff; cursor:pointer; }
+    button.secondary { background:#374151; }
+    .muted { color:#94a3b8; font-size:.85rem; }
+    pre { white-space: pre-wrap; word-break: break-word; background:#0d1117; border-radius:8px; padding:.8rem; border:1px solid #30363d; min-height:110px; }
   </style>
 </head>
 <body>
   <h1>VenCord Local Skeleton</h1>
+  <p class="muted">Usability pass: saved identity, selectable servers/channels/DMs, and fewer manual IDs.</p>
 
-  <div class=\"card\">
-    <h2>Auth</h2>
-    <label>Email</label><input id=\"email\" type=\"email\" value=\"user@example.com\" />
-    <label>Password</label><input id=\"password\" type=\"password\" value=\"VeryStrongPass123!\" />
-    <label>User ID</label><input id=\"user-id\" />
-    <button onclick=\"registerAccount()\">Register</button>
-    <button onclick=\"verifyEmail()\">Verify Email</button>
-    <button onclick=\"login()\">Login</button>
+  <div class="card">
+    <h2>Session & Identity</h2>
+    <div class="grid">
+      <div>
+        <label>Email</label><input id="email" type="email" value="user@example.com" />
+        <label>Password</label><input id="password" type="password" value="VeryStrongPass123!" />
+        <label>User ID</label><input id="user-id" />
+        <div>
+          <button onclick="registerAccount()">Register</button>
+          <button onclick="verifyEmail()">Verify</button>
+          <button onclick="login()">Login</button>
+          <button class="secondary" onclick="saveProfile()">Save Profile</button>
+        </div>
+      </div>
+      <div>
+        <label>Saved profiles</label>
+        <select id="saved-profiles"></select>
+        <button class="secondary" onclick="loadProfile()">Load</button>
+        <button class="secondary" onclick="deleteProfile()">Delete</button>
+        <p class="muted">Stores email + user_id locally so you don't need to remember long IDs.</p>
+      </div>
+    </div>
   </div>
 
-  <div class=\"card\">
-    <h2>Server Chat Skeleton</h2>
-    <label>Server name</label><input id=\"server-name\" value=\"My Test Server\" />
-    <button onclick=\"createServer()\">Create Server</button>
-    <label>Server ID</label><input id=\"server-id\" />
-    <label>Channel name</label><input id=\"channel-name\" value=\"general\" />
-    <button onclick=\"createChannel()\">Create Channel</button>
-    <label>Channel ID</label><input id=\"channel-id\" />
-    <label>Message</label><textarea id=\"message\">hello world</textarea>
-    <button onclick=\"sendMessage()\">Send Message</button>
-    <button onclick=\"listMessages()\">List Messages</button>
+  <div class="grid">
+    <div class="card">
+      <h3>Server Chat</h3>
+      <label>Server name</label><input id="server-name" value="My Test Server" />
+      <button onclick="createServer()">Create Server</button>
+      <button class="secondary" onclick="refreshServers()">Refresh Servers</button>
+      <label>My servers</label><select id="server-select"></select>
+      <label>Channel name</label><input id="channel-name" value="general" />
+      <button onclick="createChannel()">Create Channel</button>
+      <button class="secondary" onclick="refreshChannels()">Refresh Channels</button>
+      <label>Channels</label><select id="channel-select"></select>
+      <label>Message</label><textarea id="message">hello world</textarea>
+      <button onclick="sendMessage()">Send</button>
+      <button class="secondary" onclick="listMessages()">Load Messages</button>
+    </div>
+
+    <div class="card">
+      <h3>Encrypted DM Skeleton</h3>
+      <label>Peer user ID</label><input id="peer-user-id" />
+      <button onclick="createDmConversation()">Create/Open DM</button>
+      <button class="secondary" onclick="refreshDmConversations()">Refresh DMs</button>
+      <label>My DM conversations</label><select id="dm-select"></select>
+      <label>Local encrypt passphrase (demo only)</label><input id="dm-passphrase" type="password" value="demo-pass" />
+      <label>Plaintext draft (local only)</label><textarea id="dm-plaintext">hello encrypted dm</textarea>
+      <button class="secondary" onclick="encryptDraft()">Encrypt Draft</button>
+      <label>Ciphertext (base64)</label><textarea id="dm-ciphertext"></textarea>
+      <label>Nonce (base64)</label><input id="dm-nonce" />
+      <label>AAD</label><input id="dm-aad" value="v1" />
+      <label>Key Ref</label><input id="dm-key-ref" value="local-demo-key" />
+      <button onclick="sendDmMessage()">Send Encrypted DM</button>
+      <button class="secondary" onclick="listDmMessages()">Load Encrypted DMs</button>
+    </div>
   </div>
 
-  <div class=\"card\">
-    <h2>Encrypted DM Skeleton</h2>
-    <label>Peer user ID</label><input id=\"peer-user-id\" />
-    <button onclick=\"createDmConversation()\">Create/Open DM</button>
-    <label>DM ID</label><input id=\"dm-id\" />
-    <label>Local encrypt passphrase (demo only)</label><input id=\"dm-passphrase\" type=\"password\" value=\"demo-pass\" />
-    <label>Plaintext draft (local only)</label><textarea id=\"dm-plaintext\">hello encrypted dm</textarea>
-    <button onclick=\"encryptDraft()\">Encrypt Draft Locally</button>
-    <label>Ciphertext (base64)</label><textarea id=\"dm-ciphertext\"></textarea>
-    <label>Nonce (base64)</label><input id=\"dm-nonce\" />
-    <label>AAD</label><input id=\"dm-aad\" value=\"v1\" />
-    <label>Key Ref</label><input id=\"dm-key-ref\" value=\"local-demo-key\" />
-    <button onclick=\"sendDmMessage()\">Send Encrypted DM</button>
-    <button onclick=\"listDmMessages()\">List Encrypted DMs</button>
-  </div>
-
-  <h2>Response</h2>
-  <pre id=\"out\">No requests yet.</pre>
+  <h3>Response</h3>
+  <pre id="out">No requests yet.</pre>
 
   <script>
     const out = document.getElementById('out');
+    const profileKey = 'vencord_profiles';
     const pretty = (obj) => JSON.stringify(obj, null, 2);
+
+    function currentUserId() { return document.getElementById('user-id').value.trim(); }
+    function selectedServerId() { return document.getElementById('server-select').value; }
+    function selectedChannelId() { return document.getElementById('channel-select').value; }
+    function selectedDmId() { return document.getElementById('dm-select').value; }
+
+    function readProfiles() { return JSON.parse(localStorage.getItem(profileKey) || '[]'); }
+    function writeProfiles(items) { localStorage.setItem(profileKey, JSON.stringify(items)); }
+
+    function renderProfiles() {
+      const sel = document.getElementById('saved-profiles');
+      sel.innerHTML = '';
+      const items = readProfiles();
+      if (!items.length) {
+        const opt = document.createElement('option');
+        opt.value = ''; opt.textContent = '(none)';
+        sel.appendChild(opt);
+        return;
+      }
+      for (const item of items) {
+        const opt = document.createElement('option');
+        opt.value = item.user_id;
+        opt.textContent = `${item.email} (${item.user_id})`;
+        sel.appendChild(opt);
+      }
+    }
+
+    function saveProfile() {
+      const email = document.getElementById('email').value.trim();
+      const user_id = currentUserId();
+      if (!email || !user_id) return;
+      const items = readProfiles().filter((p) => p.user_id !== user_id);
+      items.push({ email, user_id });
+      writeProfiles(items);
+      renderProfiles();
+    }
+
+    function loadProfile() {
+      const userId = document.getElementById('saved-profiles').value;
+      const item = readProfiles().find((p) => p.user_id === userId);
+      if (!item) return;
+      document.getElementById('email').value = item.email;
+      document.getElementById('user-id').value = item.user_id;
+      refreshServers();
+      refreshDmConversations();
+    }
+
+    function deleteProfile() {
+      const userId = document.getElementById('saved-profiles').value;
+      writeProfiles(readProfiles().filter((p) => p.user_id !== userId));
+      renderProfiles();
+    }
+
+    function setSelect(id, values, labelFn) {
+      const sel = document.getElementById(id);
+      const previous = sel.value;
+      sel.innerHTML = '';
+      if (!values.length) {
+        const opt = document.createElement('option');
+        opt.value = ''; opt.textContent = '(none)';
+        sel.appendChild(opt);
+        return;
+      }
+      values.forEach((v) => {
+        const opt = document.createElement('option');
+        opt.value = v.value;
+        opt.textContent = labelFn(v);
+        sel.appendChild(opt);
+      });
+      sel.value = values.find((v) => v.value === previous)?.value || values[0].value;
+    }
 
     async function request(method, path, body) {
       const opts = { method, headers: { 'Content-Type': 'application/json' } };
@@ -727,11 +823,7 @@ class AccountDeviceApi:
       const keyMaterial = await sha256Bytes(passphrase);
       const key = await crypto.subtle.importKey('raw', keyMaterial, { name: 'AES-GCM' }, false, ['encrypt']);
       const iv = crypto.getRandomValues(new Uint8Array(12));
-      const encrypted = await crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv },
-        key,
-        new TextEncoder().encode(plaintext)
-      );
+      const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(plaintext));
       document.getElementById('dm-ciphertext').value = bytesToBase64(new Uint8Array(encrypted));
       document.getElementById('dm-nonce').value = bytesToBase64(iv);
     }
@@ -741,11 +833,14 @@ class AccountDeviceApi:
         email: document.getElementById('email').value,
         password: document.getElementById('password').value,
       });
-      if (data.user_id) document.getElementById('user-id').value = data.user_id;
+      if (data.user_id) {
+        document.getElementById('user-id').value = data.user_id;
+        saveProfile();
+      }
     }
 
     async function verifyEmail() {
-      await request('POST', '/v1/auth/verify-email', { user_id: document.getElementById('user-id').value });
+      await request('POST', '/v1/auth/verify-email', { user_id: currentUserId() });
     }
 
     async function login() {
@@ -753,51 +848,64 @@ class AccountDeviceApi:
         email: document.getElementById('email').value,
         password: document.getElementById('password').value,
       });
+      refreshServers();
+      refreshDmConversations();
     }
 
     async function createServer() {
-      const data = await request('POST', '/v1/servers', {
-        user_id: document.getElementById('user-id').value,
-        name: document.getElementById('server-name').value,
-      });
-      if (data.server_id) document.getElementById('server-id').value = data.server_id;
+      await request('POST', '/v1/servers', { user_id: currentUserId(), name: document.getElementById('server-name').value });
+      refreshServers();
+    }
+
+    async function refreshServers() {
+      const uid = currentUserId();
+      if (!uid) return;
+      const data = await request('GET', `/v1/servers?user_id=${encodeURIComponent(uid)}`);
+      setSelect('server-select', (data.servers || []).map((s) => ({ value: s.server_id, name: s.name })), (s) => `${s.name} (${s.value})`);
+      refreshChannels();
     }
 
     async function createChannel() {
-      const data = await request('POST', '/v1/channels', {
-        user_id: document.getElementById('user-id').value,
-        server_id: document.getElementById('server-id').value,
+      await request('POST', '/v1/channels', {
+        user_id: currentUserId(),
+        server_id: selectedServerId(),
         name: document.getElementById('channel-name').value,
       });
-      if (data.channel_id) document.getElementById('channel-id').value = data.channel_id;
+      refreshChannels();
+    }
+
+    async function refreshChannels() {
+      const uid = currentUserId();
+      const sid = selectedServerId();
+      if (!uid || !sid) return;
+      const data = await request('GET', `/v1/channels?user_id=${encodeURIComponent(uid)}&server_id=${encodeURIComponent(sid)}`);
+      setSelect('channel-select', (data.channels || []).map((c) => ({ value: c.channel_id, name: c.name })), (c) => `${c.name} (${c.value})`);
     }
 
     async function sendMessage() {
-      await request('POST', '/v1/messages', {
-        user_id: document.getElementById('user-id').value,
-        channel_id: document.getElementById('channel-id').value,
-        content: document.getElementById('message').value,
-      });
+      await request('POST', '/v1/messages', { user_id: currentUserId(), channel_id: selectedChannelId(), content: document.getElementById('message').value });
     }
 
     async function listMessages() {
-      const userId = encodeURIComponent(document.getElementById('user-id').value);
-      const channelId = encodeURIComponent(document.getElementById('channel-id').value);
-      await request('GET', `/v1/messages?user_id=${userId}&channel_id=${channelId}`);
+      await request('GET', `/v1/messages?user_id=${encodeURIComponent(currentUserId())}&channel_id=${encodeURIComponent(selectedChannelId())}`);
     }
 
     async function createDmConversation() {
-      const data = await request('POST', '/v1/dm/conversations', {
-        user_id: document.getElementById('user-id').value,
-        peer_user_id: document.getElementById('peer-user-id').value,
-      });
-      if (data.dm_id) document.getElementById('dm-id').value = data.dm_id;
+      await request('POST', '/v1/dm/conversations', { user_id: currentUserId(), peer_user_id: document.getElementById('peer-user-id').value });
+      refreshDmConversations();
+    }
+
+    async function refreshDmConversations() {
+      const uid = currentUserId();
+      if (!uid) return;
+      const data = await request('GET', `/v1/dm/conversations?user_id=${encodeURIComponent(uid)}`);
+      setSelect('dm-select', (data.conversations || []).map((d) => ({ value: d.dm_id })), (d) => d.value);
     }
 
     async function sendDmMessage() {
       await request('POST', '/v1/dm/messages', {
-        user_id: document.getElementById('user-id').value,
-        dm_id: document.getElementById('dm-id').value,
+        user_id: currentUserId(),
+        dm_id: selectedDmId(),
         ciphertext: document.getElementById('dm-ciphertext').value,
         nonce: document.getElementById('dm-nonce').value,
         aad: document.getElementById('dm-aad').value,
@@ -806,10 +914,10 @@ class AccountDeviceApi:
     }
 
     async function listDmMessages() {
-      const userId = encodeURIComponent(document.getElementById('user-id').value);
-      const dmId = encodeURIComponent(document.getElementById('dm-id').value);
-      await request('GET', `/v1/dm/messages?user_id=${userId}&dm_id=${dmId}`);
+      await request('GET', `/v1/dm/messages?user_id=${encodeURIComponent(currentUserId())}&dm_id=${encodeURIComponent(selectedDmId())}`);
     }
+
+    renderProfiles();
   </script>
 </body>
 </html>
