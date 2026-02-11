@@ -631,3 +631,31 @@ Sensitive details must not be disclosed in client-facing error messages.
 - Cryptographic algorithms, key sizes, and token signing methods must be centrally policy-managed and upgradable.
 - Wire schemas should be versioned (`/v1`) and backward-compatible where feasible.
 - Any extension to trust states or key states must preserve secure defaults (`deny on unknown revoked-like state`).
+
+## Reference implementation (Task 1 code)
+
+A minimal in-repo reference implementation for this protocol now exists at:
+
+- `services/account_device/service.py`
+- tests in `tests/test_account_device_service.py`
+
+The implementation covers:
+
+1. Email/password registration and verification,
+2. Login with session issuance,
+3. Refresh-token rotation with token-reuse compromise handling,
+4. Device enrollment with signed payload verification (HMAC development verifier),
+5. Device listing with trust/key state fields,
+6. Device loss handling with session/token invalidation,
+7. Minimal HTTP API handlers for `/v1/auth/*` and `/v1/devices/*` task surfaces,
+8. SQLite-backed persistence for accounts/sessions/tokens/devices.
+
+> Note: the signature verifier remains intentionally development-only (`HmacDevelopmentSignatureVerifier`). Production builds must replace it with real asymmetric signature verification (for example Ed25519/WebAuthn assertions) and hardened key-directory integration.
+
+For local manual testing, see `docs/protocol/account-device-local-setup.md`.
+
+
+### Follow-on implementation note
+
+The local skeleton now also includes basic server/chat endpoints (`/v1/servers`, `/v1/channels`, `/v1/messages`) to support early integration testing after login.
+The local skeleton now also includes encrypted DM transport endpoints (`/v1/dm/conversations`, `/v1/dm/messages`) that accept encrypted envelopes (`ciphertext`, `nonce`, optional `aad`/`key_ref`) and reject plaintext `content` payloads.
