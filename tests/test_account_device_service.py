@@ -108,7 +108,18 @@ class AccountDeviceApiTests(unittest.TestCase):
             "wsgi.input": io.BytesIO(body),
         }
         resp = b"".join(self.api(environ, start_response))
-        return statuses[0], json.loads(resp.decode())
+        decoded = resp.decode()
+        try:
+            parsed = json.loads(decoded)
+        except json.JSONDecodeError:
+            parsed = decoded
+        return statuses[0], parsed
+
+
+    def test_ui_root_page_served(self) -> None:
+        status, body = self._request("GET", "/")
+        self.assertEqual(status, "200 OK")
+        self.assertIn("VenCord Auth Skeleton", body)
 
     def test_api_happy_path(self) -> None:
         status, data = self._request(

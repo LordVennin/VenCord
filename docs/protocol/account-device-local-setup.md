@@ -10,7 +10,11 @@ From repository root:
 python -m services.account_device.server --host 127.0.0.1 --port 8080 --db-path ./vencord-dev.sqlite3 --dev-hmac-secret dev-secret
 ```
 
-## 2) Register an account
+## 2) (Optional) Open UI
+
+Open `http://127.0.0.1:8080/` in your browser for a simple register/verify/login UI.
+
+## 3) Register an account
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/auth/register/password \
@@ -20,7 +24,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/auth/register/password \
 
 Copy `user_id` from the response.
 
-## 3) Verify email (development helper endpoint)
+## 4) Verify email (development helper endpoint)
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/auth/verify-email \
@@ -28,7 +32,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/auth/verify-email \
   -d '{"user_id":"REPLACE_USER_ID"}'
 ```
 
-## 4) Login
+## 5) Login
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/auth/login/password \
@@ -38,7 +42,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/auth/login/password \
 
 Copy `refresh_token` from the response.
 
-## 5) Refresh token
+## 6) Refresh token
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/auth/token/refresh \
@@ -46,7 +50,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/auth/token/refresh \
   -d '{"refresh_token":"REPLACE_REFRESH_TOKEN"}'
 ```
 
-## 6) Enroll a device
+## 7) Enroll a device
 
 Generate a dev signature (HMAC-SHA256):
 
@@ -77,13 +81,13 @@ curl -sS -X POST http://127.0.0.1:8080/v1/devices/enroll \
   }'
 ```
 
-## 7) List devices
+## 8) List devices
 
 ```bash
 curl -sS "http://127.0.0.1:8080/v1/devices?user_id=REPLACE_USER_ID"
 ```
 
-## 8) Revoke a lost device
+## 9) Revoke a lost device
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/devices/lost \

@@ -9,6 +9,7 @@ import re
 import secrets
 import sqlite3
 from typing import Any, Callable, Literal, Optional
+from urllib.parse import parse_qs
 
 
 TrustState = Literal["active", "pending_verification", "revoked", "lost", "compromised"]
@@ -358,6 +359,93 @@ class AccountDeviceApi:
     def __init__(self, service: AccountDeviceService):
         self.service = service
 
+    LOGIN_UI_HTML = """<!doctype html>
+<html lang=\"en\">
+<head>
+  <meta charset=\"utf-8\" />
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+  <title>VenCord Auth Skeleton</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 720px; padding: 0 1rem; background: #0e1117; color: #f3f4f6; }
+    .card { background: #171b22; border: 1px solid #30363d; border-radius: 12px; padding: 1rem; margin-bottom: 1rem; }
+    h1,h2 { margin-top: 0; }
+    label { display:block; margin:.5rem 0 .2rem; }
+    input { width:100%; padding:.55rem; border-radius:8px; border:1px solid #30363d; background:#0d1117; color:#f3f4f6; }
+    button { margin-top:.8rem; padding:.55rem .9rem; border:none; border-radius:8px; background:#3b82f6; color:#fff; cursor:pointer; }
+    pre { white-space: pre-wrap; word-break: break-word; background:#0d1117; border-radius:8px; padding:.8rem; border:1px solid #30363d; }
+  </style>
+</head>
+<body>
+  <h1>VenCord Auth Skeleton</h1>
+  <p>Quick UI for register + verify + login against local API.</p>
+
+  <div class=\"card\">
+    <h2>Create account</h2>
+    <label>Email</label><input id=\"reg-email\" type=\"email\" value=\"user@example.com\" />
+    <label>Password</label><input id=\"reg-password\" type=\"password\" value=\"VeryStrongPass123!\" />
+    <button onclick=\"registerAccount()\">Register</button>
+  </div>
+
+  <div class=\"card\">
+    <h2>Verify email (dev helper)</h2>
+    <label>User ID</label><input id=\"verify-user-id\" />
+    <button onclick=\"verifyEmail()\">Verify</button>
+  </div>
+
+  <div class=\"card\">
+    <h2>Login</h2>
+    <label>Email</label><input id=\"login-email\" type=\"email\" value=\"user@example.com\" />
+    <label>Password</label><input id=\"login-password\" type=\"password\" value=\"VeryStrongPass123!\" />
+    <label>Device ID</label><input id=\"login-device-id\" value=\"dev_ui\" />
+    <button onclick=\"login()\">Login</button>
+  </div>
+
+  <h2>Response</h2>
+  <pre id=\"out\">No requests yet.</pre>
+
+  <script>
+    const out = document.getElementById('out');
+    const pretty = (obj) => JSON.stringify(obj, null, 2);
+
+    async function post(path, body) {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      out.textContent = pretty({ status: res.status, body: data });
+      return data;
+    }
+
+    async function registerAccount() {
+      const data = await post('/v1/auth/register/password', {
+        email: document.getElementById('reg-email').value,
+        password: document.getElementById('reg-password').value
+      });
+      if (data.user_id) {
+        document.getElementById('verify-user-id').value = data.user_id;
+      }
+    }
+
+    async function verifyEmail() {
+      await post('/v1/auth/verify-email', {
+        user_id: document.getElementById('verify-user-id').value
+      });
+    }
+
+    async function login() {
+      await post('/v1/auth/login/password', {
+        email: document.getElementById('login-email').value,
+        password: document.getElementById('login-password').value,
+        device_id: document.getElementById('login-device-id').value
+      });
+    }
+  </script>
+</body>
+</html>
+"""
+
     @staticmethod
     def _json_response(start_response: Callable[..., Any], status: str, body: dict[str, Any]) -> list[bytes]:
         payload = json.dumps(body).encode()
@@ -370,11 +458,20 @@ class AccountDeviceApi:
         raw = environ["wsgi.input"].read(length) if length else b"{}"
         return json.loads(raw.decode() or "{}")
 
+    @classmethod
+    def _html_response(cls, start_response: Callable[..., Any]) -> list[bytes]:
+        payload = cls.LOGIN_UI_HTML.encode()
+        start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(payload)))])
+        return [payload]
+
     def __call__(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
         method = environ.get("REQUEST_METHOD", "GET")
         path = environ.get("PATH_INFO", "")
 
         try:
+            if method == "GET" and path == "/":
+                return self._html_response(start_response)
+
             if method == "POST" and path == "/v1/auth/register/password":
                 body = self._read_json(environ)
                 user_id = self.service.register_password(body["email"], body["password"])
@@ -411,9 +508,9 @@ class AccountDeviceApi:
                 return self._json_response(start_response, "200 OK", result)
 
             if method == "GET" and path == "/v1/devices":
-                user_id = environ.get("QUERY_STRING", "").split("user_id=")[-1].split("&")[0]
-                current = environ.get("QUERY_STRING", "").split("current_device_id=")[-1].split("&")[0]
-                current = current if current != environ.get("QUERY_STRING", "") else None
+                query = parse_qs(environ.get("QUERY_STRING", ""))
+                user_id = (query.get("user_id") or [""])[0]
+                current = (query.get("current_device_id") or [None])[0]
                 return self._json_response(start_response, "200 OK", {"devices": self.service.list_devices(user_id, current)})
 
             if method == "POST" and path == "/v1/devices/lost":
