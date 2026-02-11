@@ -1,0 +1,99 @@
+# Account/Device API local skeleton quick-start
+
+This guide runs the current Task 1 skeleton as a local HTTP service so you can manually test registration, login, token refresh, and device enrollment/revocation.
+
+## 1) Start the server
+
+From repository root:
+
+```bash
+python -m services.account_device.server --host 127.0.0.1 --port 8080 --db-path ./vencord-dev.sqlite3 --dev-hmac-secret dev-secret
+```
+
+## 2) Register an account
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/auth/register/password \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"user@example.com","password":"VeryStrongPass123!"}'
+```
+
+Copy `user_id` from the response.
+
+## 3) Verify email (development helper endpoint)
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/auth/verify-email \
+  -H 'Content-Type: application/json' \
+  -d '{"user_id":"REPLACE_USER_ID"}'
+```
+
+## 4) Login
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/auth/login/password \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"user@example.com","password":"VeryStrongPass123!","device_id":"dev_cli"}'
+```
+
+Copy `refresh_token` from the response.
+
+## 5) Refresh token
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/auth/token/refresh \
+  -H 'Content-Type: application/json' \
+  -d '{"refresh_token":"REPLACE_REFRESH_TOKEN"}'
+```
+
+## 6) Enroll a device
+
+Generate a dev signature (HMAC-SHA256):
+
+```bash
+python - <<'PY'
+import hmac, hashlib
+secret = b"dev-secret"
+public_key = "pub-local-1"
+nonce = "nonce-local-1"
+sig = hmac.new(secret, f"{public_key}:{nonce}".encode(), hashlib.sha256).hexdigest()
+print(sig)
+PY
+```
+
+Then enroll:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/devices/enroll \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "user_id":"REPLACE_USER_ID",
+    "display_name":"Laptop",
+    "platform":"linux",
+    "app_version":"0.1.0",
+    "device_public_key":"pub-local-1",
+    "payload_nonce":"nonce-local-1",
+    "signature":"REPLACE_SIGNATURE"
+  }'
+```
+
+## 7) List devices
+
+```bash
+curl -sS "http://127.0.0.1:8080/v1/devices?user_id=REPLACE_USER_ID"
+```
+
+## 8) Revoke a lost device
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/devices/lost \
+  -H 'Content-Type: application/json' \
+  -d '{"user_id":"REPLACE_USER_ID","device_id":"REPLACE_DEVICE_ID"}'
+```
+
+---
+
+## Notes
+- This is a development skeleton; signatures currently use `HmacDevelopmentSignatureVerifier`.
+- Replace with asymmetric verification (for example Ed25519/WebAuthn assertions) before production.
+- `POST /v1/auth/verify-email` is a dev helper, not a production email verification flow.

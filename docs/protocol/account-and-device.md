@@ -651,3 +651,5 @@ The implementation covers:
 8. SQLite-backed persistence for accounts/sessions/tokens/devices.
 
 > Note: the signature verifier remains intentionally development-only (`HmacDevelopmentSignatureVerifier`). Production builds must replace it with real asymmetric signature verification (for example Ed25519/WebAuthn assertions) and hardened key-directory integration.
+
+For local manual testing, see `docs/protocol/account-device-local-setup.md`.

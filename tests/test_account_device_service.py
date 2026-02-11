@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from urllib.parse import urlencode
 
+from services.account_device.server import create_app
 from services.account_device.service import (
     AccountDeviceApi,
     AccountDeviceService,
@@ -141,6 +142,12 @@ class AccountDeviceApiTests(unittest.TestCase):
         status, listed = self._request("GET", "/v1/devices", query={"user_id": user_id})
         self.assertEqual(status, "200 OK")
         self.assertEqual(len(listed["devices"]), 1)
+
+
+class AccountDeviceServerBootstrapTests(unittest.TestCase):
+    def test_create_app_bootstrap(self) -> None:
+        app = create_app(db_path=":memory:", dev_hmac_secret="bootstrap-secret")
+        self.assertIsInstance(app, AccountDeviceApi)
 
 
 if __name__ == "__main__":
