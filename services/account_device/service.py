@@ -1060,7 +1060,7 @@ class AccountDeviceApi:
           lines.push(`[${msg.sender_user_id}] <decryption failed>`);
         }
       }
-      document.getElementById('dm-decrypted-output').textContent = lines.join('\n') || 'No decrypted messages yet.';
+      document.getElementById('dm-decrypted-output').textContent = lines.join('\\n') || 'No decrypted messages yet.';
     }
 
     renderProfiles();
