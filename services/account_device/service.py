@@ -652,36 +652,38 @@ class AccountDeviceApi:
     button { margin-top:.55rem; margin-right:.4rem; padding:.48rem .85rem; border:none; border-radius:8px; background:#3b82f6; color:#fff; cursor:pointer; }
     button.secondary { background:#374151; }
     .muted { color:#94a3b8; font-size:.85rem; }
+    .hidden { display:none; }
     pre { white-space: pre-wrap; word-break: break-word; background:#0d1117; border-radius:8px; padding:.8rem; border:1px solid #30363d; min-height:110px; }
   </style>
 </head>
 <body>
   <h1>VenCord Local Skeleton</h1>
-  <p class="muted">Usability pass: saved identity, selectable servers/channels/DMs, and fewer manual IDs.</p>
+  <p class="muted">Login-first flow: sign in, then enter the main app workspace.</p>
 
-  <div class="card">
-    <h2>Session & Identity</h2>
-    <div class="grid">
-      <div>
-        <label>Email</label><input id="email" type="email" value="user@example.com" />
-        <label>Password</label><input id="password" type="password" value="VeryStrongPass123!" />
-        <label>User ID</label><input id="user-id" />
-        <div>
-          <button onclick="registerAccount()">Register</button>
-          <button onclick="verifyEmail()">Verify</button>
-          <button onclick="login()">Login</button>
-          <button class="secondary" onclick="saveProfile()">Save Profile</button>
-        </div>
-      </div>
-      <div>
-        <label>Saved profiles</label>
-        <select id="saved-profiles"></select>
-        <button class="secondary" onclick="loadProfile()">Load</button>
-        <button class="secondary" onclick="deleteProfile()">Delete</button>
-        <p class="muted">Stores email + user_id locally so you don't need to remember long IDs.</p>
-      </div>
+  <div id="login-screen" class="card">
+    <h2>Login</h2>
+    <label>Email</label><input id="email" type="email" value="user@example.com" />
+    <label>Password</label><input id="password" type="password" value="VeryStrongPass123!" />
+    <label>User ID (after register)</label><input id="user-id" />
+    <div>
+      <button onclick="registerAccount()">Register</button>
+      <button onclick="verifyEmail()">Verify</button>
+      <button onclick="login()">Login</button>
+      <button class="secondary" onclick="saveProfile()">Save Profile</button>
     </div>
+    <label>Saved profiles</label>
+    <select id="saved-profiles"></select>
+    <button class="secondary" onclick="loadProfile()">Load</button>
+    <button class="secondary" onclick="deleteProfile()">Delete</button>
+    <p class="muted">Stores email + user_id locally so you don't need to remember long IDs.</p>
   </div>
+
+  <div id="app-screen" class="hidden">
+    <div class="card">
+      <h2>Main UI</h2>
+      <p class="muted">Signed in as <span id="active-user">(none)</span></p>
+      <button class="secondary" onclick="logoutToLogin()">Log out to login screen</button>
+    </div>
 
   <div class="grid">
     <div class="card">
@@ -719,6 +721,7 @@ class AccountDeviceApi:
 
   <h3>Response</h3>
   <pre id="out">No requests yet.</pre>
+  </div>
 
   <script>
     const out = document.getElementById('out');
@@ -726,6 +729,11 @@ class AccountDeviceApi:
     const pretty = (obj) => JSON.stringify(obj, null, 2);
 
     function currentUserId() { return document.getElementById('user-id').value.trim(); }
+    function setLoginState(loggedIn) {
+      document.getElementById('login-screen').classList.toggle('hidden', loggedIn);
+      document.getElementById('app-screen').classList.toggle('hidden', !loggedIn);
+      document.getElementById('active-user').textContent = currentUserId() || '(none)';
+    }
     function selectedServerId() { return document.getElementById('server-select').value; }
     function selectedChannelId() { return document.getElementById('channel-select').value; }
     function selectedDmId() { return document.getElementById('dm-select').value; }
@@ -759,6 +767,7 @@ class AccountDeviceApi:
       items.push({ email, user_id });
       writeProfiles(items);
       renderProfiles();
+    setLoginState(false);
     }
 
     function loadProfile() {
@@ -767,14 +776,13 @@ class AccountDeviceApi:
       if (!item) return;
       document.getElementById('email').value = item.email;
       document.getElementById('user-id').value = item.user_id;
-      refreshServers();
-      refreshDmConversations();
     }
 
     function deleteProfile() {
       const userId = document.getElementById('saved-profiles').value;
       writeProfiles(readProfiles().filter((p) => p.user_id !== userId));
       renderProfiles();
+    setLoginState(false);
     }
 
     function setSelect(id, values, labelFn) {
@@ -844,12 +852,21 @@ class AccountDeviceApi:
     }
 
     async function login() {
-      await request('POST', '/v1/auth/login/password', {
+      const result = await request('POST', '/v1/auth/login/password', {
         email: document.getElementById('email').value,
         password: document.getElementById('password').value,
       });
+      if (result.user_id) {
+        document.getElementById('user-id').value = result.user_id;
+        saveProfile();
+      }
+      setLoginState(true);
       refreshServers();
       refreshDmConversations();
+    }
+
+    function logoutToLogin() {
+      setLoginState(false);
     }
 
     async function createServer() {
@@ -918,6 +935,7 @@ class AccountDeviceApi:
     }
 
     renderProfiles();
+    setLoginState(false);
   </script>
 </body>
 </html>
