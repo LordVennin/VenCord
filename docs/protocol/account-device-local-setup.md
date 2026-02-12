@@ -160,3 +160,12 @@ curl -sS -X POST http://127.0.0.1:8080/v1/dm/messages   -H 'Content-Type: applic
 ```bash
 curl -sS "http://127.0.0.1:8080/v1/dm/messages?user_id=REPLACE_USER_ID&dm_id=REPLACE_DM_ID"
 ```
+
+
+## 17) (Phase B) Fetch recipient device keys for wrapped-key envelopes
+
+```bash
+curl -sS "http://127.0.0.1:8080/v1/dm/recipient-device-keys?user_id=REPLACE_USER_ID&dm_id=REPLACE_DM_ID"
+```
+
+Use returned `user_id` + `device_id` pairs to populate DM message `wrapped_keys` entries per recipient device.

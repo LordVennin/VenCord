@@ -659,3 +659,5 @@ For local manual testing, see `docs/protocol/account-device-local-setup.md`.
 
 The local skeleton now also includes basic server/chat endpoints (`/v1/servers`, `/v1/channels`, `/v1/messages`) to support early integration testing after login.
 The local skeleton now also includes encrypted DM transport endpoints (`/v1/dm/conversations`, `/v1/dm/messages`) that accept encrypted envelopes (`ciphertext`, `nonce`, optional `aad`/`key_ref`) and reject plaintext `content` payloads.
+
+The local skeleton also now supports a Phase A/B DM workflow: local client-side decrypt-on-receive helper in the UI (Phase A) plus per-device wrapped-key envelope transport fields (`wrapped_keys`) and recipient-device-key discovery endpoint (`/v1/dm/recipient-device-keys`) for multi-device E2EE plumbing (Phase B).

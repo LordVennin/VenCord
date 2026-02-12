@@ -108,13 +108,19 @@ class AccountDeviceServiceTests(unittest.TestCase):
             nonce="base64-nonce",
             aad="v1",
             key_ref="key-1",
+            wrapped_keys=[
+                {"recipient_user_id": self.user_id, "recipient_device_id": "dev_a", "wrapped_key": "wk_a"},
+                {"recipient_user_id": peer, "recipient_device_id": "dev_b", "wrapped_key": "wk_b"},
+            ],
         )
         self.assertEqual(sent["ciphertext"], "base64-ciphertext")
+        self.assertEqual(len(sent["wrapped_keys"]), 2)
 
         messages = self.service.list_dm_messages(peer, dm["dm_id"])
         self.assertEqual(len(messages), 1)
         self.assertIn("ciphertext", messages[0])
         self.assertNotIn("content", messages[0])
+        self.assertEqual(len(messages[0]["wrapped_keys"]), 2)
 
 
 class AccountDeviceApiTests(unittest.TestCase):
@@ -232,6 +238,77 @@ class AccountDeviceApiTests(unittest.TestCase):
         )
         self.assertEqual(status, "400 Bad Request")
         self.assertIn("plaintext content is not allowed", body["error"]["message"])
+
+    def test_api_dm_wrapped_keys_roundtrip(self) -> None:
+        _, user = self._request(
+            "POST", "/v1/auth/register/password", {"email": "wk1@example.com", "password": "VeryStrongPass123!"}
+        )
+        _, peer = self._request(
+            "POST", "/v1/auth/register/password", {"email": "wk2@example.com", "password": "VeryStrongPass123!"}
+        )
+        self._request("POST", "/v1/auth/verify-email", {"user_id": user["user_id"]})
+        self._request("POST", "/v1/auth/verify-email", {"user_id": peer["user_id"]})
+
+        # enroll one device per user so recipient-device-key discovery works
+        self._request(
+            "POST",
+            "/v1/devices/enroll",
+            {
+                "user_id": user["user_id"],
+                "display_name": "u1",
+                "platform": "web",
+                "app_version": "0.1.0",
+                "device_public_key": "pk1",
+                "payload_nonce": "n1",
+                "signature": _make_signature(self.secret, "pk1", "n1"),
+            },
+        )
+        self._request(
+            "POST",
+            "/v1/devices/enroll",
+            {
+                "user_id": peer["user_id"],
+                "display_name": "u2",
+                "platform": "web",
+                "app_version": "0.1.0",
+                "device_public_key": "pk2",
+                "payload_nonce": "n2",
+                "signature": _make_signature(self.secret, "pk2", "n2"),
+            },
+        )
+
+        _, dm = self._request(
+            "POST", "/v1/dm/conversations", {"user_id": user["user_id"], "peer_user_id": peer["user_id"]}
+        )
+        status, keys = self._request(
+            "GET",
+            "/v1/dm/recipient-device-keys",
+            query={"user_id": user["user_id"], "dm_id": dm["dm_id"]},
+        )
+        self.assertEqual(status, "200 OK")
+        self.assertGreaterEqual(len(keys["recipient_device_keys"]), 2)
+
+        wrapped = [
+            {
+                "recipient_user_id": row["user_id"],
+                "recipient_device_id": row["device_id"],
+                "wrapped_key": "wrapped-demo",
+            }
+            for row in keys["recipient_device_keys"]
+        ]
+        status, sent = self._request(
+            "POST",
+            "/v1/dm/messages",
+            {
+                "user_id": user["user_id"],
+                "dm_id": dm["dm_id"],
+                "ciphertext": "abc",
+                "nonce": "def",
+                "wrapped_keys": wrapped,
+            },
+        )
+        self.assertEqual(status, "201 Created")
+        self.assertGreaterEqual(len(sent["wrapped_keys"]), 2)
 
 
 class AccountDeviceServerBootstrapTests(unittest.TestCase):

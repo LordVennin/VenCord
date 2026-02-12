@@ -155,6 +155,15 @@ class SQLiteAccountDeviceStore:
               FOREIGN KEY(dm_id) REFERENCES dm_conversations(dm_id),
               FOREIGN KEY(sender_user_id) REFERENCES accounts(user_id)
             );
+            CREATE TABLE IF NOT EXISTS dm_message_keys (
+              dm_message_id TEXT NOT NULL,
+              recipient_user_id TEXT NOT NULL,
+              recipient_device_id TEXT NOT NULL,
+              wrapped_key TEXT NOT NULL,
+              PRIMARY KEY(dm_message_id, recipient_device_id),
+              FOREIGN KEY(dm_message_id) REFERENCES dm_messages(dm_message_id),
+              FOREIGN KEY(recipient_user_id) REFERENCES accounts(user_id)
+            );
             """
         )
         self.conn.commit()
@@ -193,6 +202,32 @@ class AccountDeviceService:
         row = self.store.conn.execute("SELECT 1 FROM dm_members WHERE dm_id=? AND user_id=?", (dm_id, user_id)).fetchone()
         if not row:
             raise ValueError("user not a dm member")
+
+    def _list_dm_member_ids(self, dm_id: str) -> list[str]:
+        rows = self.store.conn.execute("SELECT user_id FROM dm_members WHERE dm_id=? ORDER BY user_id ASC", (dm_id,)).fetchall()
+        return [row["user_id"] for row in rows]
+
+    def list_user_device_keys(self, user_id: str) -> list[dict[str, Any]]:
+        self._require_user(user_id)
+        rows = self.store.conn.execute(
+            "SELECT device_id, device_public_key, trust_state, key_state, last_seen_at FROM devices WHERE user_id=? ORDER BY created_at ASC",
+            (user_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_dm_recipient_device_keys(self, requester_user_id: str, dm_id: str) -> list[dict[str, Any]]:
+        self._require_dm_member(dm_id, requester_user_id)
+        rows = self.store.conn.execute(
+            """
+            SELECT d.user_id, d.device_id, d.device_public_key, d.trust_state, d.key_state
+            FROM devices d
+            INNER JOIN dm_members m ON m.user_id = d.user_id
+            WHERE m.dm_id=?
+            ORDER BY d.user_id ASC, d.created_at ASC
+            """,
+            (dm_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def register_password(self, email: str, password: str) -> str:
         if not EMAIL_REGEX.match(email):
@@ -584,7 +619,14 @@ class AccountDeviceService:
         return [dict(row) for row in rows]
 
     def send_dm_message(
-        self, user_id: str, dm_id: str, ciphertext: str, nonce: str, aad: Optional[str], key_ref: Optional[str]
+        self,
+        user_id: str,
+        dm_id: str,
+        ciphertext: str,
+        nonce: str,
+        aad: Optional[str],
+        key_ref: Optional[str],
+        wrapped_keys: Optional[list[dict[str, str]]] = None,
     ) -> dict[str, Any]:
         self._require_dm_member(dm_id, user_id)
         if not ciphertext.strip():
@@ -601,6 +643,31 @@ class AccountDeviceService:
             """,
             (dm_message_id, dm_id, user_id, ciphertext, nonce, aad, key_ref, now),
         )
+
+        stored_wrapped_keys: list[dict[str, str]] = []
+        if wrapped_keys:
+            for entry in wrapped_keys:
+                recipient_user_id = entry.get("recipient_user_id", "").strip()
+                recipient_device_id = entry.get("recipient_device_id", "").strip()
+                wrapped_key = entry.get("wrapped_key", "").strip()
+                if not recipient_user_id or not recipient_device_id or not wrapped_key:
+                    raise ValueError("wrapped key entries require recipient_user_id, recipient_device_id, and wrapped_key")
+                self._require_dm_member(dm_id, recipient_user_id)
+                self.store.conn.execute(
+                    """
+                    INSERT OR REPLACE INTO dm_message_keys(dm_message_id,recipient_user_id,recipient_device_id,wrapped_key)
+                    VALUES(?,?,?,?)
+                    """,
+                    (dm_message_id, recipient_user_id, recipient_device_id, wrapped_key),
+                )
+                stored_wrapped_keys.append(
+                    {
+                        "recipient_user_id": recipient_user_id,
+                        "recipient_device_id": recipient_device_id,
+                        "wrapped_key": wrapped_key,
+                    }
+                )
+
         self.store.conn.commit()
         return {
             "dm_message_id": dm_message_id,
@@ -610,6 +677,7 @@ class AccountDeviceService:
             "nonce": nonce,
             "aad": aad,
             "key_ref": key_ref,
+            "wrapped_keys": stored_wrapped_keys,
             "created_at": now,
         }
 
@@ -626,7 +694,21 @@ class AccountDeviceService:
             """,
             (dm_id, safe_limit),
         ).fetchall()
-        return [dict(row) for row in rows]
+        messages = []
+        for row in rows:
+            item = dict(row)
+            key_rows = self.store.conn.execute(
+                """
+                SELECT recipient_user_id, recipient_device_id, wrapped_key
+                FROM dm_message_keys
+                WHERE dm_message_id=?
+                ORDER BY recipient_user_id ASC, recipient_device_id ASC
+                """,
+                (row["dm_message_id"],),
+            ).fetchall()
+            item["wrapped_keys"] = [dict(k) for k in key_rows]
+            messages.append(item)
+        return messages
 
 
 class AccountDeviceApi:
@@ -716,6 +798,8 @@ class AccountDeviceApi:
       <label>Key Ref</label><input id="dm-key-ref" value="local-demo-key" />
       <button onclick="sendDmMessage()">Send Encrypted DM</button>
       <button class="secondary" onclick="listDmMessages()">Load Encrypted DMs</button>
+      <button class="secondary" onclick="listAndDecryptDmMessages()">Load + Decrypt DMs</button>
+      <pre id="dm-decrypted-output">No decrypted messages yet.</pre>
     </div>
   </div>
 
@@ -767,7 +851,6 @@ class AccountDeviceApi:
       items.push({ email, user_id });
       writeProfiles(items);
       renderProfiles();
-    setLoginState(false);
     }
 
     function loadProfile() {
@@ -782,7 +865,6 @@ class AccountDeviceApi:
       const userId = document.getElementById('saved-profiles').value;
       writeProfiles(readProfiles().filter((p) => p.user_id !== userId));
       renderProfiles();
-    setLoginState(false);
     }
 
     function setSelect(id, values, labelFn) {
@@ -825,11 +907,31 @@ class AccountDeviceApi:
       return btoa(binary);
     }
 
+    function base64ToBytes(base64) {
+      const binary = atob(base64 || '');
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      return bytes;
+    }
+
+    async function deriveLocalDmKey(passphrase) {
+      const keyMaterial = await sha256Bytes(passphrase);
+      return crypto.subtle.importKey('raw', keyMaterial, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    }
+
+    async function decryptDmEnvelope(envelope) {
+      const passphrase = document.getElementById('dm-passphrase').value;
+      const key = await deriveLocalDmKey(passphrase);
+      const iv = base64ToBytes(envelope.nonce);
+      const ciphertext = base64ToBytes(envelope.ciphertext);
+      const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
+      return new TextDecoder().decode(decrypted);
+    }
+
     async function encryptDraft() {
       const passphrase = document.getElementById('dm-passphrase').value;
       const plaintext = document.getElementById('dm-plaintext').value;
-      const keyMaterial = await sha256Bytes(passphrase);
-      const key = await crypto.subtle.importKey('raw', keyMaterial, { name: 'AES-GCM' }, false, ['encrypt']);
+      const key = await deriveLocalDmKey(passphrase);
       const iv = crypto.getRandomValues(new Uint8Array(12));
       const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(plaintext));
       document.getElementById('dm-ciphertext').value = bytesToBase64(new Uint8Array(encrypted));
@@ -920,18 +1022,45 @@ class AccountDeviceApi:
     }
 
     async function sendDmMessage() {
+      const uid = currentUserId();
+      const dmId = selectedDmId();
+      const keyResp = await request('GET', `/v1/dm/recipient-device-keys?user_id=${encodeURIComponent(uid)}&dm_id=${encodeURIComponent(dmId)}`);
+      const wrapped_keys = [];
+      for (const item of (keyResp.recipient_device_keys || [])) {
+        const digest = await sha256Bytes(`${document.getElementById('dm-passphrase').value}:${item.device_id}`);
+        wrapped_keys.push({
+          recipient_user_id: item.user_id,
+          recipient_device_id: item.device_id,
+          wrapped_key: bytesToBase64(digest),
+        });
+      }
       await request('POST', '/v1/dm/messages', {
-        user_id: currentUserId(),
-        dm_id: selectedDmId(),
+        user_id: uid,
+        dm_id: dmId,
         ciphertext: document.getElementById('dm-ciphertext').value,
         nonce: document.getElementById('dm-nonce').value,
         aad: document.getElementById('dm-aad').value,
         key_ref: document.getElementById('dm-key-ref').value,
+        wrapped_keys,
       });
     }
 
     async function listDmMessages() {
-      await request('GET', `/v1/dm/messages?user_id=${encodeURIComponent(currentUserId())}&dm_id=${encodeURIComponent(selectedDmId())}`);
+      return request('GET', `/v1/dm/messages?user_id=${encodeURIComponent(currentUserId())}&dm_id=${encodeURIComponent(selectedDmId())}`);
+    }
+
+    async function listAndDecryptDmMessages() {
+      const resp = await listDmMessages();
+      const lines = [];
+      for (const msg of (resp.messages || [])) {
+        try {
+          const plain = await decryptDmEnvelope(msg);
+          lines.push(`[${msg.sender_user_id}] ${plain}`);
+        } catch (err) {
+          lines.push(`[${msg.sender_user_id}] <decryption failed>`);
+        }
+      }
+      document.getElementById('dm-decrypted-output').textContent = lines.join('\n') || 'No decrypted messages yet.';
     }
 
     renderProfiles();
@@ -1067,6 +1196,13 @@ class AccountDeviceApi:
                 user_id = (query.get("user_id") or [""])[0]
                 return self._json_response(start_response, "200 OK", {"conversations": self.service.list_dm_conversations(user_id)})
 
+            if method == "GET" and path == "/v1/dm/recipient-device-keys":
+                query = parse_qs(environ.get("QUERY_STRING", ""))
+                user_id = (query.get("user_id") or [""])[0]
+                dm_id = (query.get("dm_id") or [""])[0]
+                keys = self.service.list_dm_recipient_device_keys(user_id, dm_id)
+                return self._json_response(start_response, "200 OK", {"recipient_device_keys": keys})
+
             if method == "POST" and path == "/v1/dm/messages":
                 body = self._read_json(environ)
                 if "content" in body:
@@ -1078,6 +1214,7 @@ class AccountDeviceApi:
                     nonce=body["nonce"],
                     aad=body.get("aad"),
                     key_ref=body.get("key_ref"),
+                    wrapped_keys=body.get("wrapped_keys"),
                 )
                 return self._json_response(start_response, "201 Created", dm_msg)
 
