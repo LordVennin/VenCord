@@ -154,7 +154,7 @@ Enrollment must be logged in audit systems at both gateway and key directory ser
 
 ## Flow 4: Device list and trust-state retrieval
 
-A signed-in client can retrieve all devices bound to the account.
+A signed-in client can retrieve all devices bound to the account. Device metadata returned by this endpoint is designed to support account security UI actions (current-device badge, trust/key status rendering, and rename workflows).
 
 Returned per-device fields:
 
@@ -501,6 +501,34 @@ Response `200`:
       "risk_flags": []
     }
   ]
+}
+```
+
+#### `POST /v1/devices/rename`
+Rename a device owned by the authenticated account.
+
+Request:
+
+```json
+{
+  "user_id": "usr_123",
+  "device_id": "dev_123",
+  "new_display_name": "Work Laptop"
+}
+```
+
+Behavior:
+
+- Requesting `user_id` must own `device_id`; mismatched ownership is rejected.
+- `new_display_name` is required, trimmed, and must pass device-display-name validation.
+
+Response `200`:
+
+```json
+{
+  "device_id": "dev_123",
+  "user_id": "usr_123",
+  "display_name": "Work Laptop"
 }
 ```
 
