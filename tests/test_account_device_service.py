@@ -30,13 +30,18 @@ class AccountDeviceServiceTests(unittest.TestCase):
         store = SQLiteAccountDeviceStore(self.db_file.name)
         verifier = HmacDevelopmentSignatureVerifier(self.secret)
         self.service = AccountDeviceService(store=store, verifier=verifier)
-        self.user_id = self.service.register_password("user@example.com", "VeryStrongPass123!", "user", "User")
+        self.user_id = self.service.register_password("VeryStrongPass123!", "user", "User", email="user@example.com")
         self.service.verify_email(self.user_id)
         identity = self.service.set_account_identity_key(self.user_id, "acct-id-pub-v1")
         self.identity_key_version = identity["identity_key_version"]
 
     def tearDown(self) -> None:
         os.unlink(self.db_file.name)
+
+    def test_register_and_login_without_email(self) -> None:
+        user_id = self.service.register_password("VeryStrongPass123!", "nouseremail", "No User Email")
+        session = self.service.login_password("nouseremail", "VeryStrongPass123!", login_mode="login_username")
+        self.assertEqual(session["user_id"], user_id)
 
     def test_login_and_refresh_rotation(self) -> None:
         session = self.service.login_password("user", "VeryStrongPass123!", login_mode="login_username")
@@ -211,7 +216,7 @@ class AccountDeviceServiceTests(unittest.TestCase):
             signature=signature,
             account_identity_key_version=1,
         )
-        other = self.service.register_password("other-rename@example.com", "VeryStrongPass123!", "otherrename", "Other Rename")
+        other = self.service.register_password("VeryStrongPass123!", "otherrename", "Other Rename", email="other-rename@example.com")
         self.service.verify_email(other)
 
         with self.assertRaises(ValueError):
@@ -248,13 +253,13 @@ class AccountDeviceServiceTests(unittest.TestCase):
         messages = self.service.list_channel_messages(self.user_id, channel["channel_id"])
         self.assertEqual(len(messages), 1)
 
-        user2 = self.service.register_password("other@example.com", "VeryStrongPass123!", "other", "Other")
+        user2 = self.service.register_password("VeryStrongPass123!", "other", "Other", email="other@example.com")
         self.service.verify_email(user2)
         with self.assertRaises(ValueError):
             self.service.list_channel_messages(user2, channel["channel_id"])
 
     def test_encrypted_dm_flow(self) -> None:
-        peer = self.service.register_password("peer@example.com", "VeryStrongPass123!", "peer", "Peer")
+        peer = self.service.register_password("VeryStrongPass123!", "peer", "Peer", email="peer@example.com")
         self.service.verify_email(peer)
         dm = self.service.create_dm_conversation(self.user_id, peer)
         sent = self.service.send_dm_message(
@@ -400,7 +405,7 @@ class LegacySchemaMigrationTests(unittest.TestCase):
 
             store = SQLiteAccountDeviceStore(db_file.name)
             service = AccountDeviceService(store=store, verifier=HmacDevelopmentSignatureVerifier('legacy-secret'))
-            user_id = service.register_password('legacy-migrate@example.com', 'VeryStrongPass123!', 'legacymigrate', 'Legacy Migrate')
+            user_id = service.register_password('VeryStrongPass123!', 'legacymigrate', 'Legacy Migrate', email='legacy-migrate@example.com')
             service.verify_email(user_id)
             profile = service.get_profile(user_id)
             self.assertEqual(profile['login_username'], 'legacymigrate')
@@ -470,6 +475,30 @@ class AccountDeviceApiTests(unittest.TestCase):
         status, profile = self._request("GET", "/v1/account/profile-with-identity", query={"user_id": user_id})
         self.assertEqual(status, "200 OK")
         self.assertEqual(profile["identity_key"]["identity_key_version"], 2)
+
+    def test_api_register_username_only_payload(self) -> None:
+        status, data = self._request(
+            "POST",
+            "/v1/auth/register/password",
+            {"password": "VeryStrongPass123!", "login_username": "useronlyapi", "display_username": "User Only"},
+        )
+        self.assertEqual(status, "201 Created")
+        self.assertIn("user_id", data)
+
+    def test_api_register_password_legacy_payload_without_usernames(self) -> None:
+        status, data = self._request(
+            "POST",
+            "/v1/auth/register/password",
+            {"email": "legacy-register@example.com", "password": "VeryStrongPass123!"},
+        )
+        self.assertEqual(status, "201 Created")
+        user_id = data["user_id"]
+
+        self._request("POST", "/v1/auth/verify-email", {"user_id": user_id})
+        status, profile = self._request("GET", "/v1/account/profile", query={"user_id": user_id})
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(profile["login_username"], "legacy_register")
+        self.assertEqual(profile["display_username"], "legacy_register")
 
     def test_api_happy_path_with_server_chat(self) -> None:
         status, data = self._request(

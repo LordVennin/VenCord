@@ -12,37 +12,29 @@ python -m services.account_device.server --host 127.0.0.1 --port 8080 --db-path 
 
 ## 2) (Optional) Open UI
 
-Open `http://127.0.0.1:8080/` in your browser for a simple register/verify/login UI.
+Open `http://127.0.0.1:8080/` in your browser for a simple username-first register/login UI.
 
-## 3) Register an account
+## 3) Register an account (username + password)
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/auth/register/password \
   -H 'Content-Type: application/json' \
-  -d '{"email":"user@example.com","password":"VeryStrongPass123!"}'
+  -d '{"login_username":"user","display_username":"User","password":"VeryStrongPass123!"}'
 ```
 
 Copy `user_id` from the response.
 
-## 4) Verify email (development helper endpoint)
-
-```bash
-curl -sS -X POST http://127.0.0.1:8080/v1/auth/verify-email \
-  -H 'Content-Type: application/json' \
-  -d '{"user_id":"REPLACE_USER_ID"}'
-```
-
-## 5) Login
+## 4) Login
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/auth/login/password \
   -H 'Content-Type: application/json' \
-  -d '{"email":"user@example.com","password":"VeryStrongPass123!","device_id":"dev_cli"}'
+  -d '{"login_username":"user","password":"VeryStrongPass123!","login_mode":"login_username"}'
 ```
 
 Copy `refresh_token` from the response.
 
-## 6) Refresh token
+## 5) Refresh token
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/auth/token/refresh \
@@ -50,7 +42,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/auth/token/refresh \
   -d '{"refresh_token":"REPLACE_REFRESH_TOKEN"}'
 ```
 
-## 7) Enroll a device
+## 6) Enroll a device
 
 Generate a dev signature (HMAC-SHA256):
 
@@ -81,13 +73,13 @@ curl -sS -X POST http://127.0.0.1:8080/v1/devices/enroll \
   }'
 ```
 
-## 8) List devices
+## 7) List devices
 
 ```bash
 curl -sS "http://127.0.0.1:8080/v1/devices?user_id=REPLACE_USER_ID"
 ```
 
-## 9) Revoke a lost device
+## 8) Revoke a lost device
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/devices/lost \
@@ -100,10 +92,10 @@ curl -sS -X POST http://127.0.0.1:8080/v1/devices/lost \
 ## Notes
 - This is a development skeleton; signatures currently use `HmacDevelopmentSignatureVerifier`.
 - Replace with asymmetric verification (for example Ed25519/WebAuthn assertions) before production.
-- `POST /v1/auth/verify-email` is a dev helper, not a production email verification flow.
+- Email verification is deferred in this username-first development skeleton.
 
 
-## 10) Create a server
+## 9) Create a server
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/servers   -H 'Content-Type: application/json'   -d '{"user_id":"REPLACE_USER_ID","name":"My Test Server"}'
@@ -111,7 +103,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/servers   -H 'Content-Type: applicatio
 
 Copy `server_id` from the response.
 
-## 11) Create a channel
+## 10) Create a channel
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/channels   -H 'Content-Type: application/json'   -d '{"user_id":"REPLACE_USER_ID","server_id":"REPLACE_SERVER_ID","name":"general"}'
@@ -119,20 +111,20 @@ curl -sS -X POST http://127.0.0.1:8080/v1/channels   -H 'Content-Type: applicati
 
 Copy `channel_id` from the response.
 
-## 12) Send a server message
+## 11) Send a server message
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/messages   -H 'Content-Type: application/json'   -d '{"user_id":"REPLACE_USER_ID","channel_id":"REPLACE_CHANNEL_ID","content":"Hello from skeleton chat"}'
 ```
 
-## 13) List server messages
+## 12) List server messages
 
 ```bash
 curl -sS "http://127.0.0.1:8080/v1/messages?user_id=REPLACE_USER_ID&channel_id=REPLACE_CHANNEL_ID"
 ```
 
 
-## 14) Create/open DM conversation
+## 13) Create/open DM conversation
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/dm/conversations   -H 'Content-Type: application/json'   -d '{"user_id":"REPLACE_USER_ID","peer_user_id":"REPLACE_PEER_USER_ID"}'
@@ -140,7 +132,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/dm/conversations   -H 'Content-Type: a
 
 Copy `dm_id` from response.
 
-## 15) Send encrypted DM payload
+## 14) Send encrypted DM payload
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/dm/messages   -H 'Content-Type: application/json'   -d '{
@@ -155,14 +147,14 @@ curl -sS -X POST http://127.0.0.1:8080/v1/dm/messages   -H 'Content-Type: applic
 
 > The DM endpoint rejects plaintext `content` payloads by design.
 
-## 16) List encrypted DM payloads
+## 15) List encrypted DM payloads
 
 ```bash
 curl -sS "http://127.0.0.1:8080/v1/dm/messages?user_id=REPLACE_USER_ID&dm_id=REPLACE_DM_ID"
 ```
 
 
-## 17) (Phase B) Fetch recipient device keys for wrapped-key envelopes
+## 16) (Phase B) Fetch recipient device keys for wrapped-key envelopes
 
 ```bash
 curl -sS "http://127.0.0.1:8080/v1/dm/recipient-device-keys?user_id=REPLACE_USER_ID&dm_id=REPLACE_DM_ID"
