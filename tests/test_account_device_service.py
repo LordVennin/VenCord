@@ -169,6 +169,65 @@ class AccountDeviceServiceTests(unittest.TestCase):
         self.assertEqual(updated["trust_state"], "lost")
         self.assertEqual(updated["key_state"], "revoked")
 
+    def test_owner_can_rename_device(self) -> None:
+        signature = _make_signature(self.secret, "rename-pub", "rename-nonce")
+        device = self.service.enroll_device(
+            user_id=self.user_id,
+            display_name="Old Name",
+            platform="linux",
+            app_version="1.0.0",
+            device_public_key="rename-pub",
+            payload_nonce="rename-nonce",
+            signature=signature,
+        )
+
+        renamed = self.service.rename_device(self.user_id, device["device_id"], "  New Device Name  ")
+        self.assertEqual(renamed["display_name"], "New Device Name")
+
+        devices = self.service.list_devices(self.user_id, current_device_id=device["device_id"])
+        self.assertEqual(devices[0]["display_name"], "New Device Name")
+        self.assertEqual(devices[0]["key_state"], "current")
+        self.assertEqual(devices[0]["trust_state"], "active")
+        self.assertIn("is_current_device", devices[0])
+
+    def test_rename_device_non_owner_rejected(self) -> None:
+        signature = _make_signature(self.secret, "rename-owner-pub", "rename-owner-nonce")
+        device = self.service.enroll_device(
+            user_id=self.user_id,
+            display_name="Owner Device",
+            platform="linux",
+            app_version="1.0.0",
+            device_public_key="rename-owner-pub",
+            payload_nonce="rename-owner-nonce",
+            signature=signature,
+        )
+        other = self.service.register_password("other-rename@example.com", "VeryStrongPass123!", "otherrename", "Other Rename")
+        self.service.verify_email(other)
+
+        with self.assertRaises(ValueError):
+            self.service.rename_device(other, device["device_id"], "Not Allowed")
+
+    def test_rename_device_rejects_invalid_display_names(self) -> None:
+        signature = _make_signature(self.secret, "rename-invalid-pub", "rename-invalid-nonce")
+        device = self.service.enroll_device(
+            user_id=self.user_id,
+            display_name="Valid Name",
+            platform="linux",
+            app_version="1.0.0",
+            device_public_key="rename-invalid-pub",
+            payload_nonce="rename-invalid-nonce",
+            signature=signature,
+        )
+
+        with self.assertRaises(ValueError):
+            self.service.rename_device(self.user_id, device["device_id"], "")
+
+        with self.assertRaises(ValueError):
+            self.service.rename_device(self.user_id, device["device_id"], " ")
+
+        with self.assertRaises(ValueError):
+            self.service.rename_device(self.user_id, device["device_id"], "!" * 70)
+
     def test_server_chat_membership(self) -> None:
         server = self.service.create_server(self.user_id, "My Server")
         channel = self.service.create_channel(self.user_id, server["server_id"], "general")
@@ -350,6 +409,132 @@ class AccountDeviceApiTests(unittest.TestCase):
         )
         self.assertEqual(status, "200 OK")
         self.assertEqual(len(listed["messages"]), 1)
+
+    def test_api_device_rename(self) -> None:
+        status, data = self._request(
+            "POST",
+            "/v1/auth/register/password",
+            {
+                "email": "rename-api@example.com",
+                "password": "VeryStrongPass123!",
+                "login_username": "renameapi",
+                "display_username": "Rename Api",
+            },
+        )
+        self.assertEqual(status, "201 Created")
+        user_id = data["user_id"]
+        self._request("POST", "/v1/auth/verify-email", {"user_id": user_id})
+
+        signature = _make_signature(self.secret, "rename-api-pub", "rename-api-nonce")
+        _, enrolled = self._request(
+            "POST",
+            "/v1/devices/enroll",
+            {
+                "user_id": user_id,
+                "display_name": "Rename Me",
+                "platform": "linux",
+                "app_version": "1.0.0",
+                "device_public_key": "rename-api-pub",
+                "payload_nonce": "rename-api-nonce",
+                "signature": signature,
+            },
+        )
+
+        status, renamed = self._request(
+            "POST",
+            "/v1/devices/rename",
+            {"user_id": user_id, "device_id": enrolled["device_id"], "new_display_name": "Renamed API Device"},
+        )
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(renamed["display_name"], "Renamed API Device")
+
+        status, devices = self._request("GET", "/v1/devices", query={"user_id": user_id, "current_device_id": enrolled["device_id"]})
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(devices["devices"][0]["display_name"], "Renamed API Device")
+        self.assertIn("trust_state", devices["devices"][0])
+        self.assertIn("key_state", devices["devices"][0])
+        self.assertIn("is_current_device", devices["devices"][0])
+
+    def test_api_device_rename_non_owner_rejected(self) -> None:
+        _, owner = self._request(
+            "POST",
+            "/v1/auth/register/password",
+            {
+                "email": "rename-owner-api@example.com",
+                "password": "VeryStrongPass123!",
+                "login_username": "renameownerapi",
+                "display_username": "Rename Owner",
+            },
+        )
+        _, other = self._request(
+            "POST",
+            "/v1/auth/register/password",
+            {
+                "email": "rename-other-api@example.com",
+                "password": "VeryStrongPass123!",
+                "login_username": "renameotherapi",
+                "display_username": "Rename Other",
+            },
+        )
+        self._request("POST", "/v1/auth/verify-email", {"user_id": owner["user_id"]})
+        self._request("POST", "/v1/auth/verify-email", {"user_id": other["user_id"]})
+
+        _, enrolled = self._request(
+            "POST",
+            "/v1/devices/enroll",
+            {
+                "user_id": owner["user_id"],
+                "display_name": "Owner Device",
+                "platform": "linux",
+                "app_version": "1.0.0",
+                "device_public_key": "rename-owner-api-pub",
+                "payload_nonce": "rename-owner-api-nonce",
+                "signature": _make_signature(self.secret, "rename-owner-api-pub", "rename-owner-api-nonce"),
+            },
+        )
+
+        status, body = self._request(
+            "POST",
+            "/v1/devices/rename",
+            {"user_id": other["user_id"], "device_id": enrolled["device_id"], "new_display_name": "Should Fail"},
+        )
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("device not found", body["error"]["message"])
+
+    def test_api_device_rename_rejects_invalid_display_name(self) -> None:
+        _, owner = self._request(
+            "POST",
+            "/v1/auth/register/password",
+            {
+                "email": "rename-invalid-api@example.com",
+                "password": "VeryStrongPass123!",
+                "login_username": "renameinvalidapi",
+                "display_username": "Rename Invalid",
+            },
+        )
+        self._request("POST", "/v1/auth/verify-email", {"user_id": owner["user_id"]})
+
+        _, enrolled = self._request(
+            "POST",
+            "/v1/devices/enroll",
+            {
+                "user_id": owner["user_id"],
+                "display_name": "Owner Device",
+                "platform": "linux",
+                "app_version": "1.0.0",
+                "device_public_key": "rename-invalid-api-pub",
+                "payload_nonce": "rename-invalid-api-nonce",
+                "signature": _make_signature(self.secret, "rename-invalid-api-pub", "rename-invalid-api-nonce"),
+            },
+        )
+
+        status, body = self._request(
+            "POST",
+            "/v1/devices/rename",
+            {"user_id": owner["user_id"], "device_id": enrolled["device_id"], "new_display_name": "   "},
+        )
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("invalid device display_name", body["error"]["message"])
 
     def test_api_login_email_compatibility(self) -> None:
         status, data = self._request(

@@ -17,6 +17,7 @@ TrustState = Literal["active", "pending_verification", "revoked", "lost", "compr
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 LOGIN_USERNAME_REGEX = re.compile(r"^[a-z0-9_]{3,32}$")
 DISPLAY_USERNAME_REGEX = re.compile(r"^[A-Za-z0-9 _.-]{1,32}$")
+DEVICE_DISPLAY_NAME_REGEX = re.compile(r"^[A-Za-z0-9 _.-]{1,64}$")
 
 
 def _utc_now() -> datetime:
@@ -225,6 +226,13 @@ class AccountDeviceService:
         if not row:
             raise ValueError("unknown user")
 
+    @staticmethod
+    def validate_device_display_name(display_name: str) -> str:
+        normalized = display_name.strip()
+        if not DEVICE_DISPLAY_NAME_REGEX.match(normalized):
+            raise ValueError("invalid device display_name")
+        return normalized
+
     def _require_server_member(self, server_id: str, user_id: str) -> None:
         row = self.store.conn.execute(
             "SELECT 1 FROM server_members WHERE server_id=? AND user_id=?", (server_id, user_id)
@@ -392,6 +400,7 @@ class AccountDeviceService:
         signature: str,
     ) -> dict[str, Any]:
         self._require_user(user_id)
+        normalized_display_name = self.validate_device_display_name(display_name)
         normalized_fingerprint = self._normalize_device_fingerprint(device_fingerprint)
         if not self.verifier.verify(device_public_key, payload_nonce, signature):
             raise ValueError("invalid device registration signature")
@@ -409,7 +418,7 @@ class AccountDeviceService:
                     device_id,
                     user_id,
                     normalized_fingerprint,
-                    display_name,
+                    normalized_display_name,
                     platform,
                     app_version,
                     device_public_key,
@@ -426,7 +435,7 @@ class AccountDeviceService:
             "device_id": device_id,
             "user_id": user_id,
             "device_fingerprint": normalized_fingerprint,
-            "display_name": display_name,
+            "display_name": normalized_display_name,
             "platform": platform,
             "app_version": app_version,
             "trust_state": "active",
@@ -594,6 +603,7 @@ class AccountDeviceService:
                 "device_id": row["device_id"],
                 "display_name": row["display_name"],
                 "platform": row["platform"],
+                "app_version": row["app_version"],
                 "created_at": row["created_at"],
                 "last_seen_at": row["last_seen_at"],
                 "trust_state": row["trust_state"],
@@ -602,6 +612,25 @@ class AccountDeviceService:
             }
             for row in rows
         ]
+
+    def rename_device(self, user_id: str, device_id: str, new_display_name: str) -> dict[str, Any]:
+        self._require_user(user_id)
+        normalized_display_name = self.validate_device_display_name(new_display_name)
+
+        updated = self.store.conn.execute(
+            "UPDATE devices SET display_name=? WHERE user_id=? AND device_id=?",
+            (normalized_display_name, user_id, device_id),
+        ).rowcount
+        if updated == 0:
+            self.store.conn.commit()
+            raise ValueError("device not found")
+
+        self.store.conn.commit()
+        return {
+            "device_id": device_id,
+            "user_id": user_id,
+            "display_name": normalized_display_name,
+        }
 
     def mark_device_lost(self, user_id: str, device_id: str, revoke_all_sessions: bool = False) -> None:
         updated = self.store.conn.execute(
@@ -1423,6 +1452,11 @@ class AccountDeviceApi:
                 user_id = (query.get("user_id") or [""])[0]
                 current = (query.get("current_device_id") or [None])[0]
                 return self._json_response(start_response, "200 OK", {"devices": self.service.list_devices(user_id, current)})
+
+            if method == "POST" and path == "/v1/devices/rename":
+                body = self._read_json(environ)
+                renamed = self.service.rename_device(body["user_id"], body["device_id"], body["new_display_name"])
+                return self._json_response(start_response, "200 OK", renamed)
 
             if method == "POST" and path == "/v1/devices/lost":
                 body = self._read_json(environ)
