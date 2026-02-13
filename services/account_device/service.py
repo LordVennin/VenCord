@@ -90,6 +90,7 @@ class SQLiteAccountDeviceStore:
             CREATE TABLE IF NOT EXISTS devices (
               device_id TEXT PRIMARY KEY,
               user_id TEXT NOT NULL,
+              device_fingerprint TEXT NOT NULL,
               display_name TEXT NOT NULL,
               platform TEXT NOT NULL,
               app_version TEXT NOT NULL,
@@ -98,6 +99,7 @@ class SQLiteAccountDeviceStore:
               key_state TEXT NOT NULL,
               created_at TEXT NOT NULL,
               last_seen_at TEXT NOT NULL,
+              UNIQUE(user_id, device_fingerprint),
               FOREIGN KEY(user_id) REFERENCES accounts(user_id)
             );
             CREATE TABLE IF NOT EXISTS servers (
@@ -170,7 +172,21 @@ class SQLiteAccountDeviceStore:
             );
             """
         )
+        self._ensure_devices_fingerprint_column()
         self.conn.commit()
+
+    def _ensure_devices_fingerprint_column(self) -> None:
+        columns = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(devices)").fetchall()
+        }
+        if "device_fingerprint" not in columns:
+            self.conn.execute("ALTER TABLE devices ADD COLUMN device_fingerprint TEXT")
+            self.conn.execute(
+                "UPDATE devices SET device_fingerprint = COALESCE(device_fingerprint, device_id)"
+            )
+            self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_user_fingerprint ON devices(user_id, device_fingerprint)")
+            self.conn.commit()
 
 
 class AccountDeviceService:
@@ -307,13 +323,19 @@ class AccountDeviceService:
             (normalized_login_username,),
         ).fetchone()
 
-    def login_password(
+    @staticmethod
+    def _normalize_device_fingerprint(device_fingerprint: str) -> str:
+        normalized = device_fingerprint.strip().lower()
+        if not normalized:
+            raise ValueError("device fingerprint required")
+        return normalized
+
+    def _authenticate_password(
         self,
         login_identifier: str,
         password: str,
-        device_id: Optional[str] = None,
         login_mode: Literal["email", "login_username"] = "email",
-    ) -> dict[str, Any]:
+    ) -> sqlite3.Row:
         if login_mode == "email":
             account = self._get_account_by_email(login_identifier)
         elif login_mode == "login_username":
@@ -329,11 +351,17 @@ class AccountDeviceService:
         expected = self._hash_password(password, account["password_salt"])
         if not hmac.compare_digest(expected, account["password_hash"]):
             raise ValueError("invalid credentials")
+        return account
 
-        device_id = device_id or f"dev_{secrets.token_hex(6)}"
-        session = Session(
-            session_id=f"sess_{secrets.token_hex(8)}", user_id=account["user_id"], device_id=device_id
-        )
+    def _create_session_for_user(self, user_id: str, device_id: str) -> dict[str, Any]:
+        account = self.store.conn.execute(
+            "SELECT login_username, display_username FROM accounts WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+        if not account:
+            raise ValueError("unknown user")
+
+        session = Session(session_id=f"sess_{secrets.token_hex(8)}", user_id=user_id, device_id=device_id)
         self.store.conn.execute(
             "INSERT INTO sessions(session_id,user_id,device_id,revoked,created_at) VALUES(?,?,?,?,?)",
             (session.session_id, session.user_id, session.device_id, 0, _utc_now().isoformat()),
@@ -351,6 +379,116 @@ class AccountDeviceService:
             "access_token": access,
             "refresh_token": refresh,
         }
+
+    def _create_device(
+        self,
+        user_id: str,
+        device_fingerprint: str,
+        display_name: str,
+        platform: str,
+        app_version: str,
+        device_public_key: str,
+        payload_nonce: str,
+        signature: str,
+    ) -> dict[str, Any]:
+        self._require_user(user_id)
+        normalized_fingerprint = self._normalize_device_fingerprint(device_fingerprint)
+        if not self.verifier.verify(device_public_key, payload_nonce, signature):
+            raise ValueError("invalid device registration signature")
+
+        device_id = f"dev_{secrets.token_hex(6)}"
+        now = _utc_now().isoformat()
+        try:
+            self.store.conn.execute(
+                """
+                INSERT INTO devices(device_id,user_id,device_fingerprint,display_name,platform,app_version,device_public_key,
+                                    trust_state,key_state,created_at,last_seen_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    device_id,
+                    user_id,
+                    normalized_fingerprint,
+                    display_name,
+                    platform,
+                    app_version,
+                    device_public_key,
+                    "active",
+                    "current",
+                    now,
+                    now,
+                ),
+            )
+            self.store.conn.commit()
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("device already registered") from exc
+        return {
+            "device_id": device_id,
+            "user_id": user_id,
+            "device_fingerprint": normalized_fingerprint,
+            "display_name": display_name,
+            "platform": platform,
+            "app_version": app_version,
+            "trust_state": "active",
+            "key_state": "current",
+            "created_at": now,
+            "last_seen_at": now,
+        }
+
+    def login_password(
+        self,
+        login_identifier: str,
+        password: str,
+        device_id: Optional[str] = None,
+        login_mode: Literal["email", "login_username"] = "email",
+    ) -> dict[str, Any]:
+        if device_id:
+            raise ValueError("free-form device_id injection is deprecated; use login_with_device")
+        account = self._authenticate_password(login_identifier, password, login_mode)
+        return self._create_session_for_user(account["user_id"], f"dev_{secrets.token_hex(6)}")
+
+    def login_with_device(
+        self,
+        login_identifier: str,
+        password: str,
+        device_fingerprint: str,
+        registration_payload: Optional[dict[str, str]] = None,
+        login_mode: Literal["email", "login_username"] = "email",
+    ) -> dict[str, Any]:
+        account = self._authenticate_password(login_identifier, password, login_mode)
+        normalized_fingerprint = self._normalize_device_fingerprint(device_fingerprint)
+        existing_device = self.store.conn.execute(
+            "SELECT device_id FROM devices WHERE user_id=? AND device_fingerprint=?",
+            (account["user_id"], normalized_fingerprint),
+        ).fetchone()
+
+        if existing_device:
+            self.store.conn.execute(
+                "UPDATE devices SET last_seen_at=? WHERE user_id=? AND device_fingerprint=?",
+                (_utc_now().isoformat(), account["user_id"], normalized_fingerprint),
+            )
+            self.store.conn.commit()
+            return self._create_session_for_user(account["user_id"], existing_device["device_id"])
+
+        if registration_payload is None:
+            raise ValueError("device registration payload required for unknown device")
+
+        required_fields = ("display_name", "platform", "app_version", "device_public_key", "payload_nonce", "signature")
+        for field in required_fields:
+            if not registration_payload.get(field, "").strip():
+                raise ValueError(f"{field} required")
+
+        enrolled = self._create_device(
+            user_id=account["user_id"],
+            device_fingerprint=normalized_fingerprint,
+            display_name=registration_payload["display_name"],
+            platform=registration_payload["platform"],
+            app_version=registration_payload["app_version"],
+            device_public_key=registration_payload["device_public_key"],
+            payload_nonce=registration_payload["payload_nonce"],
+            signature=registration_payload["signature"],
+        )
+        return self._create_session_for_user(account["user_id"], enrolled["device_id"])
 
     def _mint_access_token(self, session: Session) -> dict[str, str]:
         return {
@@ -433,44 +571,19 @@ class AccountDeviceService:
         device_public_key: str,
         payload_nonce: str,
         signature: str,
+        device_fingerprint: Optional[str] = None,
     ) -> dict[str, Any]:
-        self._require_user(user_id)
-        if not self.verifier.verify(device_public_key, payload_nonce, signature):
-            raise ValueError("invalid device registration signature")
-
-        device_id = f"dev_{secrets.token_hex(6)}"
-        now = _utc_now().isoformat()
-        self.store.conn.execute(
-            """
-            INSERT INTO devices(device_id,user_id,display_name,platform,app_version,device_public_key,
-                                trust_state,key_state,created_at,last_seen_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?)
-            """,
-            (
-                device_id,
-                user_id,
-                display_name,
-                platform,
-                app_version,
-                device_public_key,
-                "active",
-                "current",
-                now,
-                now,
-            ),
+        fingerprint = device_fingerprint or device_public_key
+        return self._create_device(
+            user_id=user_id,
+            device_fingerprint=fingerprint,
+            display_name=display_name,
+            platform=platform,
+            app_version=app_version,
+            device_public_key=device_public_key,
+            payload_nonce=payload_nonce,
+            signature=signature,
         )
-        self.store.conn.commit()
-        return {
-            "device_id": device_id,
-            "user_id": user_id,
-            "display_name": display_name,
-            "platform": platform,
-            "app_version": app_version,
-            "trust_state": "active",
-            "key_state": "current",
-            "created_at": now,
-            "last_seen_at": now,
-        }
 
     def list_devices(self, user_id: str, current_device_id: Optional[str] = None) -> list[dict[str, Any]]:
         rows = self.store.conn.execute(
@@ -1257,12 +1370,22 @@ class AccountDeviceApi:
                 if login_identifier is None:
                     raise ValueError("login identifier required")
 
-                result = self.service.login_password(
-                    login_identifier,
-                    body["password"],
-                    body.get("device_id"),
-                    login_mode=login_mode,
-                )
+                device = body.get("device")
+                if device:
+                    result = self.service.login_with_device(
+                        login_identifier=login_identifier,
+                        password=body["password"],
+                        device_fingerprint=device.get("fingerprint", ""),
+                        registration_payload=device.get("registration"),
+                        login_mode=login_mode,
+                    )
+                else:
+                    result = self.service.login_password(
+                        login_identifier,
+                        body["password"],
+                        body.get("device_id"),
+                        login_mode=login_mode,
+                    )
                 return self._json_response(start_response, "200 OK", result)
 
             if method == "POST" and path == "/v1/auth/token/refresh":
@@ -1291,6 +1414,7 @@ class AccountDeviceApi:
                     body["device_public_key"],
                     body["payload_nonce"],
                     body["signature"],
+                    body.get("device_fingerprint"),
                 )
                 return self._json_response(start_response, "200 OK", result)
 
