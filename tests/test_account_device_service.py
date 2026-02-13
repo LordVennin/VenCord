@@ -29,7 +29,7 @@ class AccountDeviceServiceTests(unittest.TestCase):
         store = SQLiteAccountDeviceStore(self.db_file.name)
         verifier = HmacDevelopmentSignatureVerifier(self.secret)
         self.service = AccountDeviceService(store=store, verifier=verifier)
-        self.user_id = self.service.register_password("user@example.com", "VeryStrongPass123!")
+        self.user_id = self.service.register_password("user@example.com", "VeryStrongPass123!", "user", "User")
         self.service.verify_email(self.user_id)
 
     def tearDown(self) -> None:
@@ -92,13 +92,13 @@ class AccountDeviceServiceTests(unittest.TestCase):
         messages = self.service.list_channel_messages(self.user_id, channel["channel_id"])
         self.assertEqual(len(messages), 1)
 
-        user2 = self.service.register_password("other@example.com", "VeryStrongPass123!")
+        user2 = self.service.register_password("other@example.com", "VeryStrongPass123!", "other", "Other")
         self.service.verify_email(user2)
         with self.assertRaises(ValueError):
             self.service.list_channel_messages(user2, channel["channel_id"])
 
     def test_encrypted_dm_flow(self) -> None:
-        peer = self.service.register_password("peer@example.com", "VeryStrongPass123!")
+        peer = self.service.register_password("peer@example.com", "VeryStrongPass123!", "peer", "Peer")
         self.service.verify_email(peer)
         dm = self.service.create_dm_conversation(self.user_id, peer)
         sent = self.service.send_dm_message(
@@ -121,6 +121,26 @@ class AccountDeviceServiceTests(unittest.TestCase):
         self.assertIn("ciphertext", messages[0])
         self.assertNotIn("content", messages[0])
         self.assertEqual(len(messages[0]["wrapped_keys"]), 2)
+
+
+    def test_login_username_uniqueness_collision(self) -> None:
+        with self.assertRaises(ValueError):
+            self.service.register_password(
+                "other-collision@example.com",
+                "VeryStrongPass123!",
+                "user",
+                "Collision",
+            )
+
+    def test_display_username_update_and_get_profile(self) -> None:
+        profile = self.service.get_profile(self.user_id)
+        self.assertEqual(profile["login_username"], "user")
+        self.assertEqual(profile["display_username"], "User")
+
+        self.service.update_display_username(self.user_id, "User Prime")
+        updated = self.service.get_profile(self.user_id)
+        self.assertEqual(updated["display_username"], "User Prime")
+
 
 
 class AccountDeviceApiTests(unittest.TestCase):
@@ -161,14 +181,14 @@ class AccountDeviceApiTests(unittest.TestCase):
 
     def test_api_happy_path_with_server_chat(self) -> None:
         status, data = self._request(
-            "POST", "/v1/auth/register/password", {"email": "api@example.com", "password": "VeryStrongPass123!"}
+            "POST", "/v1/auth/register/password", {"email": "api@example.com", "password": "VeryStrongPass123!", "login_username": "api", "display_username": "Api"}
         )
         self.assertEqual(status, "201 Created")
         user_id = data["user_id"]
 
         self._request("POST", "/v1/auth/verify-email", {"user_id": user_id})
         _, login = self._request(
-            "POST", "/v1/auth/login/password", {"email": "api@example.com", "password": "VeryStrongPass123!"}
+            "POST", "/v1/auth/login/password", {"email": "api@example.com", "password": "VeryStrongPass123!", "login_username": "api", "display_username": "Api"}
         )
         self.assertIn("refresh_token", login)
 
@@ -210,12 +230,42 @@ class AccountDeviceApiTests(unittest.TestCase):
         self.assertEqual(status, "200 OK")
         self.assertEqual(len(listed["messages"]), 1)
 
+    def test_api_profile_endpoints(self) -> None:
+        status, data = self._request(
+            "POST",
+            "/v1/auth/register/password",
+            {
+                "email": "profile@example.com",
+                "password": "VeryStrongPass123!",
+                "login_username": "profile",
+                "display_username": "Profile User",
+            },
+        )
+        self.assertEqual(status, "201 Created")
+        user_id = data["user_id"]
+
+        status, profile = self._request("GET", "/v1/account/profile", query={"user_id": user_id})
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(profile["login_username"], "profile")
+        self.assertEqual(profile["display_username"], "Profile User")
+
+        status, body = self._request(
+            "POST",
+            "/v1/account/profile/display-username",
+            {"user_id": user_id, "new_display_username": "Updated Profile"},
+        )
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(body["status"], "updated")
+
+        _, updated = self._request("GET", "/v1/account/profile", query={"user_id": user_id})
+        self.assertEqual(updated["display_username"], "Updated Profile")
+
     def test_api_encrypted_dm_rejects_plaintext_field(self) -> None:
         _, user = self._request(
-            "POST", "/v1/auth/register/password", {"email": "dm1@example.com", "password": "VeryStrongPass123!"}
+            "POST", "/v1/auth/register/password", {"email": "dm1@example.com", "password": "VeryStrongPass123!", "login_username": "dm1", "display_username": "Dm One"}
         )
         _, peer = self._request(
-            "POST", "/v1/auth/register/password", {"email": "dm2@example.com", "password": "VeryStrongPass123!"}
+            "POST", "/v1/auth/register/password", {"email": "dm2@example.com", "password": "VeryStrongPass123!", "login_username": "dm2", "display_username": "Dm Two"}
         )
         self._request("POST", "/v1/auth/verify-email", {"user_id": user["user_id"]})
         self._request("POST", "/v1/auth/verify-email", {"user_id": peer["user_id"]})
@@ -241,10 +291,10 @@ class AccountDeviceApiTests(unittest.TestCase):
 
     def test_api_dm_wrapped_keys_roundtrip(self) -> None:
         _, user = self._request(
-            "POST", "/v1/auth/register/password", {"email": "wk1@example.com", "password": "VeryStrongPass123!"}
+            "POST", "/v1/auth/register/password", {"email": "wk1@example.com", "password": "VeryStrongPass123!", "login_username": "wk1", "display_username": "Wk One"}
         )
         _, peer = self._request(
-            "POST", "/v1/auth/register/password", {"email": "wk2@example.com", "password": "VeryStrongPass123!"}
+            "POST", "/v1/auth/register/password", {"email": "wk2@example.com", "password": "VeryStrongPass123!", "login_username": "wk2", "display_username": "Wk Two"}
         )
         self._request("POST", "/v1/auth/verify-email", {"user_id": user["user_id"]})
         self._request("POST", "/v1/auth/verify-email", {"user_id": peer["user_id"]})
