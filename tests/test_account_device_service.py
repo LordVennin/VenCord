@@ -36,13 +36,13 @@ class AccountDeviceServiceTests(unittest.TestCase):
         os.unlink(self.db_file.name)
 
     def test_login_and_refresh_rotation(self) -> None:
-        session = self.service.login_password("user@example.com", "VeryStrongPass123!")
+        session = self.service.login_password("user", "VeryStrongPass123!", login_mode="login_username")
         rotated = self.service.refresh_session(session["refresh_token"])
         self.assertIn("access_token", rotated)
         self.assertEqual(rotated["previous_refresh_state"], "rotated")
 
     def test_refresh_reuse_revokes_sessions(self) -> None:
-        session = self.service.login_password("user@example.com", "VeryStrongPass123!")
+        session = self.service.login_password("user", "VeryStrongPass123!", login_mode="login_username")
         old_refresh = session["refresh_token"]
         self.service.refresh_session(old_refresh)
 
@@ -53,13 +53,13 @@ class AccountDeviceServiceTests(unittest.TestCase):
         self.assertTrue(all(row[0] == 1 for row in rows))
 
     def test_persistence_across_service_restarts(self) -> None:
-        self.service.login_password("user@example.com", "VeryStrongPass123!", device_id="dev_persist")
+        self.service.login_password("user", "VeryStrongPass123!", device_id="dev_persist", login_mode="login_username")
 
         restarted = AccountDeviceService(
             store=SQLiteAccountDeviceStore(self.db_file.name),
             verifier=HmacDevelopmentSignatureVerifier(self.secret),
         )
-        session = restarted.login_password("user@example.com", "VeryStrongPass123!", device_id="dev_persist2")
+        session = restarted.login_password("user", "VeryStrongPass123!", device_id="dev_persist2", login_mode="login_username")
         self.assertEqual(session["user_id"], self.user_id)
 
     def test_device_enrollment_and_lost(self) -> None:
@@ -141,6 +141,18 @@ class AccountDeviceServiceTests(unittest.TestCase):
         updated = self.service.get_profile(self.user_id)
         self.assertEqual(updated["display_username"], "User Prime")
 
+    def test_login_with_username_returns_profile_basics(self) -> None:
+        session = self.service.login_password("user", "VeryStrongPass123!", login_mode="login_username")
+        self.assertEqual(session["login_username"], "user")
+        self.assertEqual(session["display_username"], "User")
+
+    def test_email_login_compatibility(self) -> None:
+        session = self.service.login_password("user@example.com", "VeryStrongPass123!", login_mode="email")
+        self.assertEqual(session["user_id"], self.user_id)
+
+    def test_login_fails_for_unknown_username(self) -> None:
+        with self.assertRaises(ValueError):
+            self.service.login_password("missing_user", "VeryStrongPass123!", login_mode="login_username")
 
 
 class AccountDeviceApiTests(unittest.TestCase):
@@ -188,9 +200,10 @@ class AccountDeviceApiTests(unittest.TestCase):
 
         self._request("POST", "/v1/auth/verify-email", {"user_id": user_id})
         _, login = self._request(
-            "POST", "/v1/auth/login/password", {"email": "api@example.com", "password": "VeryStrongPass123!", "login_username": "api", "display_username": "Api"}
+            "POST", "/v1/auth/login/password", {"login_username": "api", "password": "VeryStrongPass123!", "login_mode": "login_username"}
         )
         self.assertIn("refresh_token", login)
+        self.assertEqual(login["display_username"], "Api")
 
         signature = _make_signature(self.secret, "pub-api", "nonce-api")
         _, enrolled = self._request(
@@ -229,6 +242,37 @@ class AccountDeviceApiTests(unittest.TestCase):
         )
         self.assertEqual(status, "200 OK")
         self.assertEqual(len(listed["messages"]), 1)
+
+    def test_api_login_email_compatibility(self) -> None:
+        status, data = self._request(
+            "POST",
+            "/v1/auth/register/password",
+            {
+                "email": "legacy@example.com",
+                "password": "VeryStrongPass123!",
+                "login_username": "legacy",
+                "display_username": "Legacy",
+            },
+        )
+        self.assertEqual(status, "201 Created")
+        self._request("POST", "/v1/auth/verify-email", {"user_id": data["user_id"]})
+
+        status, login = self._request(
+            "POST",
+            "/v1/auth/login/password",
+            {"email": "legacy@example.com", "password": "VeryStrongPass123!", "login_mode": "email"},
+        )
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(login["display_username"], "Legacy")
+
+    def test_api_login_unknown_username_fails(self) -> None:
+        status, body = self._request(
+            "POST",
+            "/v1/auth/login/password",
+            {"login_username": "unknown", "password": "VeryStrongPass123!", "login_mode": "login_username"},
+        )
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("invalid credentials", body["error"]["message"])
 
     def test_api_profile_endpoints(self) -> None:
         status, data = self._request(

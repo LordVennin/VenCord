@@ -300,8 +300,27 @@ class AccountDeviceService:
     def _get_account_by_email(self, email: str) -> Optional[sqlite3.Row]:
         return self.store.conn.execute("SELECT * FROM accounts WHERE email=?", (email,)).fetchone()
 
-    def login_password(self, email: str, password: str, device_id: Optional[str] = None) -> dict[str, Any]:
-        account = self._get_account_by_email(email)
+    def _get_account_by_login_username(self, login_username: str) -> Optional[sqlite3.Row]:
+        normalized_login_username = self.normalize_login_username(login_username)
+        return self.store.conn.execute(
+            "SELECT * FROM accounts WHERE login_username=?",
+            (normalized_login_username,),
+        ).fetchone()
+
+    def login_password(
+        self,
+        login_identifier: str,
+        password: str,
+        device_id: Optional[str] = None,
+        login_mode: Literal["email", "login_username"] = "email",
+    ) -> dict[str, Any]:
+        if login_mode == "email":
+            account = self._get_account_by_email(login_identifier)
+        elif login_mode == "login_username":
+            account = self._get_account_by_login_username(login_identifier)
+        else:
+            raise ValueError("invalid login mode")
+
         if not account:
             raise ValueError("invalid credentials")
         if account["email_verified"] == 0:
@@ -327,6 +346,8 @@ class AccountDeviceService:
             "user_id": session.user_id,
             "session_id": session.session_id,
             "device_id": session.device_id,
+            "login_username": account["login_username"],
+            "display_username": account["display_username"],
             "access_token": access,
             "refresh_token": refresh,
         }
@@ -1223,7 +1244,25 @@ class AccountDeviceApi:
 
             if method == "POST" and path == "/v1/auth/login/password":
                 body = self._read_json(environ)
-                result = self.service.login_password(body["email"], body["password"], body.get("device_id"))
+                login_mode = body.get("login_mode")
+                login_identifier = body.get("login_identifier")
+
+                if "login_username" in body:
+                    login_identifier = body["login_username"]
+                    login_mode = login_mode or "login_username"
+                elif "email" in body:
+                    login_identifier = body["email"]
+                    login_mode = login_mode or "email"
+
+                if login_identifier is None:
+                    raise ValueError("login identifier required")
+
+                result = self.service.login_password(
+                    login_identifier,
+                    body["password"],
+                    body.get("device_id"),
+                    login_mode=login_mode,
+                )
                 return self._json_response(start_response, "200 OK", result)
 
             if method == "POST" and path == "/v1/auth/token/refresh":
