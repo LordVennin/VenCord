@@ -189,7 +189,6 @@ class SQLiteAccountDeviceStore:
             """
         )
         self._ensure_devices_fingerprint_column()
-        self._ensure_account_username_columns()
         self._ensure_account_identity_columns()
         self._ensure_devices_identity_key_version_column()
         self.conn.commit()
@@ -1391,14 +1390,27 @@ class AccountDeviceApi:
       document.getElementById('dm-nonce').value = bytesToBase64(iv);
     }
 
+    function deriveLoginUsernameFromEmail(email) {
+      const localPart = (email || '').split('@')[0].trim().toLowerCase();
+      const normalized = localPart.replace(/[^a-z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
+      if (normalized.length >= 3) return normalized.slice(0, 32);
+      return `user_${Math.random().toString(36).slice(2, 8)}`;
+    }
+
+    function deriveDisplayUsernameFromEmail(email) {
+      const localPart = (email || '').split('@')[0].trim();
+      const sanitized = localPart.replace(/[^A-Za-z0-9 _.-]/g, ' ').replace(/\s+/g, ' ').trim();
+      if (sanitized.length > 0) return sanitized.slice(0, 32);
+      return 'User';
+    }
+
     async function registerAccount() {
-      const fallbackUsername = `user_${Math.floor(Math.random() * 10000)}`;
-      const loginUsername = document.getElementById('login-username').value || fallbackUsername;
-      const displayUsername = document.getElementById('display-username').value || loginUsername;
+      const email = document.getElementById('email').value;
       const data = await request('POST', '/v1/auth/register/password', {
+        email,
         password: document.getElementById('password').value,
-        login_username: loginUsername,
-        display_username: displayUsername,
+        login_username: deriveLoginUsernameFromEmail(email),
+        display_username: deriveDisplayUsernameFromEmail(email),
       });
       if (data.user_id) {
         document.getElementById('user-id').value = data.user_id;
@@ -1534,6 +1546,22 @@ class AccountDeviceApi:
         return [payload]
 
     @staticmethod
+    def _derive_login_username_from_email(email: str) -> str:
+        local = (email or "").split("@")[0].strip().lower()
+        normalized = re.sub(r"[^a-z0-9_]", "_", local)
+        normalized = re.sub(r"_+", "_", normalized).strip("_")
+        if len(normalized) < 3:
+            normalized = f"user_{secrets.token_hex(3)}"
+        return normalized[:32]
+
+    @staticmethod
+    def _derive_display_username_from_email(email: str) -> str:
+        local = (email or "").split("@")[0].strip()
+        sanitized = re.sub(r"[^A-Za-z0-9 _.-]", " ", local)
+        sanitized = re.sub(r"\s+", " ", sanitized).strip()
+        return (sanitized or "User")[:32]
+
+    @staticmethod
     def _read_json(environ: dict[str, Any]) -> dict[str, Any]:
         length = int(environ.get("CONTENT_LENGTH") or "0")
         raw = environ["wsgi.input"].read(length) if length else b"{}"
@@ -1555,18 +1583,10 @@ class AccountDeviceApi:
 
             if method == "POST" and path == "/v1/auth/register/password":
                 body = self._read_json(environ)
-                source = (body.get("login_username") or body.get("email") or "").strip().lower()
-                inferred_username = re.sub(r"[^a-z0-9_]", "_", source.split("@")[0])
-                if len(inferred_username) < 3:
-                    inferred_username = f"user_{secrets.token_hex(2)}"
-                login_username = body.get("login_username") or inferred_username
-                display_username = body.get("display_username") or login_username
-                user_id = self.service.register_password(
-                    body["password"],
-                    login_username,
-                    display_username,
-                    email=body.get("email"),
-                )
+                email = body["email"]
+                login_username = body.get("login_username") or self._derive_login_username_from_email(email)
+                display_username = body.get("display_username") or self._derive_display_username_from_email(email)
+                user_id = self.service.register_password(email, body["password"], login_username, display_username)
                 return self._json_response(
                     start_response, "201 Created", {"user_id": user_id, "status": "registered"}
                 )

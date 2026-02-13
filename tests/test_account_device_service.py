@@ -354,66 +354,6 @@ class AccountDeviceServiceTests(unittest.TestCase):
         self.assertEqual(enrolled["account_identity_key_version"], 1)
 
 
-class LegacySchemaMigrationTests(unittest.TestCase):
-    def test_legacy_accounts_table_gets_username_columns(self) -> None:
-        db_file = tempfile.NamedTemporaryFile(delete=False)
-        db_file.close()
-        try:
-            conn = sqlite3.connect(db_file.name)
-            conn.executescript(
-                """
-                CREATE TABLE accounts (
-                  user_id TEXT PRIMARY KEY,
-                  email TEXT UNIQUE NOT NULL,
-                  password_hash TEXT NOT NULL,
-                  password_salt TEXT NOT NULL,
-                  email_verified INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE TABLE sessions (
-                  session_id TEXT PRIMARY KEY,
-                  user_id TEXT NOT NULL,
-                  device_id TEXT NOT NULL,
-                  revoked INTEGER NOT NULL DEFAULT 0,
-                  created_at TEXT NOT NULL
-                );
-                CREATE TABLE refresh_tokens (
-                  token TEXT PRIMARY KEY,
-                  token_id TEXT NOT NULL,
-                  session_id TEXT NOT NULL,
-                  user_id TEXT NOT NULL,
-                  device_id TEXT NOT NULL,
-                  expires_at TEXT NOT NULL,
-                  state TEXT NOT NULL,
-                  created_at TEXT NOT NULL
-                );
-                CREATE TABLE devices (
-                  device_id TEXT PRIMARY KEY,
-                  user_id TEXT NOT NULL,
-                  display_name TEXT NOT NULL,
-                  platform TEXT NOT NULL,
-                  app_version TEXT NOT NULL,
-                  device_public_key TEXT NOT NULL,
-                  trust_state TEXT NOT NULL,
-                  key_state TEXT NOT NULL,
-                  created_at TEXT NOT NULL,
-                  last_seen_at TEXT NOT NULL
-                );
-                """
-            )
-            conn.commit()
-            conn.close()
-
-            store = SQLiteAccountDeviceStore(db_file.name)
-            service = AccountDeviceService(store=store, verifier=HmacDevelopmentSignatureVerifier('legacy-secret'))
-            user_id = service.register_password('VeryStrongPass123!', 'legacymigrate', 'Legacy Migrate', email='legacy-migrate@example.com')
-            service.verify_email(user_id)
-            profile = service.get_profile(user_id)
-            self.assertEqual(profile['login_username'], 'legacymigrate')
-            self.assertEqual(profile['display_username'], 'Legacy Migrate')
-        finally:
-            os.unlink(db_file.name)
-
-
 class AccountDeviceApiTests(unittest.TestCase):
     def setUp(self) -> None:
         secret = "api-secret"
@@ -450,6 +390,23 @@ class AccountDeviceApiTests(unittest.TestCase):
         self.assertEqual(status, "200 OK")
         self.assertIn("Encrypted DM Skeleton", body)
 
+    def test_api_register_password_derives_usernames_when_missing(self) -> None:
+        status, payload = self._request(
+            "POST",
+            "/v1/auth/register/password",
+            {
+                "email": "micha.dev+test@example.com",
+                "password": "VeryStrongPass123!",
+            },
+        )
+        self.assertEqual(status, "201 Created")
+
+        user_id = payload["user_id"]
+        self._request("POST", "/v1/auth/verify-email", {"user_id": user_id})
+        _, profile = self._request("GET", "/v1/account/profile", query={"user_id": user_id})
+        self.assertTrue(profile["login_username"].startswith("micha_dev_test"))
+        self.assertEqual(profile["display_username"], "micha.dev test")
+
     def test_api_account_identity_key_endpoints(self) -> None:
         _, data = self._request(
             "POST", "/v1/auth/register/password", {"email": "identity-api@example.com", "password": "VeryStrongPass123!", "login_username": "identityapi", "display_username": "Identity Api"}
@@ -475,30 +432,6 @@ class AccountDeviceApiTests(unittest.TestCase):
         status, profile = self._request("GET", "/v1/account/profile-with-identity", query={"user_id": user_id})
         self.assertEqual(status, "200 OK")
         self.assertEqual(profile["identity_key"]["identity_key_version"], 2)
-
-    def test_api_register_username_only_payload(self) -> None:
-        status, data = self._request(
-            "POST",
-            "/v1/auth/register/password",
-            {"password": "VeryStrongPass123!", "login_username": "useronlyapi", "display_username": "User Only"},
-        )
-        self.assertEqual(status, "201 Created")
-        self.assertIn("user_id", data)
-
-    def test_api_register_password_legacy_payload_without_usernames(self) -> None:
-        status, data = self._request(
-            "POST",
-            "/v1/auth/register/password",
-            {"email": "legacy-register@example.com", "password": "VeryStrongPass123!"},
-        )
-        self.assertEqual(status, "201 Created")
-        user_id = data["user_id"]
-
-        self._request("POST", "/v1/auth/verify-email", {"user_id": user_id})
-        status, profile = self._request("GET", "/v1/account/profile", query={"user_id": user_id})
-        self.assertEqual(status, "200 OK")
-        self.assertEqual(profile["login_username"], "legacy_register")
-        self.assertEqual(profile["display_username"], "legacy_register")
 
     def test_api_happy_path_with_server_chat(self) -> None:
         status, data = self._request(
