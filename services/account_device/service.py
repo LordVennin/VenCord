@@ -15,6 +15,8 @@ from urllib.parse import parse_qs
 TrustState = Literal["active", "pending_verification", "revoked", "lost", "compromised"]
 
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+LOGIN_USERNAME_REGEX = re.compile(r"^[a-z0-9_]{3,32}$")
+DISPLAY_USERNAME_REGEX = re.compile(r"^[A-Za-z0-9 _.-]{1,32}$")
 
 
 def _utc_now() -> datetime:
@@ -59,6 +61,8 @@ class SQLiteAccountDeviceStore:
             CREATE TABLE IF NOT EXISTS accounts (
               user_id TEXT PRIMARY KEY,
               email TEXT UNIQUE NOT NULL,
+              login_username TEXT UNIQUE NOT NULL,
+              display_username TEXT NOT NULL,
               password_hash TEXT NOT NULL,
               password_salt TEXT NOT NULL,
               email_verified INTEGER NOT NULL DEFAULT 0
@@ -186,6 +190,20 @@ class AccountDeviceService:
     def _hash_password(password: str, salt: str) -> str:
         return hashlib.scrypt(password.encode(), salt=salt.encode(), n=2**14, r=8, p=1).hex()
 
+    @staticmethod
+    def normalize_login_username(login_username: str) -> str:
+        normalized = login_username.strip().lower()
+        if not LOGIN_USERNAME_REGEX.match(normalized):
+            raise ValueError("invalid login_username")
+        return normalized
+
+    @staticmethod
+    def validate_display_username(display_username: str) -> str:
+        normalized = display_username.strip()
+        if not DISPLAY_USERNAME_REGEX.match(normalized):
+            raise ValueError("invalid display_username")
+        return normalized
+
     def _require_user(self, user_id: str) -> None:
         row = self.store.conn.execute("SELECT 1 FROM accounts WHERE user_id=?", (user_id,)).fetchone()
         if not row:
@@ -229,11 +247,13 @@ class AccountDeviceService:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def register_password(self, email: str, password: str) -> str:
+    def register_password(self, email: str, password: str, login_username: str, display_username: str) -> str:
         if not EMAIL_REGEX.match(email):
             raise ValueError("invalid email")
         if len(password) < 12:
             raise ValueError("password too short")
+        normalized_login_username = self.normalize_login_username(login_username)
+        normalized_display_username = self.validate_display_username(display_username)
 
         user_id = f"usr_{secrets.token_hex(6)}"
         salt = secrets.token_hex(16)
@@ -241,14 +261,33 @@ class AccountDeviceService:
 
         try:
             self.store.conn.execute(
-                "INSERT INTO accounts(user_id,email,password_hash,password_salt,email_verified) VALUES(?,?,?,?,0)",
-                (user_id, email, password_hash, salt),
+                "INSERT INTO accounts(user_id,email,login_username,display_username,password_hash,password_salt,email_verified) VALUES(?,?,?,?,?,?,0)",
+                (user_id, email, normalized_login_username, normalized_display_username, password_hash, salt),
             )
             self.store.conn.commit()
         except sqlite3.IntegrityError as exc:
             raise ValueError("account exists") from exc
 
         return user_id
+
+    def update_display_username(self, user_id: str, new_display_username: str) -> None:
+        normalized_display_username = self.validate_display_username(new_display_username)
+        updated = self.store.conn.execute(
+            "UPDATE accounts SET display_username=? WHERE user_id=?",
+            (normalized_display_username, user_id),
+        ).rowcount
+        self.store.conn.commit()
+        if updated == 0:
+            raise ValueError("unknown user")
+
+    def get_profile(self, user_id: str) -> dict[str, str]:
+        row = self.store.conn.execute(
+            "SELECT user_id, login_username, display_username FROM accounts WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError("unknown user")
+        return dict(row)
 
     def verify_email(self, user_id: str) -> None:
         updated = self.store.conn.execute(
@@ -1013,6 +1052,8 @@ class AccountDeviceApi:
       const data = await request('POST', '/v1/auth/register/password', {
         email: document.getElementById('email').value,
         password: document.getElementById('password').value,
+        login_username: document.getElementById('email').value.split('@')[0],
+        display_username: document.getElementById('email').value.split('@')[0],
       });
       if (data.user_id) {
         document.getElementById('user-id').value = data.user_id;
@@ -1170,7 +1211,7 @@ class AccountDeviceApi:
 
             if method == "POST" and path == "/v1/auth/register/password":
                 body = self._read_json(environ)
-                user_id = self.service.register_password(body["email"], body["password"])
+                user_id = self.service.register_password(body["email"], body["password"], body["login_username"], body["display_username"])
                 return self._json_response(
                     start_response, "201 Created", {"user_id": user_id, "status": "pending_email_verification"}
                 )
@@ -1189,6 +1230,17 @@ class AccountDeviceApi:
                 body = self._read_json(environ)
                 result = self.service.refresh_session(body["refresh_token"])
                 return self._json_response(start_response, "200 OK", result)
+
+            if method == "GET" and path == "/v1/account/profile":
+                query = parse_qs(environ.get("QUERY_STRING", ""))
+                user_id = (query.get("user_id") or [""])[0]
+                profile = self.service.get_profile(user_id)
+                return self._json_response(start_response, "200 OK", profile)
+
+            if method == "POST" and path == "/v1/account/profile/display-username":
+                body = self._read_json(environ)
+                self.service.update_display_username(body["user_id"], body["new_display_username"])
+                return self._json_response(start_response, "200 OK", {"status": "updated"})
 
             if method == "POST" and path == "/v1/devices/enroll":
                 body = self._read_json(environ)

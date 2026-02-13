@@ -27,6 +27,8 @@ The following constraints are mandatory:
 ## Roles and identifiers
 
 - `user_id` (string): immutable account identifier.
+- `login_username` (string): immutable login handle, normalized to lowercase and unique globally.
+- `display_username` (string): mutable profile-facing username shown in UI.
 - `device_id` (string): immutable server-issued identifier for a client device.
 - `device_key` (public key): long-lived signing key for a device.
 - `identity_key` (public key): account identity key material used by client cryptographic policy.
@@ -200,9 +202,8 @@ Request:
 {
   "email": "user@example.com",
   "password": "string",
-  "profile": {
-    "display_name": "User"
-  }
+  "login_username": "user",
+  "display_username": "User"
 }
 ```
 
@@ -212,6 +213,44 @@ Response `201`:
 {
   "user_id": "usr_123",
   "status": "pending_email_verification"
+}
+```
+
+Username policy:
+
+- `login_username` is required at registration, normalized to lowercase, and immutable after creation.
+- `display_username` is required at registration and can be changed later by the profile endpoint.
+
+#### `GET /v1/account/profile?user_id=...`
+Return account profile fields.
+
+Response `200`:
+
+```json
+{
+  "user_id": "usr_123",
+  "login_username": "user",
+  "display_username": "User"
+}
+```
+
+#### `POST /v1/account/profile/display-username`
+Update mutable display username.
+
+Request:
+
+```json
+{
+  "user_id": "usr_123",
+  "new_display_username": "User Prime"
+}
+```
+
+Response `200`:
+
+```json
+{
+  "status": "updated"
 }
 ```
 
