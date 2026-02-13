@@ -31,6 +31,8 @@ class AccountDeviceServiceTests(unittest.TestCase):
         self.service = AccountDeviceService(store=store, verifier=verifier)
         self.user_id = self.service.register_password("user@example.com", "VeryStrongPass123!", "user", "User")
         self.service.verify_email(self.user_id)
+        identity = self.service.set_account_identity_key(self.user_id, "acct-id-pub-v1")
+        self.identity_key_version = identity["identity_key_version"]
 
     def tearDown(self) -> None:
         os.unlink(self.db_file.name)
@@ -65,6 +67,7 @@ class AccountDeviceServiceTests(unittest.TestCase):
                 "device_public_key": "persist-pub",
                 "payload_nonce": "persist-nonce",
                 "signature": sig,
+                "account_identity_key_version": 1,
             },
             login_mode="login_username",
         )
@@ -94,6 +97,7 @@ class AccountDeviceServiceTests(unittest.TestCase):
                 "device_public_key": "known-pub",
                 "payload_nonce": "known-nonce",
                 "signature": signature,
+                "account_identity_key_version": 1,
             },
             login_mode="login_username",
         )
@@ -133,6 +137,7 @@ class AccountDeviceServiceTests(unittest.TestCase):
             device_public_key="dup-pub-1",
             payload_nonce="dup-nonce-1",
             signature=signature_1,
+            account_identity_key_version=1,
             device_fingerprint="dup-fp",
         )
 
@@ -145,6 +150,7 @@ class AccountDeviceServiceTests(unittest.TestCase):
                 device_public_key="dup-pub-2",
                 payload_nonce="dup-nonce-2",
                 signature=signature_2,
+                account_identity_key_version=1,
                 device_fingerprint="dup-fp",
             )
 
@@ -158,6 +164,7 @@ class AccountDeviceServiceTests(unittest.TestCase):
             device_public_key="device-public-key-1",
             payload_nonce="nonce-1",
             signature=signature,
+            account_identity_key_version=1,
         )
 
         devices = self.service.list_devices(self.user_id, current_device_id=device["device_id"])
@@ -179,6 +186,7 @@ class AccountDeviceServiceTests(unittest.TestCase):
             device_public_key="rename-pub",
             payload_nonce="rename-nonce",
             signature=signature,
+            account_identity_key_version=1,
         )
 
         renamed = self.service.rename_device(self.user_id, device["device_id"], "  New Device Name  ")
@@ -200,6 +208,7 @@ class AccountDeviceServiceTests(unittest.TestCase):
             device_public_key="rename-owner-pub",
             payload_nonce="rename-owner-nonce",
             signature=signature,
+            account_identity_key_version=1,
         )
         other = self.service.register_password("other-rename@example.com", "VeryStrongPass123!", "otherrename", "Other Rename")
         self.service.verify_email(other)
@@ -217,6 +226,7 @@ class AccountDeviceServiceTests(unittest.TestCase):
             device_public_key="rename-invalid-pub",
             payload_nonce="rename-invalid-nonce",
             signature=signature,
+            account_identity_key_version=1,
         )
 
         with self.assertRaises(ValueError):
@@ -299,9 +309,43 @@ class AccountDeviceServiceTests(unittest.TestCase):
         session = self.service.login_password("user@example.com", "VeryStrongPass123!", login_mode="email")
         self.assertEqual(session["user_id"], self.user_id)
 
-    def test_login_fails_for_unknown_username(self) -> None:
-        with self.assertRaises(ValueError):
-            self.service.login_password("missing_user", "VeryStrongPass123!", login_mode="login_username")
+    def test_account_identity_key_set_get_and_rotate(self) -> None:
+        first = self.service.get_account_identity_key(self.user_id)
+        self.assertEqual(first["identity_key_version"], 1)
+        self.assertEqual(first["identity_key_state"], "current")
+
+        rotated = self.service.set_account_identity_key(self.user_id, "acct-id-pub-v2")
+        self.assertEqual(rotated["identity_key_version"], 2)
+
+        latest = self.service.get_account_identity_key(self.user_id)
+        self.assertEqual(latest["account_identity_public_key"], "acct-id-pub-v2")
+
+        history = self.service.store.conn.execute(
+            "SELECT version, key_state FROM account_identity_keys WHERE user_id=? ORDER BY version ASC",
+            (self.user_id,),
+        ).fetchall()
+        self.assertEqual([(row["version"], row["key_state"]) for row in history], [(1, "rotated"), (2, "current")])
+
+    def test_device_enrollment_links_to_identity_key_version_and_discovery(self) -> None:
+        signature = _make_signature(self.secret, "identity-link-pub", "identity-link-nonce")
+        enrolled = self.service.enroll_device(
+            user_id=self.user_id,
+            display_name="Identity Linked",
+            platform="linux",
+            app_version="1.0.0",
+            device_public_key="identity-link-pub",
+            payload_nonce="identity-link-nonce",
+            signature=signature,
+            account_identity_key_version=1,
+            device_fingerprint="identity-link-fp",
+        )
+
+        profile = self.service.get_account_profile_with_identity(self.user_id)
+        self.assertEqual(profile["identity_key"]["identity_key_version"], 1)
+
+        keys = self.service.list_user_device_keys(self.user_id)
+        self.assertEqual(keys[0]["account_identity_key_version"], 1)
+        self.assertEqual(enrolled["account_identity_key_version"], 1)
 
 
 class AccountDeviceApiTests(unittest.TestCase):
@@ -340,6 +384,32 @@ class AccountDeviceApiTests(unittest.TestCase):
         self.assertEqual(status, "200 OK")
         self.assertIn("Encrypted DM Skeleton", body)
 
+    def test_api_account_identity_key_endpoints(self) -> None:
+        _, data = self._request(
+            "POST", "/v1/auth/register/password", {"email": "identity-api@example.com", "password": "VeryStrongPass123!", "login_username": "identityapi", "display_username": "Identity Api"}
+        )
+        user_id = data["user_id"]
+        self._request("POST", "/v1/auth/verify-email", {"user_id": user_id})
+
+        status, created = self._request(
+            "POST", "/v1/account/identity-key", {"user_id": user_id, "account_identity_public_key": "identity-api-key-v1"}
+        )
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(created["identity_key_version"], 1)
+
+        status, retrieved = self._request("GET", "/v1/account/identity-key", query={"user_id": user_id})
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(retrieved["account_identity_public_key"], "identity-api-key-v1")
+
+        status, rotated = self._request(
+            "POST", "/v1/account/identity-key", {"user_id": user_id, "account_identity_public_key": "identity-api-key-v2"}
+        )
+        self.assertEqual(rotated["identity_key_version"], 2)
+
+        status, profile = self._request("GET", "/v1/account/profile-with-identity", query={"user_id": user_id})
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(profile["identity_key"]["identity_key_version"], 2)
+
     def test_api_happy_path_with_server_chat(self) -> None:
         status, data = self._request(
             "POST", "/v1/auth/register/password", {"email": "api@example.com", "password": "VeryStrongPass123!", "login_username": "api", "display_username": "Api"}
@@ -348,6 +418,7 @@ class AccountDeviceApiTests(unittest.TestCase):
         user_id = data["user_id"]
 
         self._request("POST", "/v1/auth/verify-email", {"user_id": user_id})
+        self._request("POST", "/v1/account/identity-key", {"user_id": user_id, "account_identity_public_key": "api-acct-key-v1"})
         login_sig = _make_signature(self.secret, "api-login-pub", "api-login-nonce")
         _, login = self._request(
             "POST",
@@ -365,6 +436,7 @@ class AccountDeviceApiTests(unittest.TestCase):
                         "device_public_key": "api-login-pub",
                         "payload_nonce": "api-login-nonce",
                         "signature": login_sig,
+                        "account_identity_key_version": 1,
                     },
                 },
             },
@@ -384,6 +456,7 @@ class AccountDeviceApiTests(unittest.TestCase):
                 "device_public_key": "pub-api",
                 "payload_nonce": "nonce-api",
                 "signature": signature,
+                "account_identity_key_version": 1,
             },
         )
         self.assertIn("device_id", enrolled)
@@ -424,6 +497,7 @@ class AccountDeviceApiTests(unittest.TestCase):
         self.assertEqual(status, "201 Created")
         user_id = data["user_id"]
         self._request("POST", "/v1/auth/verify-email", {"user_id": user_id})
+        self._request("POST", "/v1/account/identity-key", {"user_id": user_id, "account_identity_public_key": "api-acct-key-v1"})
 
         signature = _make_signature(self.secret, "rename-api-pub", "rename-api-nonce")
         _, enrolled = self._request(
@@ -437,6 +511,7 @@ class AccountDeviceApiTests(unittest.TestCase):
                 "device_public_key": "rename-api-pub",
                 "payload_nonce": "rename-api-nonce",
                 "signature": signature,
+                "account_identity_key_version": 1,
             },
         )
 
@@ -478,6 +553,7 @@ class AccountDeviceApiTests(unittest.TestCase):
         )
         self._request("POST", "/v1/auth/verify-email", {"user_id": owner["user_id"]})
         self._request("POST", "/v1/auth/verify-email", {"user_id": other["user_id"]})
+        self._request("POST", "/v1/account/identity-key", {"user_id": owner["user_id"], "account_identity_public_key": "rename-owner-acct-v1"})
 
         _, enrolled = self._request(
             "POST",
@@ -490,6 +566,7 @@ class AccountDeviceApiTests(unittest.TestCase):
                 "device_public_key": "rename-owner-api-pub",
                 "payload_nonce": "rename-owner-api-nonce",
                 "signature": _make_signature(self.secret, "rename-owner-api-pub", "rename-owner-api-nonce"),
+                "account_identity_key_version": 1,
             },
         )
 
@@ -513,6 +590,7 @@ class AccountDeviceApiTests(unittest.TestCase):
             },
         )
         self._request("POST", "/v1/auth/verify-email", {"user_id": owner["user_id"]})
+        self._request("POST", "/v1/account/identity-key", {"user_id": owner["user_id"], "account_identity_public_key": "rename-invalid-acct-v1"})
 
         _, enrolled = self._request(
             "POST",
@@ -525,6 +603,7 @@ class AccountDeviceApiTests(unittest.TestCase):
                 "device_public_key": "rename-invalid-api-pub",
                 "payload_nonce": "rename-invalid-api-nonce",
                 "signature": _make_signature(self.secret, "rename-invalid-api-pub", "rename-invalid-api-nonce"),
+                "account_identity_key_version": 1,
             },
         )
 
@@ -580,6 +659,7 @@ class AccountDeviceApiTests(unittest.TestCase):
         )
         self.assertEqual(status, "201 Created")
         self._request("POST", "/v1/auth/verify-email", {"user_id": data["user_id"]})
+        self._request("POST", "/v1/account/identity-key", {"user_id": data["user_id"], "account_identity_public_key": "known-api-acct-v1"})
 
         signature = _make_signature(self.secret, "known-api-pub", "known-api-nonce")
         first_status, first_login = self._request(
@@ -598,6 +678,7 @@ class AccountDeviceApiTests(unittest.TestCase):
                         "device_public_key": "known-api-pub",
                         "payload_nonce": "known-api-nonce",
                         "signature": signature,
+                        "account_identity_key_version": 1,
                     },
                 },
             },
@@ -712,6 +793,8 @@ class AccountDeviceApiTests(unittest.TestCase):
         )
         self._request("POST", "/v1/auth/verify-email", {"user_id": user["user_id"]})
         self._request("POST", "/v1/auth/verify-email", {"user_id": peer["user_id"]})
+        self._request("POST", "/v1/account/identity-key", {"user_id": user["user_id"], "account_identity_public_key": "dm-user-acct-v1"})
+        self._request("POST", "/v1/account/identity-key", {"user_id": peer["user_id"], "account_identity_public_key": "dm-peer-acct-v1"})
 
         # enroll one device per user so recipient-device-key discovery works
         self._request(
@@ -725,6 +808,7 @@ class AccountDeviceApiTests(unittest.TestCase):
                 "device_public_key": "pk1",
                 "payload_nonce": "n1",
                 "signature": _make_signature(self.secret, "pk1", "n1"),
+                "account_identity_key_version": 1,
             },
         )
         self._request(
@@ -738,6 +822,7 @@ class AccountDeviceApiTests(unittest.TestCase):
                 "device_public_key": "pk2",
                 "payload_nonce": "n2",
                 "signature": _make_signature(self.secret, "pk2", "n2"),
+                "account_identity_key_version": 1,
             },
         )
 

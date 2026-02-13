@@ -66,7 +66,11 @@ class SQLiteAccountDeviceStore:
               display_username TEXT NOT NULL,
               password_hash TEXT NOT NULL,
               password_salt TEXT NOT NULL,
-              email_verified INTEGER NOT NULL DEFAULT 0
+              email_verified INTEGER NOT NULL DEFAULT 0,
+              account_identity_public_key TEXT,
+              current_identity_key_version INTEGER,
+              identity_key_state TEXT,
+              identity_key_updated_at TEXT
             );
             CREATE TABLE IF NOT EXISTS sessions (
               session_id TEXT PRIMARY KEY,
@@ -98,9 +102,20 @@ class SQLiteAccountDeviceStore:
               device_public_key TEXT NOT NULL,
               trust_state TEXT NOT NULL,
               key_state TEXT NOT NULL,
+              account_identity_key_version INTEGER,
               created_at TEXT NOT NULL,
               last_seen_at TEXT NOT NULL,
               UNIQUE(user_id, device_fingerprint),
+              FOREIGN KEY(user_id) REFERENCES accounts(user_id)
+            );
+            CREATE TABLE IF NOT EXISTS account_identity_keys (
+              user_id TEXT NOT NULL,
+              version INTEGER NOT NULL,
+              account_identity_public_key TEXT NOT NULL,
+              key_state TEXT NOT NULL,
+              published_at TEXT NOT NULL,
+              rotated_at TEXT,
+              PRIMARY KEY(user_id, version),
               FOREIGN KEY(user_id) REFERENCES accounts(user_id)
             );
             CREATE TABLE IF NOT EXISTS servers (
@@ -174,6 +189,8 @@ class SQLiteAccountDeviceStore:
             """
         )
         self._ensure_devices_fingerprint_column()
+        self._ensure_account_identity_columns()
+        self._ensure_devices_identity_key_version_column()
         self.conn.commit()
 
     def _ensure_devices_fingerprint_column(self) -> None:
@@ -188,6 +205,22 @@ class SQLiteAccountDeviceStore:
             )
             self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_user_fingerprint ON devices(user_id, device_fingerprint)")
             self.conn.commit()
+
+    def _ensure_account_identity_columns(self) -> None:
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(accounts)").fetchall()}
+        if "account_identity_public_key" not in columns:
+            self.conn.execute("ALTER TABLE accounts ADD COLUMN account_identity_public_key TEXT")
+        if "current_identity_key_version" not in columns:
+            self.conn.execute("ALTER TABLE accounts ADD COLUMN current_identity_key_version INTEGER")
+        if "identity_key_state" not in columns:
+            self.conn.execute("ALTER TABLE accounts ADD COLUMN identity_key_state TEXT")
+        if "identity_key_updated_at" not in columns:
+            self.conn.execute("ALTER TABLE accounts ADD COLUMN identity_key_updated_at TEXT")
+
+    def _ensure_devices_identity_key_version_column(self) -> None:
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(devices)").fetchall()}
+        if "account_identity_key_version" not in columns:
+            self.conn.execute("ALTER TABLE devices ADD COLUMN account_identity_key_version INTEGER")
 
 
 class AccountDeviceService:
@@ -252,7 +285,18 @@ class AccountDeviceService:
     def list_user_device_keys(self, user_id: str) -> list[dict[str, Any]]:
         self._require_user(user_id)
         rows = self.store.conn.execute(
-            "SELECT device_id, device_public_key, trust_state, key_state, last_seen_at FROM devices WHERE user_id=? ORDER BY created_at ASC",
+            """
+            SELECT
+              device_id,
+              device_public_key,
+              trust_state,
+              key_state,
+              account_identity_key_version,
+              last_seen_at
+            FROM devices
+            WHERE user_id=?
+            ORDER BY created_at ASC
+            """,
             (user_id,),
         ).fetchall()
         return [dict(row) for row in rows]
@@ -261,7 +305,13 @@ class AccountDeviceService:
         self._require_dm_member(dm_id, requester_user_id)
         rows = self.store.conn.execute(
             """
-            SELECT d.user_id, d.device_id, d.device_public_key, d.trust_state, d.key_state
+            SELECT
+              d.user_id,
+              d.device_id,
+              d.device_public_key,
+              d.trust_state,
+              d.key_state,
+              d.account_identity_key_version
             FROM devices d
             INNER JOIN dm_members m ON m.user_id = d.user_id
             WHERE m.dm_id=?
@@ -312,6 +362,85 @@ class AccountDeviceService:
         if not row:
             raise ValueError("unknown user")
         return dict(row)
+
+    def set_account_identity_key(self, user_id: str, account_identity_public_key: str) -> dict[str, Any]:
+        self._require_user(user_id)
+        public_key = account_identity_public_key.strip()
+        if not public_key:
+            raise ValueError("account identity public key required")
+
+        existing = self.store.conn.execute(
+            "SELECT current_identity_key_version FROM accounts WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+        current_version = existing["current_identity_key_version"] if existing else None
+        next_version = (current_version or 0) + 1
+        now = _utc_now().isoformat()
+
+        if current_version:
+            self.store.conn.execute(
+                "UPDATE account_identity_keys SET key_state='rotated', rotated_at=? WHERE user_id=? AND version=?",
+                (now, user_id, current_version),
+            )
+
+        self.store.conn.execute(
+            """
+            INSERT INTO account_identity_keys(user_id,version,account_identity_public_key,key_state,published_at,rotated_at)
+            VALUES(?,?,?,?,?,NULL)
+            """,
+            (user_id, next_version, public_key, "current", now),
+        )
+        self.store.conn.execute(
+            """
+            UPDATE accounts
+            SET account_identity_public_key=?,
+                current_identity_key_version=?,
+                identity_key_state='current',
+                identity_key_updated_at=?
+            WHERE user_id=?
+            """,
+            (public_key, next_version, now, user_id),
+        )
+        self.store.conn.commit()
+        return {
+            "user_id": user_id,
+            "account_identity_public_key": public_key,
+            "identity_key_state": "current",
+            "identity_key_version": next_version,
+            "identity_key_updated_at": now,
+        }
+
+    def get_account_identity_key(self, user_id: str) -> dict[str, Any]:
+        row = self.store.conn.execute(
+            """
+            SELECT user_id, account_identity_public_key, current_identity_key_version, identity_key_state, identity_key_updated_at
+            FROM accounts
+            WHERE user_id=?
+            """,
+            (user_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError("unknown user")
+        if not row["account_identity_public_key"]:
+            raise ValueError("account identity key not set")
+        return {
+            "user_id": row["user_id"],
+            "account_identity_public_key": row["account_identity_public_key"],
+            "identity_key_state": row["identity_key_state"] or "current",
+            "identity_key_version": row["current_identity_key_version"],
+            "identity_key_updated_at": row["identity_key_updated_at"],
+        }
+
+    def get_account_profile_with_identity(self, user_id: str) -> dict[str, Any]:
+        profile = self.get_profile(user_id)
+        identity = self.get_account_identity_key(user_id)
+        profile["identity_key"] = {
+            "account_identity_public_key": identity["account_identity_public_key"],
+            "identity_key_state": identity["identity_key_state"],
+            "identity_key_version": identity["identity_key_version"],
+            "identity_key_updated_at": identity["identity_key_updated_at"],
+        }
+        return profile
 
     def verify_email(self, user_id: str) -> None:
         updated = self.store.conn.execute(
@@ -398,6 +527,7 @@ class AccountDeviceService:
         device_public_key: str,
         payload_nonce: str,
         signature: str,
+        account_identity_key_version: int,
     ) -> dict[str, Any]:
         self._require_user(user_id)
         normalized_display_name = self.validate_device_display_name(display_name)
@@ -411,8 +541,8 @@ class AccountDeviceService:
             self.store.conn.execute(
                 """
                 INSERT INTO devices(device_id,user_id,device_fingerprint,display_name,platform,app_version,device_public_key,
-                                    trust_state,key_state,created_at,last_seen_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                                    trust_state,key_state,account_identity_key_version,created_at,last_seen_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     device_id,
@@ -424,6 +554,7 @@ class AccountDeviceService:
                     device_public_key,
                     "active",
                     "current",
+                    account_identity_key_version,
                     now,
                     now,
                 ),
@@ -440,6 +571,7 @@ class AccountDeviceService:
             "app_version": app_version,
             "trust_state": "active",
             "key_state": "current",
+            "account_identity_key_version": account_identity_key_version,
             "created_at": now,
             "last_seen_at": now,
         }
@@ -482,9 +614,22 @@ class AccountDeviceService:
         if registration_payload is None:
             raise ValueError("device registration payload required for unknown device")
 
-        required_fields = ("display_name", "platform", "app_version", "device_public_key", "payload_nonce", "signature")
+        required_fields = (
+            "display_name",
+            "platform",
+            "app_version",
+            "device_public_key",
+            "payload_nonce",
+            "signature",
+            "account_identity_key_version",
+        )
         for field in required_fields:
-            if not registration_payload.get(field, "").strip():
+            value = registration_payload.get(field)
+            if field == "account_identity_key_version":
+                if value is None or str(value).strip() == "":
+                    raise ValueError(f"{field} required")
+                continue
+            if not str(value or "").strip():
                 raise ValueError(f"{field} required")
 
         enrolled = self._create_device(
@@ -496,6 +641,7 @@ class AccountDeviceService:
             device_public_key=registration_payload["device_public_key"],
             payload_nonce=registration_payload["payload_nonce"],
             signature=registration_payload["signature"],
+            account_identity_key_version=int(registration_payload["account_identity_key_version"]),
         )
         return self._create_session_for_user(account["user_id"], enrolled["device_id"])
 
@@ -580,9 +726,19 @@ class AccountDeviceService:
         device_public_key: str,
         payload_nonce: str,
         signature: str,
+        account_identity_key_version: Optional[int] = None,
         device_fingerprint: Optional[str] = None,
     ) -> dict[str, Any]:
         fingerprint = device_fingerprint or device_public_key
+        key_version = account_identity_key_version
+        if key_version is None:
+            account_row = self.store.conn.execute(
+                "SELECT current_identity_key_version FROM accounts WHERE user_id=?",
+                (user_id,),
+            ).fetchone()
+            if not account_row or account_row["current_identity_key_version"] is None:
+                raise ValueError("account identity key required before device enrollment")
+            key_version = int(account_row["current_identity_key_version"])
         return self._create_device(
             user_id=user_id,
             device_fingerprint=fingerprint,
@@ -592,6 +748,7 @@ class AccountDeviceService:
             device_public_key=device_public_key,
             payload_nonce=payload_nonce,
             signature=signature,
+            account_identity_key_version=key_version,
         )
 
     def list_devices(self, user_id: str, current_device_id: Optional[str] = None) -> list[dict[str, Any]]:
@@ -608,6 +765,7 @@ class AccountDeviceService:
                 "last_seen_at": row["last_seen_at"],
                 "trust_state": row["trust_state"],
                 "key_state": row["key_state"],
+                "account_identity_key_version": row["account_identity_key_version"],
                 "is_current_device": row["device_id"] == current_device_id,
             }
             for row in rows
@@ -1428,6 +1586,23 @@ class AccountDeviceApi:
                 profile = self.service.get_profile(user_id)
                 return self._json_response(start_response, "200 OK", profile)
 
+            if method == "GET" and path == "/v1/account/profile-with-identity":
+                query = parse_qs(environ.get("QUERY_STRING", ""))
+                user_id = (query.get("user_id") or [""])[0]
+                profile = self.service.get_account_profile_with_identity(user_id)
+                return self._json_response(start_response, "200 OK", profile)
+
+            if method == "GET" and path == "/v1/account/identity-key":
+                query = parse_qs(environ.get("QUERY_STRING", ""))
+                user_id = (query.get("user_id") or [""])[0]
+                identity = self.service.get_account_identity_key(user_id)
+                return self._json_response(start_response, "200 OK", identity)
+
+            if method == "POST" and path == "/v1/account/identity-key":
+                body = self._read_json(environ)
+                identity = self.service.set_account_identity_key(body["user_id"], body["account_identity_public_key"])
+                return self._json_response(start_response, "200 OK", identity)
+
             if method == "POST" and path == "/v1/account/profile/display-username":
                 body = self._read_json(environ)
                 self.service.update_display_username(body["user_id"], body["new_display_username"])
@@ -1443,6 +1618,7 @@ class AccountDeviceApi:
                     body["device_public_key"],
                     body["payload_nonce"],
                     body["signature"],
+                    body.get("account_identity_key_version"),
                     body.get("device_fingerprint"),
                 )
                 return self._json_response(start_response, "200 OK", result)

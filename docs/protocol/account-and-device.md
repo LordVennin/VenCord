@@ -119,6 +119,8 @@ Password handling requirements:
 4. On success, gateway creates `session_id` bound to `device_id` context (new or existing).
 5. Gateway returns access + refresh tokens.
 
+If device-bound login introduces a previously unseen device fingerprint, the request MUST include enrollment material with both the device public key and the active `account_identity_key_version` so the key directory can link device-key lineage to the current account identity key for rekey workflows.
+
 ### 2B. Passkey login
 
 1. Client requests passkey authentication options.
@@ -147,7 +149,7 @@ This flow is required when a new device is introduced.
 5. Client submits payload/signatures to API gateway.
 6. Gateway validates session, policy checks, anti-replay, and signature correctness.
 7. Gateway forwards key publication request (authenticated service-to-service) to key directory service.
-8. Key directory service stores device public key record with trust metadata and status `active` (or `pending_verification` by policy).
+8. Key directory service stores device public key record with trust metadata and status `active` (or `pending_verification` by policy), and persists the linked `account_identity_key_version` used during enrollment.
 9. Gateway returns `device_id`, trust state, and enrollment result to client.
 
 Enrollment must be logged in audit systems at both gateway and key directory service boundaries.
@@ -164,8 +166,21 @@ Returned per-device fields:
 - `created_at`, `last_seen_at`
 - `trust_state` (`active`, `pending_verification`, `revoked`, `lost`, `compromised`)
 - `key_state` (`current`, `rotating`, `revoked`)
+- `account_identity_key_version` linked at enrollment time
 - `is_current_device` boolean
 - optional `risk_flags` array
+
+## Flow 4B: Account identity key publication and rotation
+
+This flow aligns with the security architecture key lifecycle requirements for generation, storage, rotation, and revocation metadata.
+
+1. Client generates an account identity keypair locally.
+2. Client uploads only `account_identity_public_key` to gateway/key directory.
+3. Gateway publishes a new version (`identity_key_version`) and marks prior version `rotated`.
+4. Directory marks latest version as `current` and records timestamps (`published_at`, `rotated_at`, `identity_key_updated_at`).
+5. Clients use account profile + identity key retrieval endpoints to discover latest identity key material.
+
+Private key material is never sent to server components.
 
 Data sources:
 
@@ -233,6 +248,52 @@ Response `200`:
   "display_username": "User"
 }
 ```
+
+#### `GET /v1/account/profile-with-identity?user_id=...`
+Return account profile and currently published account identity key material used by clients for key discovery.
+
+Response `200`:
+
+```json
+{
+  "user_id": "usr_123",
+  "login_username": "user",
+  "display_username": "User",
+  "identity_key": {
+    "account_identity_public_key": "base64-public-key",
+    "identity_key_state": "current",
+    "identity_key_version": 3,
+    "identity_key_updated_at": "2026-02-13T00:00:00+00:00"
+  }
+}
+```
+
+#### `POST /v1/account/identity-key`
+Publish or rotate account identity public key.
+
+Request:
+
+```json
+{
+  "user_id": "usr_123",
+  "account_identity_public_key": "base64-public-key"
+}
+```
+
+Response `200`:
+
+```json
+{
+  "user_id": "usr_123",
+  "account_identity_public_key": "base64-public-key",
+  "identity_key_state": "current",
+  "identity_key_version": 3,
+  "identity_key_updated_at": "2026-02-13T00:00:00+00:00"
+}
+```
+
+#### `GET /v1/account/identity-key?user_id=...`
+Retrieve currently published account identity key metadata.
 
 #### `POST /v1/account/profile/display-username`
 Update mutable display username.
