@@ -53,14 +53,100 @@ class AccountDeviceServiceTests(unittest.TestCase):
         self.assertTrue(all(row[0] == 1 for row in rows))
 
     def test_persistence_across_service_restarts(self) -> None:
-        self.service.login_password("user", "VeryStrongPass123!", device_id="dev_persist", login_mode="login_username")
+        sig = _make_signature(self.secret, "persist-pub", "persist-nonce")
+        self.service.login_with_device(
+            "user",
+            "VeryStrongPass123!",
+            device_fingerprint="persist-fp",
+            registration_payload={
+                "display_name": "Persist Laptop",
+                "platform": "linux",
+                "app_version": "0.1.0",
+                "device_public_key": "persist-pub",
+                "payload_nonce": "persist-nonce",
+                "signature": sig,
+            },
+            login_mode="login_username",
+        )
 
         restarted = AccountDeviceService(
             store=SQLiteAccountDeviceStore(self.db_file.name),
             verifier=HmacDevelopmentSignatureVerifier(self.secret),
         )
-        session = restarted.login_password("user", "VeryStrongPass123!", device_id="dev_persist2", login_mode="login_username")
+        session = restarted.login_with_device(
+            "user",
+            "VeryStrongPass123!",
+            device_fingerprint="persist-fp",
+            login_mode="login_username",
+        )
         self.assertEqual(session["user_id"], self.user_id)
+
+    def test_login_with_known_device_reuses_device_and_updates_last_seen(self) -> None:
+        signature = _make_signature(self.secret, "known-pub", "known-nonce")
+        first = self.service.login_with_device(
+            "user",
+            "VeryStrongPass123!",
+            device_fingerprint="known-fp",
+            registration_payload={
+                "display_name": "Known Device",
+                "platform": "linux",
+                "app_version": "1.0.0",
+                "device_public_key": "known-pub",
+                "payload_nonce": "known-nonce",
+                "signature": signature,
+            },
+            login_mode="login_username",
+        )
+        row_before = self.service.store.conn.execute(
+            "SELECT last_seen_at FROM devices WHERE device_id=?", (first["device_id"],)
+        ).fetchone()
+
+        second = self.service.login_with_device(
+            "user",
+            "VeryStrongPass123!",
+            device_fingerprint="known-fp",
+            login_mode="login_username",
+        )
+        row_after = self.service.store.conn.execute(
+            "SELECT last_seen_at FROM devices WHERE device_id=?", (first["device_id"],)
+        ).fetchone()
+        self.assertEqual(second["device_id"], first["device_id"])
+        self.assertGreaterEqual(row_after["last_seen_at"], row_before["last_seen_at"])
+
+    def test_unknown_device_login_requires_registration_payload(self) -> None:
+        with self.assertRaises(ValueError):
+            self.service.login_with_device(
+                "user",
+                "VeryStrongPass123!",
+                device_fingerprint="unknown-fp",
+                login_mode="login_username",
+            )
+
+    def test_duplicate_device_registration_rejected_for_same_user_fingerprint(self) -> None:
+        signature_1 = _make_signature(self.secret, "dup-pub-1", "dup-nonce-1")
+        signature_2 = _make_signature(self.secret, "dup-pub-2", "dup-nonce-2")
+        self.service.enroll_device(
+            user_id=self.user_id,
+            display_name="Phone",
+            platform="ios",
+            app_version="1.0.0",
+            device_public_key="dup-pub-1",
+            payload_nonce="dup-nonce-1",
+            signature=signature_1,
+            device_fingerprint="dup-fp",
+        )
+
+        with self.assertRaises(ValueError):
+            self.service.enroll_device(
+                user_id=self.user_id,
+                display_name="Phone clone",
+                platform="ios",
+                app_version="1.0.1",
+                device_public_key="dup-pub-2",
+                payload_nonce="dup-nonce-2",
+                signature=signature_2,
+                device_fingerprint="dup-fp",
+            )
 
     def test_device_enrollment_and_lost(self) -> None:
         signature = _make_signature(self.secret, "device-public-key-1", "nonce-1")
@@ -146,6 +232,10 @@ class AccountDeviceServiceTests(unittest.TestCase):
         self.assertEqual(session["login_username"], "user")
         self.assertEqual(session["display_username"], "User")
 
+    def test_login_password_rejects_free_form_device_id_injection(self) -> None:
+        with self.assertRaises(ValueError):
+            self.service.login_password("user", "VeryStrongPass123!", device_id="dev_injected", login_mode="login_username")
+
     def test_email_login_compatibility(self) -> None:
         session = self.service.login_password("user@example.com", "VeryStrongPass123!", login_mode="email")
         self.assertEqual(session["user_id"], self.user_id)
@@ -199,8 +289,26 @@ class AccountDeviceApiTests(unittest.TestCase):
         user_id = data["user_id"]
 
         self._request("POST", "/v1/auth/verify-email", {"user_id": user_id})
+        login_sig = _make_signature(self.secret, "api-login-pub", "api-login-nonce")
         _, login = self._request(
-            "POST", "/v1/auth/login/password", {"login_username": "api", "password": "VeryStrongPass123!", "login_mode": "login_username"}
+            "POST",
+            "/v1/auth/login/password",
+            {
+                "login_username": "api",
+                "password": "VeryStrongPass123!",
+                "login_mode": "login_username",
+                "device": {
+                    "fingerprint": "api-fp",
+                    "registration": {
+                        "display_name": "API Login Device",
+                        "platform": "linux",
+                        "app_version": "0.1.0",
+                        "device_public_key": "api-login-pub",
+                        "payload_nonce": "api-login-nonce",
+                        "signature": login_sig,
+                    },
+                },
+            },
         )
         self.assertIn("refresh_token", login)
         self.assertEqual(login["display_username"], "Api")
@@ -273,6 +381,83 @@ class AccountDeviceApiTests(unittest.TestCase):
         )
         self.assertEqual(status, "400 Bad Request")
         self.assertIn("invalid credentials", body["error"]["message"])
+
+    def test_api_login_with_known_device_path(self) -> None:
+        status, data = self._request(
+            "POST",
+            "/v1/auth/register/password",
+            {
+                "email": "known-api@example.com",
+                "password": "VeryStrongPass123!",
+                "login_username": "knownapi",
+                "display_username": "KnownApi",
+            },
+        )
+        self.assertEqual(status, "201 Created")
+        self._request("POST", "/v1/auth/verify-email", {"user_id": data["user_id"]})
+
+        signature = _make_signature(self.secret, "known-api-pub", "known-api-nonce")
+        first_status, first_login = self._request(
+            "POST",
+            "/v1/auth/login/password",
+            {
+                "login_username": "knownapi",
+                "password": "VeryStrongPass123!",
+                "login_mode": "login_username",
+                "device": {
+                    "fingerprint": "known-api-fp",
+                    "registration": {
+                        "display_name": "Known API Device",
+                        "platform": "linux",
+                        "app_version": "1.0.0",
+                        "device_public_key": "known-api-pub",
+                        "payload_nonce": "known-api-nonce",
+                        "signature": signature,
+                    },
+                },
+            },
+        )
+        self.assertEqual(first_status, "200 OK")
+
+        second_status, second_login = self._request(
+            "POST",
+            "/v1/auth/login/password",
+            {
+                "login_username": "knownapi",
+                "password": "VeryStrongPass123!",
+                "login_mode": "login_username",
+                "device": {"fingerprint": "known-api-fp"},
+            },
+        )
+        self.assertEqual(second_status, "200 OK")
+        self.assertEqual(second_login["device_id"], first_login["device_id"])
+
+    def test_api_unknown_device_without_registration_rejected(self) -> None:
+        status, data = self._request(
+            "POST",
+            "/v1/auth/register/password",
+            {
+                "email": "unknown-api@example.com",
+                "password": "VeryStrongPass123!",
+                "login_username": "unknownapi",
+                "display_username": "UnknownApi",
+            },
+        )
+        self.assertEqual(status, "201 Created")
+        self._request("POST", "/v1/auth/verify-email", {"user_id": data["user_id"]})
+
+        status, body = self._request(
+            "POST",
+            "/v1/auth/login/password",
+            {
+                "login_username": "unknownapi",
+                "password": "VeryStrongPass123!",
+                "login_mode": "login_username",
+                "device": {"fingerprint": "unknown-api-fp"},
+            },
+        )
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("device registration payload required", body["error"]["message"])
 
     def test_api_profile_endpoints(self) -> None:
         status, data = self._request(

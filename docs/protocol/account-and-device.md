@@ -307,30 +307,52 @@ Response `201`:
 ```
 
 #### `POST /v1/auth/login/password`
-Authenticate with email/password.
+Authenticate with email/password and bind session to a known or newly enrolled device.
 
 Request:
 
 ```json
 {
-  "email": "user@example.com",
+  "login_username": "user",
   "password": "string",
-  "device_context": {
-    "device_name": "Alice Laptop",
-    "platform": "desktop"
+  "login_mode": "login_username",
+  "device": {
+    "fingerprint": "stable-device-fingerprint",
+    "registration": {
+      "display_name": "Alice Laptop",
+      "platform": "desktop",
+      "app_version": "1.0.0",
+      "device_public_key": "base64-public-key",
+      "payload_nonce": "base64-nonce",
+      "signature": "base64-signature"
+    }
   }
 }
 ```
+
+Device behavior:
+
+- If `device.fingerprint` matches an existing device for the authenticated user, the gateway reuses that `device_id` and updates `last_seen_at`.
+- If the fingerprint is unknown, `device.registration` is required and is validated before session issuance.
+- Free-form `device_id` injection in login requests is deprecated and rejected.
 
 Response `200`:
 
 ```json
 {
-  "access_token": "...",
-  "expires_in": 900,
-  "refresh_token": "...",
+  "user_id": "usr_123",
   "session_id": "ses_123",
-  "mfa_required": false
+  "device_id": "dev_123",
+  "login_username": "user",
+  "display_username": "User",
+  "access_token": {
+    "token": "atk_...",
+    "sub": "usr_123",
+    "sid": "ses_123",
+    "did": "dev_123",
+    "exp": "2026-01-01T00:10:00+00:00"
+  },
+  "refresh_token": "rtk_..."
 }
 ```
 
