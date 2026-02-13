@@ -810,6 +810,8 @@ class AccountDeviceApi:
   <script>
     const out = document.getElementById('out');
     const profileKey = 'vencord_profiles';
+    const deviceStatePrefix = 'vencord_device_state_';
+    const devEnrollSecret = 'dev-secret';
     const pretty = (obj) => JSON.stringify(obj, null, 2);
 
     function currentUserId() { return document.getElementById('user-id').value.trim(); }
@@ -907,6 +909,75 @@ class AccountDeviceApi:
       return btoa(binary);
     }
 
+    function bytesToHex(bytes) {
+      return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    function randomHex(size) {
+      const bytes = crypto.getRandomValues(new Uint8Array(size));
+      return bytesToHex(bytes);
+    }
+
+    function deviceStateKey(userId) {
+      return `${deviceStatePrefix}${userId}`;
+    }
+
+    function readDeviceState(userId) {
+      const raw = localStorage.getItem(deviceStateKey(userId));
+      return raw ? JSON.parse(raw) : null;
+    }
+
+    function writeDeviceState(userId, state) {
+      localStorage.setItem(deviceStateKey(userId), JSON.stringify(state));
+    }
+
+    async function hmacHex(secret, message) {
+      const key = await crypto.subtle.importKey(
+        'raw',
+        new TextEncoder().encode(secret),
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign']
+      );
+      const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
+      return bytesToHex(new Uint8Array(sig));
+    }
+
+    async function ensureDeviceKeyForUser(userId) {
+      if (!userId) return;
+      const existing = readDeviceState(userId);
+      if (existing && existing.device_id && existing.public_spki && existing.private_jwk) return existing;
+
+      const keyPair = await crypto.subtle.generateKey(
+        { name: 'ECDH', namedCurve: 'P-256' },
+        true,
+        ['deriveBits']
+      );
+      const publicSpki = bytesToBase64(new Uint8Array(await crypto.subtle.exportKey('spki', keyPair.publicKey)));
+      const privateJwk = await crypto.subtle.exportKey('jwk', keyPair.privateKey);
+
+      const payloadNonce = randomHex(16);
+      const signature = await hmacHex(devEnrollSecret, `${publicSpki}:${payloadNonce}`);
+
+      const enrolled = await request('POST', '/v1/devices/enroll', {
+        user_id: userId,
+        display_name: 'Auto Web Device',
+        platform: 'web',
+        app_version: '0.1.0',
+        device_public_key: publicSpki,
+        payload_nonce: payloadNonce,
+        signature,
+      });
+
+      const state = {
+        device_id: enrolled.device_id,
+        public_spki: publicSpki,
+        private_jwk: privateJwk,
+      };
+      writeDeviceState(userId, state);
+      return state;
+    }
+
     function base64ToBytes(base64) {
       const binary = atob(base64 || '');
       const bytes = new Uint8Array(binary.length);
@@ -961,6 +1032,7 @@ class AccountDeviceApi:
       if (result.user_id) {
         document.getElementById('user-id').value = result.user_id;
         saveProfile();
+        await ensureDeviceKeyForUser(result.user_id);
       }
       setLoginState(true);
       refreshServers();
