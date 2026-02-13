@@ -189,9 +189,26 @@ class SQLiteAccountDeviceStore:
             """
         )
         self._ensure_devices_fingerprint_column()
+        self._ensure_account_username_columns()
         self._ensure_account_identity_columns()
         self._ensure_devices_identity_key_version_column()
         self.conn.commit()
+
+    def _ensure_account_username_columns(self) -> None:
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(accounts)").fetchall()}
+        if "login_username" not in columns:
+            self.conn.execute("ALTER TABLE accounts ADD COLUMN login_username TEXT")
+            self.conn.execute(
+                "UPDATE accounts SET login_username = lower(replace(substr(email, 1, instr(email, '@') - 1), '.', '_')) "
+                "WHERE login_username IS NULL OR trim(login_username) = ''"
+            )
+            self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_login_username ON accounts(login_username)")
+        if "display_username" not in columns:
+            self.conn.execute("ALTER TABLE accounts ADD COLUMN display_username TEXT")
+            self.conn.execute(
+                "UPDATE accounts SET display_username = COALESCE(display_username, login_username, email, user_id) "
+                "WHERE display_username IS NULL OR trim(display_username) = ''"
+            )
 
     def _ensure_devices_fingerprint_column(self) -> None:
         columns = {
@@ -1105,6 +1122,8 @@ class AccountDeviceApi:
   <div id="login-screen" class="card">
     <h2>Login</h2>
     <label>Email</label><input id="email" type="email" value="user@example.com" />
+    <label>Login username</label><input id="login-username" value="user" />
+    <label>Display username</label><input id="display-username" value="User" />
     <label>Password</label><input id="password" type="password" value="VeryStrongPass123!" />
     <label>User ID (after register)</label><input id="user-id" />
     <div>
@@ -1200,17 +1219,19 @@ class AccountDeviceApi:
       for (const item of items) {
         const opt = document.createElement('option');
         opt.value = item.user_id;
-        opt.textContent = `${item.email} (${item.user_id})`;
+        opt.textContent = `${item.login_username || item.email} (${item.user_id})`;
         sel.appendChild(opt);
       }
     }
 
     function saveProfile() {
       const email = document.getElementById('email').value.trim();
+      const login_username = document.getElementById('login-username').value.trim();
+      const display_username = document.getElementById('display-username').value.trim();
       const user_id = currentUserId();
       if (!email || !user_id) return;
       const items = readProfiles().filter((p) => p.user_id !== user_id);
-      items.push({ email, user_id });
+      items.push({ email, login_username, display_username, user_id });
       writeProfiles(items);
       renderProfiles();
     }
@@ -1220,6 +1241,8 @@ class AccountDeviceApi:
       const item = readProfiles().find((p) => p.user_id === userId);
       if (!item) return;
       document.getElementById('email').value = item.email;
+      document.getElementById('login-username').value = item.login_username || '';
+      document.getElementById('display-username').value = item.display_username || '';
       document.getElementById('user-id').value = item.user_id;
     }
 
@@ -1370,11 +1393,15 @@ class AccountDeviceApi:
     }
 
     async function registerAccount() {
+      const email = document.getElementById('email').value;
+      const fallbackUsername = (email.split('@')[0] || '').toLowerCase().replace(/[^a-z0-9_]/g, '_');
+      const loginUsername = document.getElementById('login-username').value || fallbackUsername;
+      const displayUsername = document.getElementById('display-username').value || loginUsername;
       const data = await request('POST', '/v1/auth/register/password', {
-        email: document.getElementById('email').value,
+        email,
         password: document.getElementById('password').value,
-        login_username: document.getElementById('email').value.split('@')[0],
-        display_username: document.getElementById('email').value.split('@')[0],
+        login_username: loginUsername,
+        display_username: displayUsername,
       });
       if (data.user_id) {
         document.getElementById('user-id').value = data.user_id;
@@ -1387,9 +1414,11 @@ class AccountDeviceApi:
     }
 
     async function login() {
+      const loginUsername = document.getElementById('login-username').value;
       const result = await request('POST', '/v1/auth/login/password', {
-        email: document.getElementById('email').value,
+        login_username: loginUsername,
         password: document.getElementById('password').value,
+        login_mode: 'login_username',
       });
       if (result.user_id) {
         document.getElementById('user-id').value = result.user_id;
