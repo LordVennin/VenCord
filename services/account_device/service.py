@@ -1273,8 +1273,17 @@ class AccountDeviceApi:
       const opts = { method, headers: { 'Content-Type': 'application/json' } };
       if (body) opts.body = JSON.stringify(body);
       const res = await fetch(path, opts);
-      const data = await res.json();
+      let data = {};
+      try {
+        data = await res.json();
+      } catch {
+        data = { error: { message: 'invalid json response' } };
+      }
       out.textContent = pretty({ status: res.status, body: data });
+      if (!res.ok) {
+        const msg = data?.error?.message || `request failed (${res.status})`;
+        throw new Error(msg);
+      }
       return data;
     }
 
@@ -1329,6 +1338,17 @@ class AccountDeviceApi:
       const existing = readDeviceState(userId);
       if (existing && existing.device_id && existing.public_spki && existing.private_jwk) return existing;
 
+      let identity = null;
+      try {
+        identity = await request('GET', `/v1/account/identity-key?user_id=${encodeURIComponent(userId)}`);
+      } catch {
+        const generatedIdentityPublic = bytesToBase64(await sha256Bytes(`identity:${userId}:${randomHex(16)}`));
+        identity = await request('POST', '/v1/account/identity-key', {
+          user_id: userId,
+          account_identity_public_key: generatedIdentityPublic,
+        });
+      }
+
       const keyPair = await crypto.subtle.generateKey(
         { name: 'ECDH', namedCurve: 'P-256' },
         true,
@@ -1348,6 +1368,7 @@ class AccountDeviceApi:
         device_public_key: publicSpki,
         payload_nonce: payloadNonce,
         signature,
+        account_identity_key_version: identity.identity_key_version,
       });
 
       const state = {
@@ -1412,10 +1433,9 @@ class AccountDeviceApi:
         login_username: deriveLoginUsernameFromEmail(email),
         display_username: deriveDisplayUsernameFromEmail(email),
       });
-      if (data.user_id) {
-        document.getElementById('user-id').value = data.user_id;
-        saveProfile();
-      }
+      if (!data.user_id) throw new Error('registration did not return user_id');
+      document.getElementById('user-id').value = data.user_id;
+      saveProfile();
     }
 
 
@@ -1426,11 +1446,10 @@ class AccountDeviceApi:
         password: document.getElementById('password').value,
         login_mode: 'login_username',
       });
-      if (result.user_id) {
-        document.getElementById('user-id').value = result.user_id;
-        saveProfile();
-        await ensureDeviceKeyForUser(result.user_id);
-      }
+      if (!result.user_id) throw new Error('login failed: missing user_id');
+      document.getElementById('user-id').value = result.user_id;
+      saveProfile();
+      await ensureDeviceKeyForUser(result.user_id);
       setLoginState(true);
       refreshServers();
       refreshDmConversations();
