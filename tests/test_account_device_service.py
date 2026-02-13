@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from urllib.parse import urlencode
@@ -29,13 +30,18 @@ class AccountDeviceServiceTests(unittest.TestCase):
         store = SQLiteAccountDeviceStore(self.db_file.name)
         verifier = HmacDevelopmentSignatureVerifier(self.secret)
         self.service = AccountDeviceService(store=store, verifier=verifier)
-        self.user_id = self.service.register_password("user@example.com", "VeryStrongPass123!", "user", "User")
+        self.user_id = self.service.register_password("VeryStrongPass123!", "user", "User", email="user@example.com")
         self.service.verify_email(self.user_id)
         identity = self.service.set_account_identity_key(self.user_id, "acct-id-pub-v1")
         self.identity_key_version = identity["identity_key_version"]
 
     def tearDown(self) -> None:
         os.unlink(self.db_file.name)
+
+    def test_register_and_login_without_email(self) -> None:
+        user_id = self.service.register_password("VeryStrongPass123!", "nouseremail", "No User Email")
+        session = self.service.login_password("nouseremail", "VeryStrongPass123!", login_mode="login_username")
+        self.assertEqual(session["user_id"], user_id)
 
     def test_login_and_refresh_rotation(self) -> None:
         session = self.service.login_password("user", "VeryStrongPass123!", login_mode="login_username")
@@ -210,7 +216,7 @@ class AccountDeviceServiceTests(unittest.TestCase):
             signature=signature,
             account_identity_key_version=1,
         )
-        other = self.service.register_password("other-rename@example.com", "VeryStrongPass123!", "otherrename", "Other Rename")
+        other = self.service.register_password("VeryStrongPass123!", "otherrename", "Other Rename", email="other-rename@example.com")
         self.service.verify_email(other)
 
         with self.assertRaises(ValueError):
@@ -247,13 +253,13 @@ class AccountDeviceServiceTests(unittest.TestCase):
         messages = self.service.list_channel_messages(self.user_id, channel["channel_id"])
         self.assertEqual(len(messages), 1)
 
-        user2 = self.service.register_password("other@example.com", "VeryStrongPass123!", "other", "Other")
+        user2 = self.service.register_password("VeryStrongPass123!", "other", "Other", email="other@example.com")
         self.service.verify_email(user2)
         with self.assertRaises(ValueError):
             self.service.list_channel_messages(user2, channel["channel_id"])
 
     def test_encrypted_dm_flow(self) -> None:
-        peer = self.service.register_password("peer@example.com", "VeryStrongPass123!", "peer", "Peer")
+        peer = self.service.register_password("VeryStrongPass123!", "peer", "Peer", email="peer@example.com")
         self.service.verify_email(peer)
         dm = self.service.create_dm_conversation(self.user_id, peer)
         sent = self.service.send_dm_message(

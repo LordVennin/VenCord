@@ -193,6 +193,22 @@ class SQLiteAccountDeviceStore:
         self._ensure_devices_identity_key_version_column()
         self.conn.commit()
 
+    def _ensure_account_username_columns(self) -> None:
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(accounts)").fetchall()}
+        if "login_username" not in columns:
+            self.conn.execute("ALTER TABLE accounts ADD COLUMN login_username TEXT")
+            self.conn.execute(
+                "UPDATE accounts SET login_username = lower(replace(substr(email, 1, instr(email, '@') - 1), '.', '_')) "
+                "WHERE login_username IS NULL OR trim(login_username) = ''"
+            )
+            self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_login_username ON accounts(login_username)")
+        if "display_username" not in columns:
+            self.conn.execute("ALTER TABLE accounts ADD COLUMN display_username TEXT")
+            self.conn.execute(
+                "UPDATE accounts SET display_username = COALESCE(display_username, login_username, email, user_id) "
+                "WHERE display_username IS NULL OR trim(display_username) = ''"
+            )
+
     def _ensure_devices_fingerprint_column(self) -> None:
         columns = {
             row["name"]
@@ -321,9 +337,7 @@ class AccountDeviceService:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def register_password(self, email: str, password: str, login_username: str, display_username: str) -> str:
-        if not EMAIL_REGEX.match(email):
-            raise ValueError("invalid email")
+    def register_password(self, password: str, login_username: str, display_username: str, email: Optional[str] = None) -> str:
         if len(password) < 12:
             raise ValueError("password too short")
         normalized_login_username = self.normalize_login_username(login_username)
@@ -335,8 +349,15 @@ class AccountDeviceService:
 
         try:
             self.store.conn.execute(
-                "INSERT INTO accounts(user_id,email,login_username,display_username,password_hash,password_salt,email_verified) VALUES(?,?,?,?,?,?,0)",
-                (user_id, email, normalized_login_username, normalized_display_username, password_hash, salt),
+                "INSERT INTO accounts(user_id,email,login_username,display_username,password_hash,password_salt,email_verified) VALUES(?,?,?,?,?,?,1)",
+                (
+                    user_id,
+                    (email.strip().lower() if email and email.strip() else f"{normalized_login_username}@local.invalid"),
+                    normalized_login_username,
+                    normalized_display_username,
+                    password_hash,
+                    salt,
+                ),
             )
             self.store.conn.commit()
         except sqlite3.IntegrityError as exc:
@@ -471,7 +492,7 @@ class AccountDeviceService:
         self,
         login_identifier: str,
         password: str,
-        login_mode: Literal["email", "login_username"] = "email",
+        login_mode: Literal["email", "login_username"] = "login_username",
     ) -> sqlite3.Row:
         if login_mode == "email":
             account = self._get_account_by_email(login_identifier)
@@ -482,8 +503,6 @@ class AccountDeviceService:
 
         if not account:
             raise ValueError("invalid credentials")
-        if account["email_verified"] == 0:
-            raise ValueError("email not verified")
 
         expected = self._hash_password(password, account["password_salt"])
         if not hmac.compare_digest(expected, account["password_hash"]):
@@ -581,7 +600,7 @@ class AccountDeviceService:
         login_identifier: str,
         password: str,
         device_id: Optional[str] = None,
-        login_mode: Literal["email", "login_username"] = "email",
+        login_mode: Literal["email", "login_username"] = "login_username",
     ) -> dict[str, Any]:
         if device_id:
             raise ValueError("free-form device_id injection is deprecated; use login_with_device")
@@ -594,7 +613,7 @@ class AccountDeviceService:
         password: str,
         device_fingerprint: str,
         registration_payload: Optional[dict[str, str]] = None,
-        login_mode: Literal["email", "login_username"] = "email",
+        login_mode: Literal["email", "login_username"] = "login_username",
     ) -> dict[str, Any]:
         account = self._authenticate_password(login_identifier, password, login_mode)
         normalized_fingerprint = self._normalize_device_fingerprint(device_fingerprint)
@@ -1104,12 +1123,12 @@ class AccountDeviceApi:
 
   <div id="login-screen" class="card">
     <h2>Login</h2>
-    <label>Email</label><input id="email" type="email" value="user@example.com" />
+    <label>Login username</label><input id="login-username" value="user" />
+    <label>Display username</label><input id="display-username" value="User" />
     <label>Password</label><input id="password" type="password" value="VeryStrongPass123!" />
     <label>User ID (after register)</label><input id="user-id" />
     <div>
       <button onclick="registerAccount()">Register</button>
-      <button onclick="verifyEmail()">Verify</button>
       <button onclick="login()">Login</button>
       <button class="secondary" onclick="saveProfile()">Save Profile</button>
     </div>
@@ -1117,7 +1136,7 @@ class AccountDeviceApi:
     <select id="saved-profiles"></select>
     <button class="secondary" onclick="loadProfile()">Load</button>
     <button class="secondary" onclick="deleteProfile()">Delete</button>
-    <p class="muted">Stores email + user_id locally so you don't need to remember long IDs.</p>
+    <p class="muted">Stores login username + user_id locally so you don't need to remember long IDs.</p>
   </div>
 
   <div id="app-screen" class="hidden">
@@ -1200,17 +1219,18 @@ class AccountDeviceApi:
       for (const item of items) {
         const opt = document.createElement('option');
         opt.value = item.user_id;
-        opt.textContent = `${item.email} (${item.user_id})`;
+        opt.textContent = `${item.login_username || '(unknown)'} (${item.user_id})`;
         sel.appendChild(opt);
       }
     }
 
     function saveProfile() {
-      const email = document.getElementById('email').value.trim();
+      const login_username = document.getElementById('login-username').value.trim();
+      const display_username = document.getElementById('display-username').value.trim();
       const user_id = currentUserId();
-      if (!email || !user_id) return;
+      if (!login_username || !user_id) return;
       const items = readProfiles().filter((p) => p.user_id !== user_id);
-      items.push({ email, user_id });
+      items.push({ login_username, display_username, user_id });
       writeProfiles(items);
       renderProfiles();
     }
@@ -1219,7 +1239,8 @@ class AccountDeviceApi:
       const userId = document.getElementById('saved-profiles').value;
       const item = readProfiles().find((p) => p.user_id === userId);
       if (!item) return;
-      document.getElementById('email').value = item.email;
+      document.getElementById('login-username').value = item.login_username || '';
+      document.getElementById('display-username').value = item.display_username || '';
       document.getElementById('user-id').value = item.user_id;
     }
 
@@ -1397,14 +1418,13 @@ class AccountDeviceApi:
       }
     }
 
-    async function verifyEmail() {
-      await request('POST', '/v1/auth/verify-email', { user_id: currentUserId() });
-    }
 
     async function login() {
+      const loginUsername = document.getElementById('login-username').value;
       const result = await request('POST', '/v1/auth/login/password', {
-        email: document.getElementById('email').value,
+        login_username: loginUsername,
         password: document.getElementById('password').value,
+        login_mode: 'login_username',
       });
       if (result.user_id) {
         document.getElementById('user-id').value = result.user_id;
@@ -1568,7 +1588,7 @@ class AccountDeviceApi:
                 display_username = body.get("display_username") or self._derive_display_username_from_email(email)
                 user_id = self.service.register_password(email, body["password"], login_username, display_username)
                 return self._json_response(
-                    start_response, "201 Created", {"user_id": user_id, "status": "pending_email_verification"}
+                    start_response, "201 Created", {"user_id": user_id, "status": "registered"}
                 )
 
             if method == "POST" and path == "/v1/auth/verify-email":
