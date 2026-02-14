@@ -174,12 +174,14 @@ function validateDeviceRegisterPayload(body: unknown): { deviceName: string; ins
 
 
 const server = createServer(async (req, res) => {
-  if (req.method === "GET" && req.url === "/health") {
+  const requestUrl = new URL(req.url ?? "/", `http://localhost:${port}`);
+
+  if (req.method === "GET" && requestUrl.pathname === "/health") {
     sendJson(res, 200, { status: "ok" });
     return;
   }
 
-  if (req.method === "POST" && req.url === "/auth/register") {
+  if (req.method === "POST" && requestUrl.pathname === "/auth/register") {
     try {
       const body = await parseJsonBody(req);
       const { username, displayName, password } = validateRegisterPayload(body);
@@ -224,7 +226,7 @@ const server = createServer(async (req, res) => {
     }
   }
 
-  if (req.method === "POST" && req.url === "/auth/login") {
+  if (req.method === "POST" && requestUrl.pathname === "/auth/login") {
     try {
       const body = await parseJsonBody(req);
       const { username, password, installationId } = validateLoginPayload(body);
@@ -276,7 +278,7 @@ const server = createServer(async (req, res) => {
   }
 
 
-  if (req.method === "GET" && req.url === "/me") {
+  if (req.method === "GET" && requestUrl.pathname === "/me") {
     const session = requireAuth(req, res);
 
     if (!session) {
@@ -298,7 +300,7 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  if (req.method === "POST" && req.url === "/devices/register") {
+  if (req.method === "POST" && requestUrl.pathname === "/devices/register") {
     const session = requireAuth(req, res);
 
     if (!session) {
@@ -345,14 +347,21 @@ const server = createServer(async (req, res) => {
     }
   }
 
-  if (req.method === "GET" && req.url === "/devices/mine") {
+  if (req.method === "GET" && requestUrl.pathname === "/devices/mine") {
     const session = requireAuth(req, res);
 
     if (!session) {
       return;
     }
 
-    const device = deviceRepository.findLatestActiveByUserId(session.userId);
+    const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+    if (!installationId) {
+      sendJson(res, 400, { code: "VALIDATION_ERROR", message: "installationId query param is required" });
+      return;
+    }
+
+    const device = deviceRepository.findActiveByUserIdAndInstallationId(session.userId, installationId);
 
     sendJson(res, 200, {
       known: Boolean(device),

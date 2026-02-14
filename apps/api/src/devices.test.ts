@@ -140,7 +140,7 @@ test("POST /devices/register enforces installationId idempotency and login updat
   assert.equal(duplicateBody.deviceId, createdBody.deviceId);
   assert.equal(duplicateBody.deviceName, "My Laptop");
 
-  const beforeTouchMineResponse = await fetch(`${API_BASE}/devices/mine`, {
+  const beforeTouchMineResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   assert.equal(beforeTouchMineResponse.status, 200);
@@ -163,7 +163,7 @@ test("POST /devices/register enforces installationId idempotency and login updat
 
   assert.equal(secondLoginResponse.status, 200);
 
-  const afterTouchMineResponse = await fetch(`${API_BASE}/devices/mine`, {
+  const afterTouchMineResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   assert.equal(afterTouchMineResponse.status, 200);
