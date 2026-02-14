@@ -1,14 +1,17 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { promisify } from "node:util";
+import bcrypt from "bcryptjs";
 
 import { createSessionToken } from "./auth.ts";
 import { DuplicateUsernameError, UserInputValidationError, UserTable } from "./models/user.ts";
 
 const port = Number(process.env.PORT ?? 3001);
 const userTable = new UserTable();
-const execFileAsync = promisify(execFile);
+
+const BCRYPT_LIBRARY_NAME = "bcryptjs";
+const DEFAULT_BCRYPT_ROUNDS = 12;
+const MIN_BCRYPT_ROUNDS = 8;
+const MAX_BCRYPT_ROUNDS = 15;
 
 class PasswordHashingError extends Error {
   constructor() {
@@ -41,45 +44,46 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 }
 
 async function hashPasswordWithBcrypt(password: string): Promise<string> {
-  const script = [
-    "import crypt",
-    "import sys",
-    "password = sys.argv[1]",
-    "print(crypt.crypt(password, crypt.mksalt(crypt.METHOD_BLOWFISH)))",
-  ].join("\n");
+  const roundsCandidate = Number(process.env.BCRYPT_ROUNDS ?? DEFAULT_BCRYPT_ROUNDS);
+  const rounds =
+    Number.isInteger(roundsCandidate) &&
+    roundsCandidate >= MIN_BCRYPT_ROUNDS &&
+    roundsCandidate <= MAX_BCRYPT_ROUNDS
+      ? roundsCandidate
+      : DEFAULT_BCRYPT_ROUNDS;
+
+  if (rounds !== roundsCandidate) {
+    console.warn("Invalid BCRYPT_ROUNDS value, using default", {
+      configuredValue: process.env.BCRYPT_ROUNDS,
+      defaultRounds: DEFAULT_BCRYPT_ROUNDS,
+      minRounds: MIN_BCRYPT_ROUNDS,
+      maxRounds: MAX_BCRYPT_ROUNDS,
+      library: BCRYPT_LIBRARY_NAME,
+    });
+  }
 
   try {
-    const { stdout } = await execFileAsync("python3", ["-c", script, password], {
-      maxBuffer: 1024 * 1024,
-    });
-
-    const passwordHash = stdout.trim();
+    const passwordHash = await bcrypt.hash(password, rounds);
 
     if (!passwordHash.startsWith("$2") || passwordHash.length < 32) {
       throw new PasswordHashingError();
     }
 
     return passwordHash;
-  } catch {
+  } catch (error) {
+    console.error("Password hashing failed", {
+      rounds,
+      library: BCRYPT_LIBRARY_NAME,
+      message: error instanceof Error ? error.message : String(error),
+      error,
+    });
     throw new PasswordHashingError();
   }
 }
 
 async function verifyPasswordWithBcrypt(password: string, passwordHash: string): Promise<boolean> {
-  const script = [
-    "import crypt",
-    "import sys",
-    "password = sys.argv[1]",
-    "password_hash = sys.argv[2]",
-    "print('1' if crypt.crypt(password, password_hash) == password_hash else '0')",
-  ].join("\n");
-
   try {
-    const { stdout } = await execFileAsync("python3", ["-c", script, password, passwordHash], {
-      maxBuffer: 1024 * 1024,
-    });
-
-    return stdout.trim() === "1";
+    return await bcrypt.compare(password, passwordHash);
   } catch {
     return false;
   }
@@ -164,6 +168,12 @@ const server = createServer(async (req, res) => {
         username,
         displayName,
         passwordHash,
+      });
+
+      console.info("User registered", {
+        userId: createdUser.id,
+        username: createdUser.username,
+        passwordHashLength: createdUser.passwordHash.length,
       });
 
       sendJson(res, 201, { id: createdUser.id, username: createdUser.username });
