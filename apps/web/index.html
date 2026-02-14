@@ -229,9 +229,11 @@
                 ? payload.username.trim()
                 : values.username.trim();
 
-            navigate(`/login?username=${encodeURIComponent(normalizedUsername)}`, {
-              prefilledUsername: normalizedUsername,
-            });
+            const loginPath = normalizedUsername
+              ? `/login?username=${encodeURIComponent(normalizedUsername)}`
+              : "/login";
+
+            navigate(loginPath, normalizedUsername ? { prefilledUsername: normalizedUsername } : null);
           } catch {
             setServerError("Could not connect to server.");
           } finally {
@@ -446,11 +448,19 @@
       function App() {
         const route = useRoute();
 
+        if (route.pathname === "/") {
+          return React.createElement(LoginPage, { route });
+        }
+
         if (route.pathname === "/login") {
           return React.createElement(LoginPage, { route });
         }
 
-        return React.createElement(RegisterPage);
+        if (route.pathname === "/register") {
+          return React.createElement(RegisterPage);
+        }
+
+        return React.createElement(LoginPage, { route });
       }
 
       createRoot(document.getElementById("root")).render(React.createElement(App));
