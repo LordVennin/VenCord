@@ -3,11 +3,13 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 
 import { createSessionToken, requireAuth } from "./auth.ts";
 import { createDatabase } from "./db.ts";
+import { DeviceInputValidationError, DeviceRepository } from "./models/device.ts";
 import { DuplicateUsernameError, UserInputValidationError, UserRepository } from "./models/user.ts";
 
 const port = Number(process.env.PORT ?? 3001);
 const db = createDatabase();
 const userRepository = new UserRepository(db);
+const deviceRepository = new DeviceRepository(db);
 
 const PASSWORD_HASHING_ALGORITHM = "scrypt";
 const SALT_BYTES = 16;
@@ -36,6 +38,10 @@ type RegisterRequestBody = {
 type LoginRequestBody = {
   username?: unknown;
   password?: unknown;
+};
+
+type DeviceRegisterRequestBody = {
+  deviceName?: unknown;
 };
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -141,6 +147,21 @@ function validateLoginPayload(body: unknown): { username: string; password: stri
 
   return { username, password };
 }
+
+function validateDeviceRegisterPayload(body: unknown): { deviceName: string } {
+  if (!body || typeof body !== "object") {
+    throw new BadRequestError("request body must be an object");
+  }
+
+  const { deviceName } = body as DeviceRegisterRequestBody;
+
+  if (typeof deviceName !== "string") {
+    throw new BadRequestError("deviceName is required and must be a string");
+  }
+
+  return { deviceName };
+}
+
 
 const server = createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
@@ -254,6 +275,66 @@ const server = createServer(async (req, res) => {
       id: user.id,
       username: user.username,
       displayName: user.displayName,
+    });
+    return;
+  }
+
+  if (req.method === "POST" && req.url === "/devices/register") {
+    const session = requireAuth(req, res);
+
+    if (!session) {
+      return;
+    }
+
+    try {
+      const body = await parseJsonBody(req);
+      const { deviceName } = validateDeviceRegisterPayload(body);
+
+      const createdDevice = deviceRepository.create({
+        id: randomUUID(),
+        userId: session.userId,
+        deviceName,
+      });
+
+      sendJson(res, 201, {
+        deviceId: createdDevice.id,
+        deviceName: createdDevice.deviceName,
+      });
+      return;
+    } catch (error) {
+      if (error instanceof BadRequestError || error instanceof DeviceInputValidationError) {
+        sendJson(res, 400, { code: "VALIDATION_ERROR", message: error.message });
+        return;
+      }
+
+      console.error("Unexpected error during device registration", error);
+      sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+      return;
+    }
+  }
+
+  if (req.method === "GET" && req.url === "/devices/mine") {
+    const session = requireAuth(req, res);
+
+    if (!session) {
+      return;
+    }
+
+    const device = deviceRepository.findLatestActiveByUserId(session.userId);
+
+    sendJson(res, 200, {
+      known: Boolean(device),
+      device: device
+        ? {
+            id: device.id,
+            userId: device.userId,
+            deviceName: device.deviceName,
+            createdAt: device.createdAt.toISOString(),
+            lastSeenAt: device.lastSeenAt.toISOString(),
+            revokedAt: device.revokedAt ? device.revokedAt.toISOString() : null,
+          }
+        : null,
+      deviceId: device?.id ?? null,
     });
     return;
   }

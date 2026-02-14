@@ -25,5 +25,17 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     );
   `);
 
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS devices (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      device_name TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      revoked_at TEXT,
+      FOREIGN KEY (user_id) REFERENCES users (id)
+    );
+  `);
+
   return db;
 }
