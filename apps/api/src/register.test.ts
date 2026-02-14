@@ -68,8 +68,8 @@ test("POST /auth/register validates input and enforces unique username", async (
 
   assert.equal(duplicateResponse.status, 409);
   assert.deepEqual(await duplicateResponse.json(), {
-    error: "duplicate_username",
-    message: "username already exists",
+    code: "USERNAME_TAKEN",
+    message: "Username is already taken.",
   });
 
   const invalidResponse = await fetch(`${API_BASE}/auth/register`, {
@@ -84,7 +84,7 @@ test("POST /auth/register validates input and enforces unique username", async (
 
   assert.equal(invalidResponse.status, 400);
   assert.deepEqual(await invalidResponse.json(), {
-    error: "invalid_input",
+    code: "VALIDATION_ERROR",
     message: "displayName is required and must be a non-empty string",
   });
 });

@@ -17,6 +17,13 @@ class PasswordHashingError extends Error {
   }
 }
 
+class BadRequestError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BadRequestError";
+  }
+}
+
 type RegisterRequestBody = {
   username?: unknown;
   displayName?: unknown;
@@ -85,38 +92,38 @@ async function parseJsonBody(req: IncomingMessage): Promise<unknown> {
     rawBody += chunk;
 
     if (rawBody.length > 1_000_000) {
-      throw new Error("request body too large");
+      throw new BadRequestError("request body too large");
     }
   }
 
   if (!rawBody) {
-    throw new Error("request body must not be empty");
+    throw new BadRequestError("request body must not be empty");
   }
 
   try {
     return JSON.parse(rawBody);
   } catch {
-    throw new Error("request body must be valid JSON");
+    throw new BadRequestError("request body must be valid JSON");
   }
 }
 
 function validateRegisterPayload(body: unknown): { username: string; displayName: string; password: string } {
   if (!body || typeof body !== "object") {
-    throw new Error("request body must be an object");
+    throw new BadRequestError("request body must be an object");
   }
 
   const { username, displayName, password } = body as RegisterRequestBody;
 
   if (typeof username !== "string" || !username.trim()) {
-    throw new Error("username is required and must be a non-empty string");
+    throw new BadRequestError("username is required and must be a non-empty string");
   }
 
   if (typeof displayName !== "string" || !displayName.trim()) {
-    throw new Error("displayName is required and must be a non-empty string");
+    throw new BadRequestError("displayName is required and must be a non-empty string");
   }
 
   if (typeof password !== "string" || password.length < 8) {
-    throw new Error("password is required and must be at least 8 characters");
+    throw new BadRequestError("password is required and must be at least 8 characters");
   }
 
   return { username, displayName, password };
@@ -163,21 +170,24 @@ const server = createServer(async (req, res) => {
       return;
     } catch (error) {
       if (error instanceof DuplicateUsernameError) {
-        sendJson(res, 409, { error: "duplicate_username", message: "username already exists" });
+        sendJson(res, 409, { code: "USERNAME_TAKEN", message: "Username is already taken." });
+        return;
+      }
+
+      if (error instanceof BadRequestError || error instanceof UserInputValidationError) {
+        sendJson(res, 400, { code: "VALIDATION_ERROR", message: error.message });
         return;
       }
 
       if (error instanceof PasswordHashingError) {
-        sendJson(res, 500, { error: "internal_error", message: "internal server error" });
+        console.error("Password hashing failed during registration", error);
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
         return;
       }
 
-      if (error instanceof UserInputValidationError || error instanceof Error) {
-        sendJson(res, 400, { error: "invalid_input", message: error.message });
-        return;
-      }
+      console.error("Unexpected error during registration", error);
 
-      sendJson(res, 500, { error: "internal_error", message: "internal server error" });
+      sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
       return;
     }
   }
