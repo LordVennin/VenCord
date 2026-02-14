@@ -219,7 +219,8 @@
 
             if (!response.ok) {
               const message = payload && typeof payload.message === "string" ? payload.message : "Registration failed.";
-              setServerError(message);
+              const code = payload && typeof payload.code === "string" ? payload.code : "";
+              setServerError(code ? `${message} (${code})` : message);
               return;
             }
 
