@@ -1,10 +1,85 @@
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 const port = Number(process.env.PORT ?? 3000);
 const apiBase = process.env.API_BASE_URL ?? "http://localhost:3001";
 
-const appRoutes = new Set(["/", "/register", "/login"]);
+const appRoutes = new Set(["/", "/register", "/login", "/app"]);
+
+type SessionPayload = {
+  sub: string;
+  username: string;
+  displayName: string;
+  exp: number;
+};
+
+function getJwtSecret(): string {
+  return process.env.JWT_SECRET ?? "dev-insecure-secret";
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  if (!cookieHeader) {
+    return {};
+  }
+
+  return cookieHeader.split(";").reduce<Record<string, string>>((cookies, part) => {
+    const [name, ...valueParts] = part.trim().split("=");
+    if (!name || valueParts.length === 0) {
+      return cookies;
+    }
+
+    cookies[name] = decodeURIComponent(valueParts.join("="));
+    return cookies;
+  }, {});
+}
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const aBuffer = Buffer.from(a);
+  const bBuffer = Buffer.from(b);
+
+  if (aBuffer.length !== bBuffer.length) {
+    return false;
+  }
+
+  return timingSafeEqual(aBuffer, bBuffer);
+}
+
+function readSessionFromToken(token: string): SessionPayload | null {
+  const [encodedHeader, encodedPayload, signature] = token.split(".");
+
+  if (!encodedHeader || !encodedPayload || !signature) {
+    return null;
+  }
+
+  const unsignedToken = `${encodedHeader}.${encodedPayload}`;
+  const expectedSignature = createHmac("sha256", getJwtSecret()).update(unsignedToken).digest("base64url");
+
+  if (!safeEqualStrings(signature, expectedSignature)) {
+    return null;
+  }
+
+  try {
+    const payload = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8")) as SessionPayload;
+
+    if (
+      typeof payload.sub !== "string" ||
+      typeof payload.username !== "string" ||
+      typeof payload.displayName !== "string" ||
+      typeof payload.exp !== "number"
+    ) {
+      return null;
+    }
+
+    if (payload.exp <= Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+
+    return payload;
+  } catch {
+    return null;
+  }
+}
 
 function buildSessionCookie(accessToken: string, expiresIn: number): string {
   const maxAge = Number.isFinite(expiresIn) && expiresIn > 0 ? Math.floor(expiresIn) : 3600;
@@ -115,6 +190,37 @@ const server = createServer(async (req, res) => {
       res.end(JSON.stringify({ error: "upstream_error", message: "failed to contact auth service" }));
     }
 
+    return;
+  }
+
+  if (req.method === "GET" && req.url === "/auth/me") {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies.session_token;
+
+    if (!token) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "UNAUTHORIZED" }));
+      return;
+    }
+
+    const session = readSessionFromToken(token);
+
+    if (!session) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "UNAUTHORIZED" }));
+      return;
+    }
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        user: {
+          id: session.sub,
+          username: session.username,
+          displayName: session.displayName,
+        },
+      })
+    );
     return;
   }
 

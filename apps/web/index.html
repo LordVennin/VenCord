@@ -116,6 +116,23 @@
       .muted {
         color: #6b7280;
       }
+
+      .account-info {
+        display: grid;
+        gap: 0.75rem;
+      }
+
+      .account-row {
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        padding: 0.75rem;
+        background: #f9fafb;
+      }
+
+      .account-row strong {
+        display: block;
+        margin-bottom: 0.2rem;
+      }
     </style>
   </head>
   <body>
@@ -315,7 +332,6 @@
         const [touched, setTouched] = useState({ username: false, password: false });
         const [serverError, setServerError] = useState("");
         const [isSubmitting, setIsSubmitting] = useState(false);
-        const [sessionMessage, setSessionMessage] = useState("");
 
         const errors = useMemo(() => {
           const nextErrors = {};
@@ -339,7 +355,6 @@
           const { name, value } = event.target;
           setValues((current) => ({ ...current, [name]: value }));
           setServerError("");
-          setSessionMessage("");
         }
 
         function handleBlur(event) {
@@ -358,7 +373,6 @@
 
           setIsSubmitting(true);
           setServerError("");
-          setSessionMessage("");
 
           try {
             const response = await fetch("/auth/login", {
@@ -381,7 +395,7 @@
             }
 
             setValues((current) => ({ ...current, password: "" }));
-            setSessionMessage("Login successful. Session has been securely stored.");
+            navigate("/app");
           } catch {
             setServerError("Network error: unable to reach the server. Please try again.");
           } finally {
@@ -429,7 +443,6 @@
                 touched.password && errors.password && React.createElement("span", { className: "field-error" }, errors.password)
               ),
               serverError && React.createElement("div", { className: "error-box" }, serverError),
-              sessionMessage && React.createElement("div", { className: "success-box" }, sessionMessage),
               React.createElement(
                 "div",
                 { className: "button-row" },
@@ -441,6 +454,98 @@
                 React.createElement("a", { href: "/register", className: "secondary-button" }, "Create account")
               )
             )
+          )
+        );
+      }
+
+      function AppHomePage({ route }) {
+        const [user, setUser] = useState(() => route.state?.user ?? null);
+        const [isLoading, setIsLoading] = useState(() => !route.state?.user);
+        const [loadError, setLoadError] = useState("");
+
+        React.useEffect(() => {
+          let isActive = true;
+
+          async function loadSession() {
+            setIsLoading(true);
+            setLoadError("");
+
+            try {
+              const response = await fetch("/auth/me");
+
+              if (response.status === 401) {
+                navigate("/login");
+                return;
+              }
+
+              const payload = await response.json().catch(() => ({}));
+
+              if (!response.ok) {
+                setLoadError("Failed to load account details.");
+                return;
+              }
+
+              if (!isActive) {
+                return;
+              }
+
+              const nextUser = payload && payload.user && typeof payload.user === "object" ? payload.user : null;
+              setUser(nextUser);
+            } catch {
+              if (isActive) {
+                setLoadError("Network error: unable to load account details.");
+              }
+            } finally {
+              if (isActive) {
+                setIsLoading(false);
+              }
+            }
+          }
+
+          if (!route.state?.user) {
+            loadSession();
+          } else {
+            setIsLoading(false);
+          }
+
+          return () => {
+            isActive = false;
+          };
+        }, [route.state]);
+
+        return React.createElement(
+          "main",
+          null,
+          React.createElement(
+            "section",
+            { className: "card" },
+            React.createElement("h1", null, "App home"),
+            isLoading && React.createElement("p", { className: "muted" }, "Loading account details..."),
+            loadError && React.createElement("div", { className: "error-box" }, loadError),
+            !isLoading &&
+              !loadError &&
+              React.createElement(
+                "div",
+                { className: "account-info" },
+                React.createElement(
+                  "div",
+                  { className: "account-row" },
+                  React.createElement("strong", null, "User internal ID"),
+                  React.createElement("span", null, user && typeof user.id === "string" ? user.id : "Unavailable")
+                ),
+                React.createElement(
+                  "div",
+                  { className: "account-row" },
+                  React.createElement("strong", null, "Public key"),
+                  React.createElement("span", { className: "muted" }, "not generated yet")
+                ),
+                React.createElement(
+                  "div",
+                  { className: "account-row" },
+                  React.createElement("strong", null, "Private key"),
+                  React.createElement("span", { className: "muted" }, "not generated yet")
+                )
+              )
           )
         );
       }
@@ -458,6 +563,10 @@
 
         if (route.pathname === "/register") {
           return React.createElement(RegisterPage);
+        }
+
+        if (route.pathname === "/app") {
+          return React.createElement(AppHomePage, { route });
         }
 
         return React.createElement(LoginPage, { route });
