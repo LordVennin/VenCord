@@ -234,7 +234,8 @@
       }
 
       async function fetchCurrentDeviceStatus() {
-        const response = await fetch("/devices/mine");
+        const installationId = getOrCreateInstallationId();
+        const response = await fetch(`/devices/mine?installationId=${encodeURIComponent(installationId)}`);
 
         if (response.status === 401) {
           return { status: "unauthorized" };
@@ -862,6 +863,10 @@
 
           return "checking";
         });
+
+        React.useEffect(() => {
+          getOrCreateInstallationId();
+        }, []);
 
         React.useEffect(() => {
           let isActive = true;

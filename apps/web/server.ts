@@ -269,7 +269,7 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  if (req.method === "GET" && req.url === "/devices/mine") {
+  if (req.method === "GET" && req.url && new URL(req.url, `http://localhost:${port}`).pathname === "/devices/mine") {
     const cookies = parseCookies(req.headers.cookie);
     const token = cookies.session_token;
 
@@ -280,7 +280,7 @@ const server = createServer(async (req, res) => {
     }
 
     try {
-      const response = await fetch(`${apiBase}/devices/mine`, {
+      const response = await fetch(`${apiBase}${req.url}`, {
         headers: {
           Authorization: `Bearer ${token}`,
         },
