@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { promisify } from "node:util";
 
+import { createSessionToken } from "./auth.ts";
 import { DuplicateUsernameError, UserInputValidationError, UserTable } from "./models/user.ts";
 
 const port = Number(process.env.PORT ?? 3001);
@@ -19,6 +20,11 @@ class PasswordHashingError extends Error {
 type RegisterRequestBody = {
   username?: unknown;
   displayName?: unknown;
+  password?: unknown;
+};
+
+type LoginRequestBody = {
+  username?: unknown;
   password?: unknown;
 };
 
@@ -49,6 +55,26 @@ async function hashPasswordWithBcrypt(password: string): Promise<string> {
     return passwordHash;
   } catch {
     throw new PasswordHashingError();
+  }
+}
+
+async function verifyPasswordWithBcrypt(password: string, passwordHash: string): Promise<boolean> {
+  const script = [
+    "import crypt",
+    "import sys",
+    "password = sys.argv[1]",
+    "password_hash = sys.argv[2]",
+    "print('1' if crypt.crypt(password, password_hash) == password_hash else '0')",
+  ].join("\n");
+
+  try {
+    const { stdout } = await execFileAsync("python3", ["-c", script, password, passwordHash], {
+      maxBuffer: 1024 * 1024,
+    });
+
+    return stdout.trim() === "1";
+  } catch {
+    return false;
   }
 }
 
@@ -96,6 +122,24 @@ function validateRegisterPayload(body: unknown): { username: string; displayName
   return { username, displayName, password };
 }
 
+function validateLoginPayload(body: unknown): { username: string; password: string } {
+  if (!body || typeof body !== "object") {
+    throw new Error("request body must be an object");
+  }
+
+  const { username, password } = body as LoginRequestBody;
+
+  if (typeof username !== "string" || !username.trim()) {
+    throw new Error("username is required and must be a non-empty string");
+  }
+
+  if (typeof password !== "string" || !password) {
+    throw new Error("password is required and must be a non-empty string");
+  }
+
+  return { username, password };
+}
+
 const server = createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
     sendJson(res, 200, { status: "ok" });
@@ -129,6 +173,48 @@ const server = createServer(async (req, res) => {
       }
 
       if (error instanceof UserInputValidationError || error instanceof Error) {
+        sendJson(res, 400, { error: "invalid_input", message: error.message });
+        return;
+      }
+
+      sendJson(res, 500, { error: "internal_error", message: "internal server error" });
+      return;
+    }
+  }
+
+  if (req.method === "POST" && req.url === "/auth/login") {
+    try {
+      const body = await parseJsonBody(req);
+      const { username, password } = validateLoginPayload(body);
+      const user = userTable.getByUsername(username);
+
+      if (!user) {
+        sendJson(res, 401, { error: "INVALID_CREDENTIALS" });
+        return;
+      }
+
+      const passwordIsValid = await verifyPasswordWithBcrypt(password, user.passwordHash);
+
+      if (!passwordIsValid) {
+        sendJson(res, 401, { error: "INVALID_CREDENTIALS" });
+        return;
+      }
+
+      const { accessToken, expiresIn } = createSessionToken(user);
+
+      sendJson(res, 200, {
+        tokenType: "Bearer",
+        accessToken,
+        expiresIn,
+        user: {
+          id: user.id,
+          username: user.username,
+          displayName: user.displayName,
+        },
+      });
+      return;
+    } catch (error) {
+      if (error instanceof Error) {
         sendJson(res, 400, { error: "invalid_input", message: error.message });
         return;
       }

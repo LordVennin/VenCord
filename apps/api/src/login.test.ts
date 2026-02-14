@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import test from "node:test";
+
+const API_PORT = 3902;
+const API_BASE = `http://127.0.0.1:${API_PORT}`;
+
+async function waitForServer(timeoutMs = 5000): Promise<void> {
+  const started = Date.now();
+
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const response = await fetch(`${API_BASE}/health`);
+      if (response.ok) {
+        return;
+      }
+    } catch {
+      // server not up yet
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
+  throw new Error("timed out waiting for API server");
+}
+
+test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad credentials", async (t) => {
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+  });
+
+  const registerResponse = await fetch(`${API_BASE}/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "login_user",
+      displayName: "Login User",
+      password: "supersecret",
+    }),
+  });
+
+  assert.equal(registerResponse.status, 201);
+
+  const successResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "LOGIN_USER",
+      password: "supersecret",
+    }),
+  });
+
+  assert.equal(successResponse.status, 200);
+  const successBody = (await successResponse.json()) as Record<string, unknown>;
+  assert.equal(successBody.tokenType, "Bearer");
+  assert.equal(typeof successBody.accessToken, "string");
+  assert.equal(typeof successBody.expiresIn, "number");
+  assert.deepEqual(successBody.user, {
+    id: (successBody.user as Record<string, string>).id,
+    username: "login_user",
+    displayName: "Login User",
+  });
+
+  const wrongPasswordResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "login_user",
+      password: "wrongpassword",
+    }),
+  });
+
+  assert.equal(wrongPasswordResponse.status, 401);
+  assert.deepEqual(await wrongPasswordResponse.json(), { error: "INVALID_CREDENTIALS" });
+
+  const unknownUserResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "missing_user",
+      password: "supersecret",
+    }),
+  });
+
+  assert.equal(unknownUserResponse.status, 401);
+  assert.deepEqual(await unknownUserResponse.json(), { error: "INVALID_CREDENTIALS" });
+});
