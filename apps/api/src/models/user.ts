@@ -1,3 +1,5 @@
+import type { DatabaseSync } from "node:sqlite";
+
 export type User = {
   id: string;
   username: string;
@@ -42,16 +44,6 @@ const PASSWORD_HASH_MIN_LENGTH = 32;
 const PASSWORD_HASH_MAX_LENGTH = 255;
 const ID_MIN_LENGTH = 1;
 const ID_MAX_LENGTH = 128;
-
-export const USERS_TABLE_DDL = `
-CREATE TABLE users (
-  id TEXT PRIMARY KEY,
-  username TEXT NOT NULL UNIQUE,
-  display_name TEXT NOT NULL,
-  password_hash TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-`;
 
 export function normalizeUsername(username: string): string {
   return username.trim().toLowerCase();
@@ -102,34 +94,67 @@ export function validateNewUserInput(input: NewUserInput): User {
   };
 }
 
-export class UserTable {
-  private readonly usersById = new Map<string, User>();
-  private readonly userIdByUsername = new Map<string, string>();
+type UserRow = {
+  id: string;
+  username: string;
+  display_name: string;
+  password_hash: string;
+  created_at: string;
+};
+
+function mapUserRow(row: UserRow): User {
+  return {
+    id: row.id,
+    username: row.username,
+    displayName: row.display_name,
+    passwordHash: row.password_hash,
+    createdAt: new Date(row.created_at),
+  };
+}
+
+export class UserRepository {
+  private readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
 
   create(input: NewUserInput): User {
     const user = validateNewUserInput(input);
 
-    if (this.usersById.has(user.id)) {
-      throw new Error("user id already exists");
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO users (id, username, display_name, password_hash, created_at)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(user.id, user.username, user.displayName, user.passwordHash, user.createdAt.toISOString());
+
+      return user;
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("UNIQUE constraint failed: users.username")) {
+        throw new DuplicateUsernameError(user.username);
+      }
+
+      if (error instanceof Error && error.message.includes("UNIQUE constraint failed: users.id")) {
+        throw new Error("user id already exists");
+      }
+
+      throw error;
     }
-
-    if (this.userIdByUsername.has(user.username)) {
-      throw new DuplicateUsernameError(user.username);
-    }
-
-    this.usersById.set(user.id, user);
-    this.userIdByUsername.set(user.username, user.id);
-
-    return user;
   }
 
   getById(id: string): User | undefined {
-    return this.usersById.get(id.trim());
+    const row = this.db.prepare("SELECT * FROM users WHERE id = ?").get(id.trim()) as UserRow | undefined;
+    return row ? mapUserRow(row) : undefined;
   }
 
   getByUsername(username: string): User | undefined {
     const normalizedUsername = normalizeUsername(username);
-    const userId = this.userIdByUsername.get(normalizedUsername);
-    return userId ? this.usersById.get(userId) : undefined;
+    const row = this.db
+      .prepare("SELECT * FROM users WHERE username = ?")
+      .get(normalizedUsername) as UserRow | undefined;
+
+    return row ? mapUserRow(row) : undefined;
   }
 }
