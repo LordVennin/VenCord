@@ -1,0 +1,11 @@
+{
+  "name": "vencord-monorepo",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "start:web": "node --experimental-strip-types apps/web/server.ts",
+    "start:api": "node --experimental-strip-types apps/api/src/index.ts"
+  }
+}
