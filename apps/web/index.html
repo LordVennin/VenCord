@@ -143,6 +143,8 @@
 
       const MAIN_APP_ROUTES = new Set(["/app"]);
       const DEVICE_STORAGE_KEY = "device_id";
+      const DEVICE_BINDING_STORAGE_KEY = "device_binding";
+      const DEVICE_NAME_STORAGE_KEY = "device_name";
       const INSTALLATION_STORAGE_KEY = "installation_id";
 
       function getRouteData() {
@@ -212,25 +214,120 @@
         }
 
         try {
-          const value = window.localStorage.getItem(DEVICE_STORAGE_KEY);
-          return typeof value === "string" && value.trim() ? value : "";
+          const installationId = readStoredInstallationId();
+          const bindingRaw = window.localStorage.getItem(DEVICE_BINDING_STORAGE_KEY);
+
+          if (typeof bindingRaw === "string" && bindingRaw.trim()) {
+            const parsed = JSON.parse(bindingRaw);
+
+            if (
+              parsed &&
+              typeof parsed === "object" &&
+              typeof parsed.installationId === "string" &&
+              typeof parsed.deviceId === "string" &&
+              parsed.installationId.trim() === installationId &&
+              parsed.deviceId.trim()
+            ) {
+              return parsed.deviceId.trim();
+            }
+          }
+
+          const legacyValue = window.localStorage.getItem(DEVICE_STORAGE_KEY);
+          return typeof legacyValue === "string" && legacyValue.trim() ? legacyValue.trim() : "";
         } catch {
           return "";
         }
       }
 
-      function saveStoredDeviceId(deviceId) {
+      function saveStoredDeviceId(deviceId, installationId = getOrCreateInstallationId()) {
         if (typeof window === "undefined") {
           return;
         }
 
         try {
           if (typeof deviceId === "string" && deviceId.trim()) {
-            window.localStorage.setItem(DEVICE_STORAGE_KEY, deviceId.trim());
+            const normalizedDeviceId = deviceId.trim();
+            const normalizedInstallationId = typeof installationId === "string" ? installationId.trim() : "";
+
+            if (!normalizedInstallationId) {
+              return;
+            }
+
+            window.localStorage.setItem(DEVICE_STORAGE_KEY, normalizedDeviceId);
+            window.localStorage.setItem(
+              DEVICE_BINDING_STORAGE_KEY,
+              JSON.stringify({ installationId: normalizedInstallationId, deviceId: normalizedDeviceId })
+            );
           }
         } catch {
           // noop
         }
+      }
+
+      function getDefaultDeviceName() {
+        if (typeof window === "undefined") {
+          return "This Device";
+        }
+
+        try {
+          const stored = window.localStorage.getItem(DEVICE_NAME_STORAGE_KEY);
+          if (typeof stored === "string" && stored.trim()) {
+            return stored.trim();
+          }
+        } catch {
+          // noop
+        }
+
+        const platform = typeof navigator !== "undefined" && typeof navigator.platform === "string" ? navigator.platform.trim() : "";
+        return platform ? `${platform} Device`.slice(0, 64) : "This Device";
+      }
+
+      function saveStoredDeviceName(deviceName) {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        try {
+          if (typeof deviceName === "string" && deviceName.trim()) {
+            window.localStorage.setItem(DEVICE_NAME_STORAGE_KEY, deviceName.trim().slice(0, 64));
+          }
+        } catch {
+          // noop
+        }
+      }
+
+      async function registerCurrentDevice(deviceName = getDefaultDeviceName()) {
+        const installationId = getOrCreateInstallationId();
+        const normalizedName = typeof deviceName === "string" && deviceName.trim() ? deviceName.trim().slice(0, 64) : "This Device";
+        const response = await fetch("/devices/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deviceName: normalizedName, installationId }),
+        });
+
+        if (response.status === 401) {
+          return { status: "unauthorized" };
+        }
+
+        const payload = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          return {
+            status: "error",
+            message: payload && typeof payload.message === "string" ? payload.message : "Unable to register this device.",
+          };
+        }
+
+        const deviceId = payload && typeof payload.deviceId === "string" && payload.deviceId.trim() ? payload.deviceId.trim() : "";
+
+        if (!deviceId) {
+          return { status: "error", message: "Device handshake succeeded but no device id was returned." };
+        }
+
+        saveStoredDeviceId(deviceId, installationId);
+        saveStoredDeviceName(normalizedName);
+
+        return { status: "ok", deviceId };
       }
 
       async function fetchCurrentDeviceStatus() {
@@ -505,27 +602,19 @@
 
             setValues((current) => ({ ...current, password: "" }));
 
-            const deviceState = await fetchCurrentDeviceStatus();
+            const handshake = await registerCurrentDevice();
 
-            if (deviceState.status === "unauthorized") {
+            if (handshake.status === "unauthorized") {
               navigate("/login");
               return;
             }
 
-            if (deviceState.status === "error") {
-              setServerError(deviceState.message);
+            if (handshake.status === "error") {
+              setServerError(handshake.message);
               return;
             }
 
-            if (deviceState.isKnown) {
-              if (deviceState.deviceId) {
-                saveStoredDeviceId(deviceState.deviceId);
-              }
-              navigate("/app");
-              return;
-            }
-
-            navigate("/device-setup");
+            navigate("/app", { deviceId: handshake.deviceId });
           } catch {
             setServerError("Network error: unable to reach the server. Please try again.");
           } finally {
@@ -593,7 +682,6 @@
         const [fieldError, setFieldError] = useState("");
         const [serverError, setServerError] = useState("");
         const [isSubmitting, setIsSubmitting] = useState(false);
-        const [installationId] = useState(() => getOrCreateInstallationId());
         const [canRetry, setCanRetry] = useState(false);
 
         React.useEffect(() => {
@@ -656,38 +744,20 @@
           setIsSubmitting(true);
 
           try {
-            const response = await fetch("/devices/register", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ deviceName: trimmed, installationId }),
-            });
+            const registration = await registerCurrentDevice(trimmed);
 
-            if (response.status === 401) {
+            if (registration.status === "unauthorized") {
               navigate("/login");
               return;
             }
 
-            const payload = await response.json().catch(() => ({}));
-
-            if (!response.ok) {
-              setServerError(
-                payload && typeof payload.message === "string" ? payload.message : "Unable to register device."
-              );
+            if (registration.status === "error") {
+              setServerError(registration.message);
               setCanRetry(true);
               return;
             }
 
-            const createdDeviceId =
-              payload && typeof payload.deviceId === "string" && payload.deviceId.trim() ? payload.deviceId.trim() : "";
-
-            if (!createdDeviceId) {
-              setServerError("Device was created but no id was returned.");
-              setCanRetry(true);
-              return;
-            }
-
-            saveStoredDeviceId(createdDeviceId);
-            navigate("/app", { deviceId: createdDeviceId });
+            navigate("/app", { deviceId: registration.deviceId });
           } catch {
             setServerError("Network error: unable to register this device.");
             setCanRetry(true);
