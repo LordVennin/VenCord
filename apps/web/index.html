@@ -143,6 +143,7 @@
 
       const MAIN_APP_ROUTES = new Set(["/app"]);
       const DEVICE_STORAGE_KEY = "device_id";
+      const INSTALLATION_STORAGE_KEY = "installation_id";
 
       function getRouteData() {
         const url = new URL(window.location.href);
@@ -168,6 +169,41 @@
         }, []);
 
         return route;
+      }
+
+
+      function readStoredInstallationId() {
+        if (typeof window === "undefined") {
+          return "";
+        }
+
+        try {
+          const value = window.localStorage.getItem(INSTALLATION_STORAGE_KEY);
+          return typeof value === "string" && value.trim() ? value : "";
+        } catch {
+          return "";
+        }
+      }
+
+      function getOrCreateInstallationId() {
+        const stored = readStoredInstallationId();
+
+        if (stored) {
+          return stored;
+        }
+
+        const generated =
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `inst-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+        try {
+          window.localStorage.setItem(INSTALLATION_STORAGE_KEY, generated);
+        } catch {
+          // noop
+        }
+
+        return generated;
       }
 
       function readStoredDeviceId() {
@@ -446,7 +482,11 @@
             const response = await fetch("/auth/login", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ username: values.username, password: values.password }),
+              body: JSON.stringify({
+                username: values.username,
+                password: values.password,
+                installationId: getOrCreateInstallationId(),
+              }),
             });
 
             const payload = await response.json().catch(() => ({}));
@@ -552,6 +592,8 @@
         const [fieldError, setFieldError] = useState("");
         const [serverError, setServerError] = useState("");
         const [isSubmitting, setIsSubmitting] = useState(false);
+        const [installationId] = useState(() => getOrCreateInstallationId());
+        const [canRetry, setCanRetry] = useState(false);
 
         React.useEffect(() => {
           let isMounted = true;
@@ -609,13 +651,14 @@
 
           setFieldError("");
           setServerError("");
+          setCanRetry(false);
           setIsSubmitting(true);
 
           try {
             const response = await fetch("/devices/register", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ deviceName: trimmed }),
+              body: JSON.stringify({ deviceName: trimmed, installationId }),
             });
 
             if (response.status === 401) {
@@ -629,6 +672,7 @@
               setServerError(
                 payload && typeof payload.message === "string" ? payload.message : "Unable to register device."
               );
+              setCanRetry(true);
               return;
             }
 
@@ -637,6 +681,7 @@
 
             if (!createdDeviceId) {
               setServerError("Device was created but no id was returned.");
+              setCanRetry(true);
               return;
             }
 
@@ -644,6 +689,7 @@
             navigate("/app", { deviceId: createdDeviceId });
           } catch {
             setServerError("Network error: unable to register this device.");
+            setCanRetry(true);
           } finally {
             setIsSubmitting(false);
           }
@@ -675,6 +721,7 @@
                     setDeviceName(event.target.value);
                     setFieldError("");
                     setServerError("");
+                    setCanRetry(false);
                   },
                   autoComplete: "off",
                   maxLength: 64,
@@ -684,9 +731,19 @@
               ),
               serverError && React.createElement("div", { className: "error-box" }, serverError),
               React.createElement(
-                "button",
-                { type: "submit", disabled: isSubmitting },
-                isSubmitting ? "Registering..." : "Complete setup"
+                "div",
+                { className: "button-row" },
+                React.createElement(
+                  "button",
+                  { type: "submit", disabled: isSubmitting },
+                  isSubmitting ? "Registering..." : "Complete setup"
+                ),
+                canRetry &&
+                  React.createElement(
+                    "button",
+                    { type: "submit", disabled: isSubmitting },
+                    "Retry registration"
+                  )
               )
             )
           )

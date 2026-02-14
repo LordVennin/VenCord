@@ -38,10 +38,12 @@ type RegisterRequestBody = {
 type LoginRequestBody = {
   username?: unknown;
   password?: unknown;
+  installationId?: unknown;
 };
 
 type DeviceRegisterRequestBody = {
   deviceName?: unknown;
+  installationId?: unknown;
 };
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -130,12 +132,12 @@ function validateRegisterPayload(body: unknown): { username: string; displayName
   return { username, displayName, password };
 }
 
-function validateLoginPayload(body: unknown): { username: string; password: string } {
+function validateLoginPayload(body: unknown): { username: string; password: string; installationId: string | null } {
   if (!body || typeof body !== "object") {
     throw new Error("request body must be an object");
   }
 
-  const { username, password } = body as LoginRequestBody;
+  const { username, password, installationId } = body as LoginRequestBody;
 
   if (typeof username !== "string" || !username.trim()) {
     throw new Error("username is required and must be a non-empty string");
@@ -145,21 +147,29 @@ function validateLoginPayload(body: unknown): { username: string; password: stri
     throw new Error("password is required and must be a non-empty string");
   }
 
-  return { username, password };
+  if (installationId !== undefined && (typeof installationId !== "string" || !installationId.trim())) {
+    throw new Error("installationId must be a non-empty string when provided");
+  }
+
+  return { username, password, installationId: typeof installationId === "string" ? installationId.trim() : null };
 }
 
-function validateDeviceRegisterPayload(body: unknown): { deviceName: string } {
+function validateDeviceRegisterPayload(body: unknown): { deviceName: string; installationId: string } {
   if (!body || typeof body !== "object") {
     throw new BadRequestError("request body must be an object");
   }
 
-  const { deviceName } = body as DeviceRegisterRequestBody;
+  const { deviceName, installationId } = body as DeviceRegisterRequestBody;
 
   if (typeof deviceName !== "string") {
     throw new BadRequestError("deviceName is required and must be a string");
   }
 
-  return { deviceName };
+  if (typeof installationId !== "string" || !installationId.trim()) {
+    throw new BadRequestError("installationId is required and must be a non-empty string");
+  }
+
+  return { deviceName, installationId: installationId.trim() };
 }
 
 
@@ -217,7 +227,7 @@ const server = createServer(async (req, res) => {
   if (req.method === "POST" && req.url === "/auth/login") {
     try {
       const body = await parseJsonBody(req);
-      const { username, password } = validateLoginPayload(body);
+      const { username, password, installationId } = validateLoginPayload(body);
       const user = userRepository.getByUsername(username);
 
       if (!user) {
@@ -230,6 +240,15 @@ const server = createServer(async (req, res) => {
       if (!passwordIsValid) {
         sendJson(res, 401, { error: "INVALID_CREDENTIALS" });
         return;
+      }
+
+
+      if (installationId) {
+        const existingDevice = deviceRepository.findActiveByUserIdAndInstallationId(user.id, installationId);
+
+        if (existingDevice) {
+          deviceRepository.touchLastSeen(existingDevice.id);
+        }
       }
 
       const { accessToken, expiresIn } = createSessionToken(user);
@@ -288,17 +307,30 @@ const server = createServer(async (req, res) => {
 
     try {
       const body = await parseJsonBody(req);
-      const { deviceName } = validateDeviceRegisterPayload(body);
+      const { deviceName, installationId } = validateDeviceRegisterPayload(body);
+
+      const existingDevice = deviceRepository.findActiveByUserIdAndInstallationId(session.userId, installationId);
+
+      if (existingDevice) {
+        sendJson(res, 200, {
+          deviceId: existingDevice.id,
+          deviceName: existingDevice.deviceName,
+          installationId: existingDevice.installationId,
+        });
+        return;
+      }
 
       const createdDevice = deviceRepository.create({
         id: randomUUID(),
         userId: session.userId,
+        installationId,
         deviceName,
       });
 
       sendJson(res, 201, {
         deviceId: createdDevice.id,
         deviceName: createdDevice.deviceName,
+        installationId: createdDevice.installationId,
       });
       return;
     } catch (error) {
