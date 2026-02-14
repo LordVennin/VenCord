@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 export type Device = {
   id: string;
   userId: string;
+  installationId: string;
   deviceName: string;
   createdAt: Date;
   lastSeenAt: Date;
@@ -12,6 +13,7 @@ export type Device = {
 export type NewDeviceInput = {
   id: string;
   userId: string;
+  installationId: string;
   deviceName: string;
   createdAt?: Date;
   lastSeenAt?: Date;
@@ -30,6 +32,8 @@ export class DeviceInputValidationError extends Error {
 
 const DEVICE_NAME_MIN_LENGTH = 1;
 const DEVICE_NAME_MAX_LENGTH = 64;
+const INSTALLATION_ID_MIN_LENGTH = 1;
+const INSTALLATION_ID_MAX_LENGTH = 128;
 const ID_MIN_LENGTH = 1;
 const ID_MAX_LENGTH = 128;
 const CONTROL_CHARACTERS_PATTERN = /[\u0000-\u001F\u007F]/;
@@ -61,6 +65,7 @@ export function validateDeviceName(deviceName: string): string {
 export function validateNewDeviceInput(input: NewDeviceInput): Device {
   const id = input.id.trim();
   const userId = input.userId.trim();
+  const installationId = input.installationId.trim();
   const deviceName = validateDeviceName(input.deviceName);
   const createdAt = input.createdAt ?? new Date();
   const lastSeenAt = input.lastSeenAt ?? createdAt;
@@ -68,6 +73,12 @@ export function validateNewDeviceInput(input: NewDeviceInput): Device {
 
   ensureLength(id, ID_MIN_LENGTH, ID_MAX_LENGTH, "id");
   ensureLength(userId, ID_MIN_LENGTH, ID_MAX_LENGTH, "userId");
+  ensureLength(
+    installationId,
+    INSTALLATION_ID_MIN_LENGTH,
+    INSTALLATION_ID_MAX_LENGTH,
+    "installationId"
+  );
 
   if (Number.isNaN(createdAt.getTime())) {
     throw new DeviceInputValidationError("createdAt", "createdAt must be a valid date");
@@ -84,6 +95,7 @@ export function validateNewDeviceInput(input: NewDeviceInput): Device {
   return {
     id,
     userId,
+    installationId,
     deviceName,
     createdAt,
     lastSeenAt,
@@ -94,6 +106,7 @@ export function validateNewDeviceInput(input: NewDeviceInput): Device {
 type DeviceRow = {
   id: string;
   user_id: string;
+  installation_id: string;
   device_name: string;
   created_at: string;
   last_seen_at: string;
@@ -104,6 +117,7 @@ function mapDeviceRow(row: DeviceRow): Device {
   return {
     id: row.id,
     userId: row.user_id,
+    installationId: row.installation_id,
     deviceName: row.device_name,
     createdAt: new Date(row.created_at),
     lastSeenAt: new Date(row.last_seen_at),
@@ -123,12 +137,13 @@ export class DeviceRepository {
 
     this.db
       .prepare(
-        `INSERT INTO devices (id, user_id, device_name, created_at, last_seen_at, revoked_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
+        `INSERT INTO devices (id, user_id, installation_id, device_name, created_at, last_seen_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         device.id,
         device.userId,
+        device.installationId,
         device.deviceName,
         device.createdAt.toISOString(),
         device.lastSeenAt.toISOString(),
@@ -149,5 +164,21 @@ export class DeviceRepository {
       .get(userId.trim()) as DeviceRow | undefined;
 
     return row ? mapDeviceRow(row) : undefined;
+  }
+
+  findActiveByUserIdAndInstallationId(userId: string, installationId: string): Device | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM devices
+         WHERE user_id = ? AND installation_id = ? AND revoked_at IS NULL
+         LIMIT 1`
+      )
+      .get(userId.trim(), installationId.trim()) as DeviceRow | undefined;
+
+    return row ? mapDeviceRow(row) : undefined;
+  }
+
+  touchLastSeen(deviceId: string, when = new Date()): void {
+    this.db.prepare(`UPDATE devices SET last_seen_at = ? WHERE id = ?`).run(when.toISOString(), deviceId.trim());
   }
 }
