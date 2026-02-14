@@ -5,7 +5,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 const port = Number(process.env.PORT ?? 3000);
 const apiBase = process.env.API_BASE_URL ?? "http://localhost:3001";
 
-const appRoutes = new Set(["/", "/register", "/login", "/app"]);
+const appRoutes = new Set(["/", "/register", "/login", "/app", "/device-setup"]);
 
 type SessionPayload = {
   sub: string;
@@ -221,6 +221,34 @@ const server = createServer(async (req, res) => {
         },
       })
     );
+    return;
+  }
+
+  if (req.method === "GET" && req.url === "/devices/mine") {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies.session_token;
+
+    if (!token) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "UNAUTHORIZED" }));
+      return;
+    }
+
+    try {
+      const response = await fetch(`${apiBase}/devices/mine`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+
+      const body = await response.text();
+      res.writeHead(response.status, { "Content-Type": "application/json" });
+      res.end(body);
+    } catch {
+      res.writeHead(502, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "upstream_error", message: "failed to load devices" }));
+    }
+
     return;
   }
 

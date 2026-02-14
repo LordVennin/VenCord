@@ -141,6 +141,9 @@
       import React, { useMemo, useState } from "https://esm.sh/react@18.3.1";
       import { createRoot } from "https://esm.sh/react-dom@18.3.1/client";
 
+      const MAIN_APP_ROUTES = new Set(["/app"]);
+      const DEVICE_STORAGE_KEY = "device_id";
+
       function getRouteData() {
         const url = new URL(window.location.href);
         return {
@@ -165,6 +168,71 @@
         }, []);
 
         return route;
+      }
+
+      function readStoredDeviceId() {
+        if (typeof window === "undefined") {
+          return "";
+        }
+
+        try {
+          const value = window.localStorage.getItem(DEVICE_STORAGE_KEY);
+          return typeof value === "string" && value.trim() ? value : "";
+        } catch {
+          return "";
+        }
+      }
+
+      function saveStoredDeviceId(deviceId) {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        try {
+          if (typeof deviceId === "string" && deviceId.trim()) {
+            window.localStorage.setItem(DEVICE_STORAGE_KEY, deviceId.trim());
+          }
+        } catch {
+          // noop
+        }
+      }
+
+      async function fetchCurrentDeviceStatus() {
+        const response = await fetch("/devices/mine");
+
+        if (response.status === 401) {
+          return { status: "unauthorized" };
+        }
+
+        const payload = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          return {
+            status: "error",
+            message:
+              payload && typeof payload.message === "string" ? payload.message : "Unable to verify this device right now.",
+          };
+        }
+
+        const apiDeviceId =
+          payload && typeof payload.deviceId === "string" && payload.deviceId.trim()
+            ? payload.deviceId.trim()
+            : payload && payload.device && typeof payload.device.id === "string" && payload.device.id.trim()
+              ? payload.device.id.trim()
+              : "";
+
+        const knownFromApi =
+          Boolean(apiDeviceId) || payload?.known === true || payload?.isKnown === true || payload?.registered === true;
+
+        if (knownFromApi && apiDeviceId) {
+          saveStoredDeviceId(apiDeviceId);
+        }
+
+        return {
+          status: "ok",
+          isKnown: knownFromApi,
+          deviceId: apiDeviceId,
+        };
       }
 
       function validateRegister(values) {
@@ -395,7 +463,28 @@
             }
 
             setValues((current) => ({ ...current, password: "" }));
-            navigate("/app");
+
+            const deviceState = await fetchCurrentDeviceStatus();
+
+            if (deviceState.status === "unauthorized") {
+              navigate("/login");
+              return;
+            }
+
+            if (deviceState.status === "error") {
+              setServerError(deviceState.message);
+              return;
+            }
+
+            if (deviceState.isKnown) {
+              if (deviceState.deviceId) {
+                saveStoredDeviceId(deviceState.deviceId);
+              }
+              navigate("/app");
+              return;
+            }
+
+            navigate("/device-setup");
           } catch {
             setServerError("Network error: unable to reach the server. Please try again.");
           } finally {
@@ -458,10 +547,104 @@
         );
       }
 
+      function DeviceSetupPage() {
+        const [deviceId, setDeviceId] = useState("");
+        const [serverError, setServerError] = useState("");
+
+        React.useEffect(() => {
+          let isMounted = true;
+
+          async function loadStatus() {
+            try {
+              const state = await fetchCurrentDeviceStatus();
+
+              if (!isMounted) {
+                return;
+              }
+
+              if (state.status === "unauthorized") {
+                navigate("/login");
+                return;
+              }
+
+              if (state.status === "error") {
+                setServerError(state.message);
+                return;
+              }
+
+              if (state.isKnown && state.deviceId) {
+                saveStoredDeviceId(state.deviceId);
+                navigate("/app");
+              }
+            } catch {
+              if (isMounted) {
+                setServerError("Unable to verify device registration state.");
+              }
+            }
+          }
+
+          loadStatus();
+
+          return () => {
+            isMounted = false;
+          };
+        }, []);
+
+        function handleSubmit(event) {
+          event.preventDefault();
+          const trimmed = deviceId.trim();
+
+          if (!trimmed) {
+            setServerError("Device ID is required.");
+            return;
+          }
+
+          setServerError("");
+          saveStoredDeviceId(trimmed);
+          navigate("/app", { deviceId: trimmed });
+        }
+
+        return React.createElement(
+          "main",
+          null,
+          React.createElement(
+            "section",
+            { className: "card" },
+            React.createElement("h1", null, "Set up this device"),
+            React.createElement(
+              "p",
+              { className: "muted" },
+              "This device is not registered yet. Complete setup before continuing to the app."
+            ),
+            React.createElement(
+              "form",
+              { onSubmit: handleSubmit, noValidate: true },
+              React.createElement(
+                "label",
+                null,
+                "Device ID",
+                React.createElement("input", {
+                  name: "deviceId",
+                  value: deviceId,
+                  onChange: (event) => {
+                    setDeviceId(event.target.value);
+                    setServerError("");
+                  },
+                  autoComplete: "off",
+                })
+              ),
+              serverError && React.createElement("div", { className: "error-box" }, serverError),
+              React.createElement("button", { type: "submit" }, "Complete setup")
+            )
+          )
+        );
+      }
+
       function AppHomePage({ route }) {
         const [user, setUser] = useState(() => route.state?.user ?? null);
         const [isLoading, setIsLoading] = useState(() => !route.state?.user);
         const [loadError, setLoadError] = useState("");
+        const [deviceId, setDeviceId] = useState(() => readStoredDeviceId());
 
         React.useEffect(() => {
           let isActive = true;
@@ -513,6 +696,10 @@
           };
         }, [route.state]);
 
+        React.useEffect(() => {
+          setDeviceId(readStoredDeviceId());
+        }, [route.pathname]);
+
         return React.createElement(
           "main",
           null,
@@ -536,6 +723,12 @@
                 React.createElement(
                   "div",
                   { className: "account-row" },
+                  React.createElement("strong", null, "Registered device ID"),
+                  React.createElement("span", null, deviceId || "Unavailable")
+                ),
+                React.createElement(
+                  "div",
+                  { className: "account-row" },
                   React.createElement("strong", null, "Public key"),
                   React.createElement("span", { className: "muted" }, "not generated yet")
                 ),
@@ -552,6 +745,80 @@
 
       function App() {
         const route = useRoute();
+        const [gateStatus, setGateStatus] = useState(() => {
+          if (route.pathname === "/login" || route.pathname === "/" || route.pathname === "/register") {
+            return "idle";
+          }
+
+          return "checking";
+        });
+
+        React.useEffect(() => {
+          let isActive = true;
+
+          const publicRoute = route.pathname === "/" || route.pathname === "/login" || route.pathname === "/register";
+
+          if (publicRoute) {
+            setGateStatus("idle");
+            return;
+          }
+
+          async function runGuard() {
+            setGateStatus("checking");
+
+            const status = await fetchCurrentDeviceStatus().catch(() => ({ status: "error" }));
+
+            if (!isActive) {
+              return;
+            }
+
+            if (status.status === "unauthorized") {
+              setGateStatus("blocked");
+              navigate("/login");
+              return;
+            }
+
+            if (status.status === "error") {
+              setGateStatus("blocked");
+              return;
+            }
+
+            if (status.isKnown) {
+              if (status.deviceId) {
+                saveStoredDeviceId(status.deviceId);
+              }
+              setGateStatus("allowed");
+              if (route.pathname === "/device-setup") {
+                navigate("/app");
+              }
+              return;
+            }
+
+            setGateStatus("blocked");
+            if (MAIN_APP_ROUTES.has(route.pathname)) {
+              navigate("/device-setup");
+            }
+          }
+
+          runGuard();
+
+          return () => {
+            isActive = false;
+          };
+        }, [route.pathname]);
+
+        if (gateStatus === "checking" && (route.pathname === "/app" || route.pathname === "/device-setup")) {
+          return React.createElement(
+            "main",
+            null,
+            React.createElement(
+              "section",
+              { className: "card" },
+              React.createElement("h1", null, "Checking device registration"),
+              React.createElement("p", { className: "muted" }, "Please wait...")
+            )
+          );
+        }
 
         if (route.pathname === "/") {
           return React.createElement(LoginPage, { route });
@@ -563,6 +830,10 @@
 
         if (route.pathname === "/register") {
           return React.createElement(RegisterPage);
+        }
+
+        if (route.pathname === "/device-setup") {
+          return React.createElement(DeviceSetupPage, { route });
         }
 
         if (route.pathname === "/app") {
