@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { UserTable, normalizeUsername, validateNewUserInput } from "./user.ts";
+import {
+  DuplicateUsernameError,
+  UserInputValidationError,
+  UserTable,
+  normalizeUsername,
+  validateNewUserInput,
+} from "./user.ts";
 
 test("normalizeUsername trims and lowercases", () => {
   assert.equal(normalizeUsername("  My_User  "), "my_user");
@@ -16,7 +22,9 @@ test("validateNewUserInput enforces allowed username characters", () => {
         displayName: "User Name",
         passwordHash: "x".repeat(60),
       }),
-    /username may contain only lowercase letters, numbers, and underscores/
+    (error: unknown) =>
+      error instanceof UserInputValidationError &&
+      error.message.includes("username may contain only lowercase letters, numbers, and underscores")
   );
 });
 
@@ -41,6 +49,6 @@ test("UserTable stores normalized unique usernames", () => {
         displayName: "Alice Two",
         passwordHash: "y".repeat(60),
       }),
-    /username already exists/
+    (error: unknown) => error instanceof DuplicateUsernameError
   );
 });

@@ -14,6 +14,23 @@ export type NewUserInput = {
   createdAt?: Date;
 };
 
+export class UserInputValidationError extends Error {
+  readonly field: string;
+
+  constructor(field: string, message: string) {
+    super(message);
+    this.name = "UserInputValidationError";
+    this.field = field;
+  }
+}
+
+export class DuplicateUsernameError extends Error {
+  constructor(username: string) {
+    super(`username '${username}' already exists`);
+    this.name = "DuplicateUsernameError";
+  }
+}
+
 const USERNAME_ALLOWED_CHARS = /^[a-z0-9_]+$/;
 const DISPLAY_NAME_ALLOWED_CHARS = /^[\p{L}\p{N}_ .'-]+$/u;
 
@@ -42,7 +59,10 @@ export function normalizeUsername(username: string): string {
 
 function ensureLength(value: string, min: number, max: number, fieldName: string): void {
   if (value.length < min || value.length > max) {
-    throw new Error(`${fieldName} length must be between ${min} and ${max} characters`);
+    throw new UserInputValidationError(
+      fieldName,
+      `${fieldName} length must be between ${min} and ${max} characters`
+    );
   }
 }
 
@@ -59,15 +79,18 @@ export function validateNewUserInput(input: NewUserInput): User {
   ensureLength(passwordHash, PASSWORD_HASH_MIN_LENGTH, PASSWORD_HASH_MAX_LENGTH, "passwordHash");
 
   if (!USERNAME_ALLOWED_CHARS.test(username)) {
-    throw new Error("username may contain only lowercase letters, numbers, and underscores");
+    throw new UserInputValidationError(
+      "username",
+      "username may contain only lowercase letters, numbers, and underscores"
+    );
   }
 
   if (!DISPLAY_NAME_ALLOWED_CHARS.test(displayName)) {
-    throw new Error("displayName contains unsupported characters");
+    throw new UserInputValidationError("displayName", "displayName contains unsupported characters");
   }
 
   if (Number.isNaN(createdAt.getTime())) {
-    throw new Error("createdAt must be a valid date");
+    throw new UserInputValidationError("createdAt", "createdAt must be a valid date");
   }
 
   return {
@@ -91,7 +114,7 @@ export class UserTable {
     }
 
     if (this.userIdByUsername.has(user.username)) {
-      throw new Error("username already exists");
+      throw new DuplicateUsernameError(user.username);
     }
 
     this.usersById.set(user.id, user);
