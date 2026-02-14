@@ -1,13 +1,29 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 
 import {
   DuplicateUsernameError,
   UserInputValidationError,
-  UserTable,
+  UserRepository,
   normalizeUsername,
   validateNewUserInput,
 } from "./user.ts";
+
+function createTestRepository(): UserRepository {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE users (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  return new UserRepository(db);
+}
 
 test("normalizeUsername trims and lowercases", () => {
   assert.equal(normalizeUsername("  My_User  "), "my_user");
@@ -28,10 +44,10 @@ test("validateNewUserInput enforces allowed username characters", () => {
   );
 });
 
-test("UserTable stores normalized unique usernames", () => {
-  const table = new UserTable();
+test("UserRepository stores normalized unique usernames", () => {
+  const repository = createTestRepository();
 
-  const created = table.create({
+  const created = repository.create({
     id: "u1",
     username: "  Alice_1  ",
     displayName: "Alice",
@@ -39,11 +55,11 @@ test("UserTable stores normalized unique usernames", () => {
   });
 
   assert.equal(created.username, "alice_1");
-  assert.equal(table.getByUsername("ALICE_1")?.id, "u1");
+  assert.equal(repository.getByUsername("ALICE_1")?.id, "u1");
 
   assert.throws(
     () =>
-      table.create({
+      repository.create({
         id: "u2",
         username: "alice_1",
         displayName: "Alice Two",

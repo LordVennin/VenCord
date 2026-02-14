@@ -1,17 +1,17 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import bcrypt from "bcryptjs";
 
-import { createSessionToken } from "./auth.ts";
-import { DuplicateUsernameError, UserInputValidationError, UserTable } from "./models/user.ts";
+import { createSessionToken, requireAuth } from "./auth.ts";
+import { createDatabase } from "./db.ts";
+import { DuplicateUsernameError, UserInputValidationError, UserRepository } from "./models/user.ts";
 
 const port = Number(process.env.PORT ?? 3001);
-const userTable = new UserTable();
+const db = createDatabase();
+const userRepository = new UserRepository(db);
 
-const BCRYPT_LIBRARY_NAME = "bcryptjs";
-const DEFAULT_BCRYPT_ROUNDS = 12;
-const MIN_BCRYPT_ROUNDS = 8;
-const MAX_BCRYPT_ROUNDS = 15;
+const PASSWORD_HASHING_ALGORITHM = "scrypt";
+const SALT_BYTES = 16;
+const KEY_BYTES = 64;
 
 class PasswordHashingError extends Error {
   constructor() {
@@ -43,37 +43,15 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
-async function hashPasswordWithBcrypt(password: string): Promise<string> {
-  const roundsCandidate = Number(process.env.BCRYPT_ROUNDS ?? DEFAULT_BCRYPT_ROUNDS);
-  const rounds =
-    Number.isInteger(roundsCandidate) &&
-    roundsCandidate >= MIN_BCRYPT_ROUNDS &&
-    roundsCandidate <= MAX_BCRYPT_ROUNDS
-      ? roundsCandidate
-      : DEFAULT_BCRYPT_ROUNDS;
-
-  if (rounds !== roundsCandidate) {
-    console.warn("Invalid BCRYPT_ROUNDS value, using default", {
-      configuredValue: process.env.BCRYPT_ROUNDS,
-      defaultRounds: DEFAULT_BCRYPT_ROUNDS,
-      minRounds: MIN_BCRYPT_ROUNDS,
-      maxRounds: MAX_BCRYPT_ROUNDS,
-      library: BCRYPT_LIBRARY_NAME,
-    });
-  }
-
+function hashPassword(password: string): string {
   try {
-    const passwordHash = await bcrypt.hash(password, rounds);
+    const salt = randomBytes(SALT_BYTES).toString("hex");
+    const derivedKey = scryptSync(password, salt, KEY_BYTES).toString("hex");
 
-    if (!passwordHash.startsWith("$2") || passwordHash.length < 32) {
-      throw new PasswordHashingError();
-    }
-
-    return passwordHash;
+    return `${PASSWORD_HASHING_ALGORITHM}$${salt}$${derivedKey}`;
   } catch (error) {
     console.error("Password hashing failed", {
-      rounds,
-      library: BCRYPT_LIBRARY_NAME,
+      algorithm: PASSWORD_HASHING_ALGORITHM,
       message: error instanceof Error ? error.message : String(error),
       error,
     });
@@ -81,9 +59,22 @@ async function hashPasswordWithBcrypt(password: string): Promise<string> {
   }
 }
 
-async function verifyPasswordWithBcrypt(password: string, passwordHash: string): Promise<boolean> {
+function verifyPassword(password: string, passwordHash: string): boolean {
   try {
-    return await bcrypt.compare(password, passwordHash);
+    const [algorithm, salt, expectedHex] = passwordHash.split("$");
+
+    if (algorithm !== PASSWORD_HASHING_ALGORITHM || !salt || !expectedHex) {
+      return false;
+    }
+
+    const expected = Buffer.from(expectedHex, "hex");
+    const computed = scryptSync(password, salt, expected.length);
+
+    if (expected.length !== computed.length) {
+      return false;
+    }
+
+    return timingSafeEqual(expected, computed);
   } catch {
     return false;
   }
@@ -161,9 +152,9 @@ const server = createServer(async (req, res) => {
     try {
       const body = await parseJsonBody(req);
       const { username, displayName, password } = validateRegisterPayload(body);
-      const passwordHash = await hashPasswordWithBcrypt(password);
+      const passwordHash = hashPassword(password);
 
-      const createdUser = userTable.create({
+      const createdUser = userRepository.create({
         id: randomUUID(),
         username,
         displayName,
@@ -206,14 +197,14 @@ const server = createServer(async (req, res) => {
     try {
       const body = await parseJsonBody(req);
       const { username, password } = validateLoginPayload(body);
-      const user = userTable.getByUsername(username);
+      const user = userRepository.getByUsername(username);
 
       if (!user) {
         sendJson(res, 401, { error: "INVALID_CREDENTIALS" });
         return;
       }
 
-      const passwordIsValid = await verifyPasswordWithBcrypt(password, user.passwordHash);
+      const passwordIsValid = verifyPassword(password, user.passwordHash);
 
       if (!passwordIsValid) {
         sendJson(res, 401, { error: "INVALID_CREDENTIALS" });
@@ -242,6 +233,29 @@ const server = createServer(async (req, res) => {
       sendJson(res, 500, { error: "internal_error", message: "internal server error" });
       return;
     }
+  }
+
+
+  if (req.method === "GET" && req.url === "/me") {
+    const session = requireAuth(req, res);
+
+    if (!session) {
+      return;
+    }
+
+    const user = userRepository.getById(session.userId);
+
+    if (!user) {
+      sendJson(res, 404, { error: "USER_NOT_FOUND" });
+      return;
+    }
+
+    sendJson(res, 200, {
+      id: user.id,
+      username: user.username,
+      displayName: user.displayName,
+    });
+    return;
   }
 
   sendJson(res, 404, { error: "Not Found" });

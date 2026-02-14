@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 const API_PORT = 3902;
@@ -25,11 +28,15 @@ async function waitForServer(timeoutMs = 5000): Promise<void> {
 }
 
 test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad credentials", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
   const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
     cwd: process.cwd(),
     env: {
       ...process.env,
       PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
       JWT_SECRET: "test-secret",
     },
     stdio: "pipe",
@@ -39,6 +46,7 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
 
   t.after(() => {
     serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
   });
 
   const registerResponse = await fetch(`${API_BASE}/auth/register`, {
@@ -68,6 +76,19 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
   assert.equal(typeof successBody.accessToken, "string");
   assert.equal(typeof successBody.expiresIn, "number");
   assert.deepEqual(successBody.user, {
+    id: (successBody.user as Record<string, string>).id,
+    username: "login_user",
+    displayName: "Login User",
+  });
+
+  const meResponse = await fetch(`${API_BASE}/me`, {
+    headers: {
+      Authorization: `Bearer ${successBody.accessToken as string}`,
+    },
+  });
+
+  assert.equal(meResponse.status, 200);
+  assert.deepEqual(await meResponse.json(), {
     id: (successBody.user as Record<string, string>).id,
     username: "login_user",
     displayName: "Login User",

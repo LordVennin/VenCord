@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const API_PORT = 3901;
 const API_BASE = `http://127.0.0.1:${API_PORT}`;
@@ -25,11 +28,15 @@ async function waitForServer(timeoutMs = 5000): Promise<void> {
 }
 
 test("POST /auth/register validates input and enforces unique username", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
   const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
     cwd: process.cwd(),
     env: {
       ...process.env,
       PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
     },
     stdio: "pipe",
   });
@@ -38,6 +45,7 @@ test("POST /auth/register validates input and enforces unique username", async (
 
   t.after(() => {
     serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
   });
 
   const createdResponse = await fetch(`${API_BASE}/auth/register`, {
