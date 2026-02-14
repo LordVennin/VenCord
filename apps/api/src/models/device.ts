@@ -178,6 +178,18 @@ export class DeviceRepository {
     return row ? mapDeviceRow(row) : undefined;
   }
 
+  findActiveByIdAndUserId(deviceId: string, userId: string): Device | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM devices
+         WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+         LIMIT 1`
+      )
+      .get(deviceId.trim(), userId.trim()) as DeviceRow | undefined;
+
+    return row ? mapDeviceRow(row) : undefined;
+  }
+
   touchLastSeen(deviceId: string, when = new Date()): void {
     this.db.prepare(`UPDATE devices SET last_seen_at = ? WHERE id = ?`).run(when.toISOString(), deviceId.trim());
   }

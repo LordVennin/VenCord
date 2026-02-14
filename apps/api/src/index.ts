@@ -46,6 +46,14 @@ type DeviceRegisterRequestBody = {
   installationId?: unknown;
 };
 
+type RequestAuditFields = {
+  userId: string;
+  deviceId: string | null;
+  installationId: string | null;
+  ip: string | null;
+  userAgent: string | null;
+};
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify(body));
@@ -154,6 +162,77 @@ function validateLoginPayload(body: unknown): { username: string; password: stri
   return { username, password, installationId: typeof installationId === "string" ? installationId.trim() : null };
 }
 
+function getRequestIp(req: IncomingMessage): string | null {
+  const forwardedFor = req.headers["x-forwarded-for"];
+
+  if (typeof forwardedFor === "string") {
+    const forwardedIp = forwardedFor.split(",")[0]?.trim();
+    if (forwardedIp) {
+      return forwardedIp;
+    }
+  }
+
+  if (Array.isArray(forwardedFor)) {
+    const forwardedIp = forwardedFor[0]?.split(",")[0]?.trim();
+    if (forwardedIp) {
+      return forwardedIp;
+    }
+  }
+
+  return req.socket.remoteAddress ?? null;
+}
+
+function extractAuditFields(req: IncomingMessage, context: { userId: string; installationId: string | null; deviceId: string | null }): RequestAuditFields {
+  const userAgentHeader = req.headers["user-agent"];
+
+  return {
+    userId: context.userId,
+    deviceId: context.deviceId,
+    installationId: context.installationId,
+    ip: getRequestIp(req),
+    userAgent: typeof userAgentHeader === "string" ? userAgentHeader : Array.isArray(userAgentHeader) ? userAgentHeader[0] ?? null : null,
+  };
+}
+
+function resolveDeviceContext(req: IncomingMessage, sessionUserId: string, installationId: string): { deviceId: string } | { error: { status: number; code: string; message: string } } {
+  const deviceIdHeader = req.headers["x-device-id"];
+  const deviceId = typeof deviceIdHeader === "string" ? deviceIdHeader.trim() : Array.isArray(deviceIdHeader) ? (deviceIdHeader[0] ?? "").trim() : "";
+
+  if (!deviceId) {
+    return {
+      error: {
+        status: 400,
+        code: "DEVICE_ID_REQUIRED",
+        message: "x-device-id header is required for device-scoped endpoints",
+      },
+    };
+  }
+
+  const device = deviceRepository.findActiveByIdAndUserId(deviceId, sessionUserId);
+
+  if (!device) {
+    return {
+      error: {
+        status: 403,
+        code: "DEVICE_OWNERSHIP_INVALID",
+        message: "Authenticated user does not own the provided deviceId",
+      },
+    };
+  }
+
+  if (device.installationId !== installationId) {
+    return {
+      error: {
+        status: 409,
+        code: "DEVICE_CONTEXT_MISMATCH",
+        message: "installationId does not match the registered device context; re-register this device",
+      },
+    };
+  }
+
+  return { deviceId: device.id };
+}
+
 function validateDeviceRegisterPayload(body: unknown): { deviceName: string; installationId: string } {
   if (!body || typeof body !== "object") {
     throw new BadRequestError("request body must be an object");
@@ -246,11 +325,24 @@ const server = createServer(async (req, res) => {
 
 
       if (installationId) {
-        const existingDevice = deviceRepository.findActiveByUserIdAndInstallationId(user.id, installationId);
+        const deviceContext = resolveDeviceContext(req, user.id, installationId);
 
-        if (existingDevice) {
-          deviceRepository.touchLastSeen(existingDevice.id);
+        if ("error" in deviceContext) {
+          sendJson(res, deviceContext.error.status, {
+            code: deviceContext.error.code,
+            message: deviceContext.error.message,
+            forceReregister: deviceContext.error.code === "DEVICE_CONTEXT_MISMATCH",
+          });
+          return;
         }
+
+        deviceRepository.touchLastSeen(deviceContext.deviceId);
+
+        console.info("Device login audit", extractAuditFields(req, {
+          userId: user.id,
+          deviceId: deviceContext.deviceId,
+          installationId,
+        }));
       }
 
       const { accessToken, expiresIn } = createSessionToken(user);
@@ -314,6 +406,12 @@ const server = createServer(async (req, res) => {
       const existingDevice = deviceRepository.findActiveByUserIdAndInstallationId(session.userId, installationId);
 
       if (existingDevice) {
+        console.info("Device registration audit", extractAuditFields(req, {
+          userId: session.userId,
+          deviceId: existingDevice.id,
+          installationId: existingDevice.installationId,
+        }));
+
         sendJson(res, 200, {
           deviceId: existingDevice.id,
           deviceName: existingDevice.deviceName,
@@ -328,6 +426,12 @@ const server = createServer(async (req, res) => {
         installationId,
         deviceName,
       });
+
+      console.info("Device registration audit", extractAuditFields(req, {
+        userId: session.userId,
+        deviceId: createdDevice.id,
+        installationId: createdDevice.installationId,
+      }));
 
       sendJson(res, 201, {
         deviceId: createdDevice.id,
@@ -361,7 +465,18 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    const device = deviceRepository.findActiveByUserIdAndInstallationId(session.userId, installationId);
+    const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+    if ("error" in deviceContext) {
+      sendJson(res, deviceContext.error.status, {
+        code: deviceContext.error.code,
+        message: deviceContext.error.message,
+        forceReregister: deviceContext.error.code === "DEVICE_CONTEXT_MISMATCH",
+      });
+      return;
+    }
+
+    const device = deviceRepository.findActiveByIdAndUserId(deviceContext.deviceId, session.userId);
 
     sendJson(res, 200, {
       known: Boolean(device),

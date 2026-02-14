@@ -69,13 +69,36 @@ test("POST /devices/register enforces installationId idempotency and login updat
     body: JSON.stringify({
       username: "device_user",
       password: "supersecret",
-      installationId,
     }),
   });
 
   assert.equal(loginResponse.status, 200);
   const loginBody = (await loginResponse.json()) as Record<string, string>;
   const accessToken = loginBody.accessToken;
+
+  const secondUserRegister = await fetch(`${API_BASE}/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "other_user",
+      displayName: "Other User",
+      password: "supersecret",
+    }),
+  });
+
+  assert.equal(secondUserRegister.status, 201);
+
+  const secondUserLogin = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "other_user",
+      password: "supersecret",
+    }),
+  });
+
+  assert.equal(secondUserLogin.status, 200);
+  const secondUserToken = ((await secondUserLogin.json()) as Record<string, string>).accessToken;
 
   const unauthorizedResponse = await fetch(`${API_BASE}/devices/register`, {
     method: "POST",
@@ -140,8 +163,21 @@ test("POST /devices/register enforces installationId idempotency and login updat
   assert.equal(duplicateBody.deviceId, createdBody.deviceId);
   assert.equal(duplicateBody.deviceName, "My Laptop");
 
-  const beforeTouchMineResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
+  const beforeTouchMineMissingHeaderResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  assert.equal(beforeTouchMineMissingHeaderResponse.status, 400);
+  assert.deepEqual(await beforeTouchMineMissingHeaderResponse.json(), {
+    code: "DEVICE_ID_REQUIRED",
+    message: "x-device-id header is required for device-scoped endpoints",
+    forceReregister: false,
+  });
+
+  const beforeTouchMineResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "x-device-id": createdBody.deviceId,
+    },
   });
   assert.equal(beforeTouchMineResponse.status, 200);
   const beforeTouchMineBody = (await beforeTouchMineResponse.json()) as {
@@ -153,7 +189,10 @@ test("POST /devices/register enforces installationId idempotency and login updat
 
   const secondLoginResponse = await fetch(`${API_BASE}/auth/login`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "x-device-id": createdBody.deviceId,
+    },
     body: JSON.stringify({
       username: "device_user",
       password: "supersecret",
@@ -163,8 +202,68 @@ test("POST /devices/register enforces installationId idempotency and login updat
 
   assert.equal(secondLoginResponse.status, 200);
 
+  const missingDeviceHeaderLoginResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "device_user",
+      password: "supersecret",
+      installationId,
+    }),
+  });
+
+  assert.equal(missingDeviceHeaderLoginResponse.status, 400);
+  assert.deepEqual(await missingDeviceHeaderLoginResponse.json(), {
+    code: "DEVICE_ID_REQUIRED",
+    message: "x-device-id header is required for device-scoped endpoints",
+    forceReregister: false,
+  });
+
+  const ownershipMismatchLoginResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-device-id": createdBody.deviceId,
+    },
+    body: JSON.stringify({
+      username: "other_user",
+      password: "supersecret",
+      installationId,
+    }),
+  });
+
+  assert.equal(ownershipMismatchLoginResponse.status, 403);
+  assert.deepEqual(await ownershipMismatchLoginResponse.json(), {
+    code: "DEVICE_OWNERSHIP_INVALID",
+    message: "Authenticated user does not own the provided deviceId",
+    forceReregister: false,
+  });
+
+  const mismatchContextLoginResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-device-id": createdBody.deviceId,
+    },
+    body: JSON.stringify({
+      username: "device_user",
+      password: "supersecret",
+      installationId: "installation-other",
+    }),
+  });
+
+  assert.equal(mismatchContextLoginResponse.status, 409);
+  assert.deepEqual(await mismatchContextLoginResponse.json(), {
+    code: "DEVICE_CONTEXT_MISMATCH",
+    message: "installationId does not match the registered device context; re-register this device",
+    forceReregister: true,
+  });
+
   const afterTouchMineResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
-    headers: { Authorization: `Bearer ${accessToken}` },
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "x-device-id": createdBody.deviceId,
+    },
   });
   assert.equal(afterTouchMineResponse.status, 200);
   const afterTouchMineBody = (await afterTouchMineResponse.json()) as {
@@ -175,4 +274,27 @@ test("POST /devices/register enforces installationId idempotency and login updat
   assert.ok(
     new Date(afterTouchMineBody.device.lastSeenAt).getTime() >= new Date(beforeTouchMineBody.device.lastSeenAt).getTime()
   );
+
+  const mineWrongOwnerResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
+    headers: {
+      Authorization: `Bearer ${secondUserToken}`,
+      "x-device-id": createdBody.deviceId,
+    },
+  });
+
+  assert.equal(mineWrongOwnerResponse.status, 403);
+
+  const mineMismatchedInstallationResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent("different-installation")}`, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "x-device-id": createdBody.deviceId,
+    },
+  });
+
+  assert.equal(mineMismatchedInstallationResponse.status, 409);
+  assert.deepEqual(await mineMismatchedInstallationResponse.json(), {
+    code: "DEVICE_CONTEXT_MISMATCH",
+    message: "installationId does not match the registered device context; re-register this device",
+    forceReregister: true,
+  });
 });
