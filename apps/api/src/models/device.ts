@@ -1,0 +1,153 @@
+import type { DatabaseSync } from "node:sqlite";
+
+export type Device = {
+  id: string;
+  userId: string;
+  deviceName: string;
+  createdAt: Date;
+  lastSeenAt: Date;
+  revokedAt?: Date;
+};
+
+export type NewDeviceInput = {
+  id: string;
+  userId: string;
+  deviceName: string;
+  createdAt?: Date;
+  lastSeenAt?: Date;
+  revokedAt?: Date;
+};
+
+export class DeviceInputValidationError extends Error {
+  readonly field: string;
+
+  constructor(field: string, message: string) {
+    super(message);
+    this.name = "DeviceInputValidationError";
+    this.field = field;
+  }
+}
+
+const DEVICE_NAME_MIN_LENGTH = 1;
+const DEVICE_NAME_MAX_LENGTH = 64;
+const ID_MIN_LENGTH = 1;
+const ID_MAX_LENGTH = 128;
+const CONTROL_CHARACTERS_PATTERN = /[\u0000-\u001F\u007F]/;
+
+function ensureLength(value: string, min: number, max: number, fieldName: string): void {
+  if (value.length < min || value.length > max) {
+    throw new DeviceInputValidationError(
+      fieldName,
+      `${fieldName} length must be between ${min} and ${max} characters`
+    );
+  }
+}
+
+export function normalizeDeviceName(deviceName: string): string {
+  return deviceName.trim();
+}
+
+export function validateDeviceName(deviceName: string): string {
+  const normalizedName = normalizeDeviceName(deviceName);
+  ensureLength(normalizedName, DEVICE_NAME_MIN_LENGTH, DEVICE_NAME_MAX_LENGTH, "deviceName");
+
+  if (CONTROL_CHARACTERS_PATTERN.test(normalizedName)) {
+    throw new DeviceInputValidationError("deviceName", "deviceName must not include control characters");
+  }
+
+  return normalizedName;
+}
+
+export function validateNewDeviceInput(input: NewDeviceInput): Device {
+  const id = input.id.trim();
+  const userId = input.userId.trim();
+  const deviceName = validateDeviceName(input.deviceName);
+  const createdAt = input.createdAt ?? new Date();
+  const lastSeenAt = input.lastSeenAt ?? createdAt;
+  const revokedAt = input.revokedAt;
+
+  ensureLength(id, ID_MIN_LENGTH, ID_MAX_LENGTH, "id");
+  ensureLength(userId, ID_MIN_LENGTH, ID_MAX_LENGTH, "userId");
+
+  if (Number.isNaN(createdAt.getTime())) {
+    throw new DeviceInputValidationError("createdAt", "createdAt must be a valid date");
+  }
+
+  if (Number.isNaN(lastSeenAt.getTime())) {
+    throw new DeviceInputValidationError("lastSeenAt", "lastSeenAt must be a valid date");
+  }
+
+  if (revokedAt && Number.isNaN(revokedAt.getTime())) {
+    throw new DeviceInputValidationError("revokedAt", "revokedAt must be a valid date when provided");
+  }
+
+  return {
+    id,
+    userId,
+    deviceName,
+    createdAt,
+    lastSeenAt,
+    revokedAt,
+  };
+}
+
+type DeviceRow = {
+  id: string;
+  user_id: string;
+  device_name: string;
+  created_at: string;
+  last_seen_at: string;
+  revoked_at: string | null;
+};
+
+function mapDeviceRow(row: DeviceRow): Device {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    deviceName: row.device_name,
+    createdAt: new Date(row.created_at),
+    lastSeenAt: new Date(row.last_seen_at),
+    revokedAt: row.revoked_at ? new Date(row.revoked_at) : undefined,
+  };
+}
+
+export class DeviceRepository {
+  private readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  create(input: NewDeviceInput): Device {
+    const device = validateNewDeviceInput(input);
+
+    this.db
+      .prepare(
+        `INSERT INTO devices (id, user_id, device_name, created_at, last_seen_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        device.id,
+        device.userId,
+        device.deviceName,
+        device.createdAt.toISOString(),
+        device.lastSeenAt.toISOString(),
+        device.revokedAt ? device.revokedAt.toISOString() : null
+      );
+
+    return device;
+  }
+
+  findLatestActiveByUserId(userId: string): Device | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM devices
+         WHERE user_id = ? AND revoked_at IS NULL
+         ORDER BY datetime(last_seen_at) DESC
+         LIMIT 1`
+      )
+      .get(userId.trim()) as DeviceRow | undefined;
+
+    return row ? mapDeviceRow(row) : undefined;
+  }
+}

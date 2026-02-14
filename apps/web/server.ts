@@ -224,6 +224,51 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === "POST" && req.url === "/devices/register") {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies.session_token;
+
+    if (!token) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "UNAUTHORIZED" }));
+      return;
+    }
+
+    try {
+      const requestBody = await new Promise<string>((resolve, reject) => {
+        let body = "";
+
+        req.on("data", (chunk) => {
+          body += chunk;
+          if (body.length > 1_000_000) {
+            reject(new Error("request body too large"));
+          }
+        });
+
+        req.on("end", () => resolve(body));
+        req.on("error", reject);
+      });
+
+      const response = await fetch(`${apiBase}/devices/register`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: requestBody,
+      });
+
+      const body = await response.text();
+      res.writeHead(response.status, { "Content-Type": "application/json" });
+      res.end(body);
+    } catch {
+      res.writeHead(502, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "upstream_error", message: "failed to register device" }));
+    }
+
+    return;
+  }
+
   if (req.method === "GET" && req.url === "/devices/mine") {
     const cookies = parseCookies(req.headers.cookie);
     const token = cookies.session_token;
