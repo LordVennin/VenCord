@@ -162,6 +162,45 @@ test("POST /devices/register enforces installationId idempotency and login remai
   assert.equal(typeof createdBody.createdAt, "string");
   assert.equal(typeof createdBody.lastSeenAt, "string");
 
+
+  const createKeyResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(String(createdBody.deviceId))}/keys`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      publicKey: "fake-spki-base64",
+      algorithm: { name: "RSA-PSS", hash: "SHA-256" },
+      fingerprint: "fake-fingerprint",
+    }),
+  });
+
+  assert.equal(createKeyResponse.status, 201);
+  const createKeyBody = (await createKeyResponse.json()) as { keyStatus: { present: boolean; fingerprint: string }; created: boolean };
+  assert.equal(createKeyBody.keyStatus.present, true);
+  assert.equal(createKeyBody.keyStatus.fingerprint, "fake-fingerprint");
+  assert.equal(createKeyBody.created, true);
+
+  const updateKeyResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(String(createdBody.deviceId))}/keys`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      publicKey: "fake-spki-base64-v2",
+      algorithm: { name: "RSA-PSS", hash: "SHA-256" },
+      fingerprint: "fake-fingerprint-v2",
+    }),
+  });
+
+  assert.equal(updateKeyResponse.status, 200);
+  const updateKeyBody = (await updateKeyResponse.json()) as { keyStatus: { present: boolean; fingerprint: string }; created: boolean };
+  assert.equal(updateKeyBody.keyStatus.present, true);
+  assert.equal(updateKeyBody.keyStatus.fingerprint, "fake-fingerprint-v2");
+  assert.equal(updateKeyBody.created, false);
+
   const duplicateResponse = await fetch(`${API_BASE}/devices/register`, {
     method: "POST",
     headers: {
@@ -217,7 +256,7 @@ test("POST /devices/register enforces installationId idempotency and login remai
     isCurrentDevice: boolean;
     matchesInstallationId: boolean;
     deviceId: string | null;
-    device: { deviceId: string; installationId: string } | null;
+    device: { deviceId: string; installationId: string; keyStatus?: { present?: boolean; fingerprint?: string } } | null;
   };
   assert.equal(currentKnownBody.registered, true);
   assert.equal(currentKnownBody.isCurrentDevice, true);
@@ -225,6 +264,8 @@ test("POST /devices/register enforces installationId idempotency and login remai
   assert.equal(currentKnownBody.deviceId, createdBody.deviceId);
   assert.equal(currentKnownBody.device?.deviceId, createdBody.deviceId);
   assert.equal(currentKnownBody.device?.installationId, installationId);
+  assert.equal(currentKnownBody.device?.keyStatus?.present, true);
+  assert.equal(currentKnownBody.device?.keyStatus?.fingerprint, "fake-fingerprint-v2");
 
   const currentUnknownResponse = await fetch(`${API_BASE}/devices/current?installationId=${encodeURIComponent("installation-other")}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
@@ -253,6 +294,7 @@ test("POST /devices/register enforces installationId idempotency and login remai
       createdAt: string;
       lastSeenAt: string;
       isCurrentDevice: boolean;
+      keyStatus?: { present?: boolean; fingerprint?: string };
     }>;
     count: number;
     empty: boolean;
@@ -261,6 +303,10 @@ test("POST /devices/register enforces installationId idempotency and login remai
 
   assert.equal(mineBody.empty, false);
   assert.equal(mineBody.count, 2);
+
+  const currentEntry = mineBody.devices.find((entry) => entry.deviceId === createdBody.deviceId);
+  assert.equal(currentEntry?.keyStatus?.present, true);
+  assert.equal(currentEntry?.keyStatus?.fingerprint, "fake-fingerprint-v2");
   assert.equal(mineBody.devices.length, 2);
   assert.equal(mineBody.devices[0]?.deviceId, secondInstallationBody.deviceId);
   assert.equal(mineBody.devices[0]?.isCurrentDevice, false);

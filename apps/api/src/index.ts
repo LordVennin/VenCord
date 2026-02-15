@@ -4,12 +4,14 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { createSessionToken, requireAuth } from "./auth.ts";
 import { createDatabase } from "./db.ts";
 import { DeviceInputValidationError, DeviceRepository } from "./models/device.ts";
+import { DeviceKeyRepository } from "./models/deviceKey.ts";
 import { DuplicateUsernameError, UserInputValidationError, UserRepository } from "./models/user.ts";
 
 const port = Number(process.env.PORT ?? 3001);
 const db = createDatabase();
 const userRepository = new UserRepository(db);
 const deviceRepository = new DeviceRepository(db);
+const deviceKeyRepository = new DeviceKeyRepository(db);
 
 const PASSWORD_HASHING_ALGORITHM = "scrypt";
 const SALT_BYTES = 16;
@@ -53,6 +55,12 @@ type DeviceRegisterRequestBody = {
 
 type DeviceRenameRequestBody = {
   deviceName?: unknown;
+};
+
+type DeviceKeyRequestBody = {
+  publicKey?: unknown;
+  algorithm?: unknown;
+  fingerprint?: unknown;
 };
 
 type RequestAuditFields = {
@@ -303,8 +311,39 @@ function validateDeviceRenamePayload(body: unknown): { deviceName: string } {
   return { deviceName };
 }
 
+function validateDeviceKeyPayload(body: unknown): {
+  publicKey: string;
+  algorithm: Record<string, unknown>;
+  fingerprint: string;
+} {
+  if (!body || typeof body !== "object") {
+    throw new DeviceInputValidationError("body", "request body must be an object");
+  }
+
+  const { publicKey, algorithm, fingerprint } = body as DeviceKeyRequestBody;
+
+  if (typeof publicKey !== "string" || !publicKey.trim()) {
+    throw new DeviceInputValidationError("publicKey", "publicKey is required and must be a non-empty string");
+  }
+
+  if (!algorithm || typeof algorithm !== "object" || Array.isArray(algorithm)) {
+    throw new DeviceInputValidationError("algorithm", "algorithm is required and must be an object");
+  }
+
+  if (typeof fingerprint !== "string" || !fingerprint.trim()) {
+    throw new DeviceInputValidationError("fingerprint", "fingerprint is required and must be a non-empty string");
+  }
+
+  return {
+    publicKey: publicKey.trim(),
+    algorithm: algorithm as Record<string, unknown>,
+    fingerprint: fingerprint.trim(),
+  };
+}
+
 function serializeDevice(device: {
   id: string;
+  userId: string;
   installationId: string;
   deviceName: string;
   createdAt: Date;
@@ -317,7 +356,15 @@ function serializeDevice(device: {
   createdAt: string;
   lastSeenAt: string;
   revokedAt: string | null;
+  keyStatus: {
+    present: boolean;
+    algorithm: Record<string, unknown> | null;
+    fingerprint: string | null;
+    updatedAt: string | null;
+  };
 } {
+  const key = deviceKeyRepository.findByDeviceIdAndUserId(device.id, device.userId);
+
   return {
     deviceId: device.id,
     installationId: device.installationId,
@@ -325,6 +372,19 @@ function serializeDevice(device: {
     createdAt: device.createdAt.toISOString(),
     lastSeenAt: device.lastSeenAt.toISOString(),
     revokedAt: device.revokedAt ? device.revokedAt.toISOString() : null,
+    keyStatus: key
+      ? {
+          present: true,
+          algorithm: key.algorithm,
+          fingerprint: key.fingerprint,
+          updatedAt: key.updatedAt.toISOString(),
+        }
+      : {
+          present: false,
+          algorithm: null,
+          fingerprint: null,
+          updatedAt: null,
+        },
   };
 }
 
@@ -541,6 +601,64 @@ const server = createServer(async (req, res) => {
     }
   }
 
+
+  if (req.method === "POST") {
+    const deviceKeysMatch = requestUrl.pathname.match(/^\/devices\/([^/]+)\/keys$/);
+
+    if (deviceKeysMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const device = deviceRepository.findActiveByIdAndUserId(deviceKeysMatch[1] ?? "", session.userId);
+
+      if (!device) {
+        sendJson(res, 404, { code: "DEVICE_NOT_FOUND", message: "Device not found." });
+        return;
+      }
+
+      try {
+        const body = await parseJsonBody(req);
+        const payload = validateDeviceKeyPayload(body);
+        const result = deviceKeyRepository.upsert({
+          deviceId: device.id,
+          userId: session.userId,
+          publicKey: payload.publicKey,
+          algorithm: payload.algorithm,
+          fingerprint: payload.fingerprint,
+        });
+
+        sendJson(res, result.created ? 201 : 200, {
+          deviceId: device.id,
+          keyStatus: {
+            present: true,
+            algorithm: result.key.algorithm,
+            fingerprint: result.key.fingerprint,
+            updatedAt: result.key.updatedAt.toISOString(),
+          },
+          created: result.created,
+        });
+        return;
+      } catch (error) {
+        if (error instanceof DeviceInputValidationError) {
+          sendValidationError(res, [{ field: error.field, message: error.message }]);
+          return;
+        }
+
+        if (error instanceof BadRequestError) {
+          sendValidationError(res, [{ field: "body", message: error.message }]);
+          return;
+        }
+
+        console.error("Unexpected error during device key upsert", error);
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+        return;
+      }
+    }
+  }
+
   if (req.method === "GET" && requestUrl.pathname === "/devices/current") {
     const session = requireAuth(req, res);
 
@@ -602,13 +720,32 @@ const server = createServer(async (req, res) => {
 
     const activeDevices = deviceRepository.listActiveByUserId(session.userId);
 
-    const devices = activeDevices.map((device) => ({
-      deviceId: device.id,
-      deviceName: device.deviceName,
-      createdAt: device.createdAt.toISOString(),
-      lastSeenAt: device.lastSeenAt.toISOString(),
-      isCurrentDevice: device.id === deviceContext.deviceId,
-    }));
+    const deviceKeysById = deviceKeyRepository.listByDeviceIdsAndUserId(activeDevices.map((device) => device.id), session.userId);
+
+    const devices = activeDevices.map((device) => {
+      const key = deviceKeysById.get(device.id);
+
+      return {
+        deviceId: device.id,
+        deviceName: device.deviceName,
+        createdAt: device.createdAt.toISOString(),
+        lastSeenAt: device.lastSeenAt.toISOString(),
+        isCurrentDevice: device.id === deviceContext.deviceId,
+        keyStatus: key
+          ? {
+              present: true,
+              algorithm: key.algorithm,
+              fingerprint: key.fingerprint,
+              updatedAt: key.updatedAt.toISOString(),
+            }
+          : {
+              present: false,
+              algorithm: null,
+              fingerprint: null,
+              updatedAt: null,
+            },
+      };
+    });
 
     sendJson(res, 200, {
       devices,

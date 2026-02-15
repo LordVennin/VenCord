@@ -237,6 +237,7 @@
       const DEVICE_BINDING_STORAGE_KEY = "device_binding";
       const DEVICE_NAME_STORAGE_KEY = "device_name";
       const INSTALLATION_STORAGE_KEY = "installation_id";
+      const DEVICE_KEYPAIR_STORAGE_PREFIX = "device_keypair_v1";
 
       function getRouteData() {
         const url = new URL(window.location.href);
@@ -264,6 +265,159 @@
         return route;
       }
 
+
+
+      function toBase64(arrayBuffer) {
+        const bytes = new Uint8Array(arrayBuffer);
+        let binary = "";
+
+        for (let i = 0; i < bytes.length; i += 1) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+
+        return btoa(binary);
+      }
+
+      async function sha256Base64(input) {
+        const bytes = new TextEncoder().encode(input);
+        const digest = await crypto.subtle.digest("SHA-256", bytes);
+        return toBase64(digest);
+      }
+
+      function getDeviceKeyStorageKey(deviceId) {
+        return `${DEVICE_KEYPAIR_STORAGE_PREFIX}:${deviceId}`;
+      }
+
+      function readStoredDeviceKeyMetadata(deviceId = readStoredDeviceId()) {
+        if (typeof window === "undefined" || !deviceId) {
+          return null;
+        }
+
+        try {
+          const raw = window.localStorage.getItem(getDeviceKeyStorageKey(deviceId));
+
+          if (!raw) {
+            return null;
+          }
+
+          const parsed = JSON.parse(raw);
+
+          if (!parsed || typeof parsed !== "object") {
+            return null;
+          }
+
+          return {
+            present: true,
+            algorithm: parsed.algorithm && typeof parsed.algorithm === "object" ? parsed.algorithm : null,
+            fingerprint: typeof parsed.fingerprint === "string" ? parsed.fingerprint : null,
+            updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+          };
+        } catch {
+          return null;
+        }
+      }
+
+      async function postDeviceKey(deviceId, payload) {
+        const response = await fetch(`/devices/${encodeURIComponent(deviceId)}/keys`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+
+        if (response.status === 401) {
+          return { status: "unauthorized" };
+        }
+
+        const body = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          return {
+            status: "error",
+            message: body && typeof body.message === "string" ? body.message : "Failed to save device key metadata.",
+          };
+        }
+
+        return { status: "ok", body };
+      }
+
+      async function ensureDeviceKeyMaterial(deviceId, options = {}) {
+        const rotate = Boolean(options.rotate);
+
+        if (!deviceId) {
+          return { status: "error", message: "Missing device id for key setup." };
+        }
+
+        if (!window.crypto || !window.crypto.subtle) {
+          return { status: "error", message: "WebCrypto is unavailable in this browser." };
+        }
+
+        const storageKey = getDeviceKeyStorageKey(deviceId);
+
+        if (!rotate) {
+          const existing = readStoredDeviceKeyMetadata(deviceId);
+          if (existing && existing.present) {
+            return { status: "ok", keyStatus: existing, generated: false };
+          }
+        }
+
+        const keyPair = await crypto.subtle.generateKey(
+          {
+            name: "RSA-PSS",
+            modulusLength: 2048,
+            publicExponent: new Uint8Array([1, 0, 1]),
+            hash: "SHA-256",
+          },
+          true,
+          ["sign", "verify"]
+        );
+
+        const publicSpkiBuffer = await crypto.subtle.exportKey("spki", keyPair.publicKey);
+        const publicKey = toBase64(publicSpkiBuffer);
+        const fingerprint = await sha256Base64(publicKey);
+        const algorithm = {
+          name: "RSA-PSS",
+          modulusLength: 2048,
+          hash: "SHA-256",
+          publicKeyFormat: "spki/base64",
+        };
+
+        const publicJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+        const privateJwk = await crypto.subtle.exportKey("jwk", keyPair.privateKey);
+        const nowIso = new Date().toISOString();
+
+        try {
+          window.localStorage.setItem(
+            storageKey,
+            JSON.stringify({
+              deviceId,
+              algorithm,
+              fingerprint,
+              publicJwk,
+              privateJwk,
+              updatedAt: nowIso,
+            })
+          );
+        } catch {
+          return { status: "error", message: "Unable to persist key material locally." };
+        }
+
+        const upload = await postDeviceKey(deviceId, { publicKey, algorithm, fingerprint });
+
+        if (upload.status !== "ok") {
+          return upload;
+        }
+
+        return {
+          status: "ok",
+          generated: true,
+          keyStatus: {
+            present: true,
+            algorithm,
+            fingerprint,
+            updatedAt: nowIso,
+          },
+        };
+      }
 
       function readStoredInstallationId() {
         if (typeof window === "undefined") {
@@ -431,7 +585,17 @@
         saveStoredDeviceId(deviceId, installationId);
         saveStoredDeviceName(normalizedName);
 
-        return { status: "ok", deviceId };
+        const keyResult = await ensureDeviceKeyMaterial(deviceId);
+
+        if (keyResult.status === "unauthorized") {
+          return keyResult;
+        }
+
+        if (keyResult.status === "error") {
+          return keyResult;
+        }
+
+        return { status: "ok", deviceId, keyStatus: keyResult.keyStatus };
       }
 
       async function fetchCurrentDeviceStatus(installationId = getOrCreateInstallationId()) {
@@ -1149,6 +1313,8 @@
         }, [route.pathname]);
 
         const currentDevice = devices.find((entry) => entry && entry.isCurrentDevice) ?? null;
+        const localKeyStatus = readStoredDeviceKeyMetadata(deviceId);
+        const keyStatus = localKeyStatus || currentDevice?.keyStatus || { present: false, algorithm: null, fingerprint: null, updatedAt: null };
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -1235,14 +1401,26 @@
                 React.createElement(
                   "div",
                   { className: "account-row" },
-                  React.createElement("strong", null, "Public key"),
-                  React.createElement("span", { className: "muted" }, "not generated yet")
+                  React.createElement("strong", null, "Device key status"),
+                  React.createElement("span", null, keyStatus.present ? "Present" : "Missing")
                 ),
                 React.createElement(
                   "div",
                   { className: "account-row" },
-                  React.createElement("strong", null, "Private key"),
-                  React.createElement("span", { className: "muted" }, "not generated yet")
+                  React.createElement("strong", null, "Key algorithm"),
+                  React.createElement("span", { className: keyStatus.algorithm ? "" : "muted" }, keyStatus.algorithm ? JSON.stringify(keyStatus.algorithm) : "Unavailable")
+                ),
+                React.createElement(
+                  "div",
+                  { className: "account-row" },
+                  React.createElement("strong", null, "Key fingerprint"),
+                  React.createElement("span", { className: keyStatus.fingerprint ? "" : "muted" }, keyStatus.fingerprint || "Unavailable")
+                ),
+                React.createElement(
+                  "div",
+                  { className: "account-row" },
+                  React.createElement("strong", null, "Private key material"),
+                  React.createElement("span", { className: "muted" }, "Stored locally only; hidden by default")
                 ),
                 React.createElement(
                   "div",
@@ -1338,6 +1516,8 @@
                             )
                           ),
                           React.createElement("div", { className: "device-id" }, entry?.deviceId || "Unknown device ID"),
+                          React.createElement("div", { className: "timestamp" }, `Key: ${entry?.keyStatus?.present ? "Present" : "Missing"}`),
+                          React.createElement("div", { className: "timestamp" }, `Fingerprint: ${entry?.keyStatus?.fingerprint || "Unavailable"}`),
                           React.createElement("div", { className: "timestamp" }, `Registered: ${formatTimestamp(entry?.createdAt)}`),
                           React.createElement("div", { className: "timestamp" }, `Last seen: ${formatTimestamp(entry?.lastSeenAt)}`)
                         )
