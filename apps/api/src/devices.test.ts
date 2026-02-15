@@ -42,6 +42,11 @@ test("POST /devices/register enforces installationId idempotency and login remai
     stdio: "pipe",
   });
 
+  let serverStdout = "";
+  serverProcess.stdout.on("data", (chunk) => {
+    serverStdout += chunk.toString();
+  });
+
   await waitForServer();
 
   t.after(() => {
@@ -69,6 +74,7 @@ test("POST /devices/register enforces installationId idempotency and login remai
     body: JSON.stringify({
       username: "device_user",
       password: "supersecret",
+      installationId,
     }),
   });
 
@@ -294,9 +300,26 @@ test("POST /devices/register enforces installationId idempotency and login remai
     },
   });
 
-  assert.equal(secondUserMineResponse.status, 403);
+  assert.equal(secondUserMineResponse.status, 409);
   assert.deepEqual(await secondUserMineResponse.json(), {
-    code: "DEVICE_OWNERSHIP_INVALID",
-    message: "Authenticated user does not own the provided deviceId",
+    code: "DEVICE_CONTEXT_MISMATCH",
+    message: "Provided deviceId does not match the authenticated user/device installation context",
   });
+
+  const installationMismatchResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(secondInstallationId)}`, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "x-device-id": String(createdBody.deviceId),
+    },
+  });
+
+  assert.equal(installationMismatchResponse.status, 409);
+  assert.deepEqual(await installationMismatchResponse.json(), {
+    code: "DEVICE_CONTEXT_MISMATCH",
+    message: "Provided deviceId does not match the authenticated user/device installation context",
+  });
+
+  assert.match(serverStdout, /Route audit[\s\S]*route: '\/auth\/login'[\s\S]*outcome: 'success'[\s\S]*installationId: 'installation-abc'/);
+  assert.match(serverStdout, /Route audit[\s\S]*route: '\/devices\/register'[\s\S]*outcome: 'success'[\s\S]*installationId: 'installation-abc'[\s\S]*deviceId: '[^']+'/);
+  assert.match(serverStdout, /Route audit[\s\S]*route: '\/devices\/register'[\s\S]*outcome: 'success'[\s\S]*installationId: 'installation-def'[\s\S]*deviceId: '[^']+'/);
 });

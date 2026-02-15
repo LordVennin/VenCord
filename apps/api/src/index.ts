@@ -59,6 +59,8 @@ type RequestAuditFields = {
   userAgent: string | null;
 };
 
+type RouteOutcome = "success" | "invalid_input" | "invalid_credentials" | "device_context_mismatch" | "internal_error";
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify(body));
@@ -199,9 +201,28 @@ function extractAuditFields(req: IncomingMessage, context: { userId: string; ins
   };
 }
 
-function resolveDeviceContext(req: IncomingMessage, sessionUserId: string, installationId: string): { deviceId: string } | { error: { status: number; code: string; message: string } } {
+function getDeviceIdFromHeader(req: IncomingMessage): string | null {
   const deviceIdHeader = req.headers["x-device-id"];
   const deviceId = typeof deviceIdHeader === "string" ? deviceIdHeader.trim() : Array.isArray(deviceIdHeader) ? (deviceIdHeader[0] ?? "").trim() : "";
+
+  return deviceId || null;
+}
+
+function logRouteEvent(
+  route: "/auth/login" | "/devices/register" | "/devices/mine",
+  outcome: RouteOutcome,
+  req: IncomingMessage,
+  context: { userId: string; installationId: string | null; deviceId: string | null },
+): void {
+  console.info("Route audit", {
+    route,
+    outcome,
+    ...extractAuditFields(req, context),
+  });
+}
+
+function resolveDeviceContext(req: IncomingMessage, sessionUserId: string, installationId: string): { deviceId: string } | { error: { status: number; code: string; message: string } } {
+  const deviceId = getDeviceIdFromHeader(req);
 
   if (!deviceId) {
     return {
@@ -218,9 +239,9 @@ function resolveDeviceContext(req: IncomingMessage, sessionUserId: string, insta
   if (!device) {
     return {
       error: {
-        status: 403,
-        code: "DEVICE_OWNERSHIP_INVALID",
-        message: "Authenticated user does not own the provided deviceId",
+        status: 409,
+        code: "DEVICE_CONTEXT_MISMATCH",
+        message: "Provided deviceId does not match the authenticated user/device installation context",
       },
     };
   }
@@ -230,7 +251,7 @@ function resolveDeviceContext(req: IncomingMessage, sessionUserId: string, insta
       error: {
         status: 409,
         code: "DEVICE_CONTEXT_MISMATCH",
-        message: "installationId does not match the registered device context; re-register this device",
+        message: "Provided deviceId does not match the authenticated user/device installation context",
       },
     };
   }
@@ -350,6 +371,11 @@ const server = createServer(async (req, res) => {
       const user = userRepository.getByUsername(username);
 
       if (!user) {
+        logRouteEvent("/auth/login", "invalid_credentials", req, {
+          userId: "unknown",
+          deviceId: null,
+          installationId,
+        });
         sendJson(res, 401, { error: "INVALID_CREDENTIALS" });
         return;
       }
@@ -357,18 +383,20 @@ const server = createServer(async (req, res) => {
       const passwordIsValid = verifyPassword(password, user.passwordHash);
 
       if (!passwordIsValid) {
+        logRouteEvent("/auth/login", "invalid_credentials", req, {
+          userId: user.id,
+          deviceId: null,
+          installationId,
+        });
         sendJson(res, 401, { error: "INVALID_CREDENTIALS" });
         return;
       }
 
-
-      if (installationId) {
-        console.info("Login audit", extractAuditFields(req, {
-          userId: user.id,
-          deviceId: null,
-          installationId,
-        }));
-      }
+      logRouteEvent("/auth/login", "success", req, {
+        userId: user.id,
+        deviceId: null,
+        installationId,
+      });
 
       const { accessToken, expiresIn } = createSessionToken(user);
 
@@ -385,9 +413,20 @@ const server = createServer(async (req, res) => {
       return;
     } catch (error) {
       if (error instanceof Error) {
+        logRouteEvent("/auth/login", "invalid_input", req, {
+          userId: "unknown",
+          deviceId: null,
+          installationId: null,
+        });
         sendJson(res, 400, { error: "invalid_input", message: error.message });
         return;
       }
+
+      logRouteEvent("/auth/login", "internal_error", req, {
+        userId: "unknown",
+        deviceId: null,
+        installationId: null,
+      });
 
       sendJson(res, 500, { error: "internal_error", message: "internal server error" });
       return;
@@ -438,11 +477,11 @@ const server = createServer(async (req, res) => {
       const statusCode = registrationResult.created ? 201 : 200;
       const device = registrationResult.device;
 
-      console.info("Device registration audit", extractAuditFields(req, {
+      logRouteEvent("/devices/register", "success", req, {
         userId: session.userId,
         deviceId: device.id,
         installationId: device.installationId,
-      }));
+      });
 
       sendJson(res, statusCode, {
         ...serializeDevice(device),
@@ -454,16 +493,31 @@ const server = createServer(async (req, res) => {
       return;
     } catch (error) {
       if (error instanceof DeviceInputValidationError) {
+        logRouteEvent("/devices/register", "invalid_input", req, {
+          userId: session.userId,
+          deviceId: null,
+          installationId: null,
+        });
         sendValidationError(res, [{ field: error.field, message: error.message }]);
         return;
       }
 
       if (error instanceof BadRequestError) {
+        logRouteEvent("/devices/register", "invalid_input", req, {
+          userId: session.userId,
+          deviceId: null,
+          installationId: null,
+        });
         sendValidationError(res, [{ field: "body", message: error.message }]);
         return;
       }
 
       console.error("Unexpected error during device registration", error);
+      logRouteEvent("/devices/register", "internal_error", req, {
+        userId: session.userId,
+        deviceId: null,
+        installationId: null,
+      });
       sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
       return;
     }
@@ -516,6 +570,11 @@ const server = createServer(async (req, res) => {
     const deviceContext = resolveDeviceContext(req, session.userId, installationId);
 
     if ("error" in deviceContext) {
+      logRouteEvent("/devices/mine", "device_context_mismatch", req, {
+        userId: session.userId,
+        deviceId: getDeviceIdFromHeader(req),
+        installationId,
+      });
       sendJson(res, deviceContext.error.status, {
         code: deviceContext.error.code,
         message: deviceContext.error.message,
