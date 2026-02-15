@@ -127,11 +127,38 @@
         border-radius: 8px;
         padding: 0.75rem;
         background: #f9fafb;
+        width: 100%;
+        max-width: 100%;
+        box-sizing: border-box;
+        overflow: hidden;
       }
 
       .account-row strong {
         display: block;
         margin-bottom: 0.2rem;
+      }
+
+      .wrap-safe {
+        word-break: break-word;
+        overflow-wrap: anywhere;
+      }
+
+      .algorithm-metadata {
+        display: grid;
+        gap: 0.4rem;
+      }
+
+      .algorithm-chip {
+        display: block;
+        border: 1px solid #d1d5db;
+        border-radius: 6px;
+        padding: 0.35rem 0.45rem;
+        background: #ffffff;
+      }
+
+      .mono-value {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+        font-size: 0.82rem;
       }
 
       .section-header {
@@ -728,6 +755,26 @@
         return date.toLocaleString();
       }
 
+      function buildAlgorithmMetadataRows(algorithm) {
+        if (!algorithm || typeof algorithm !== "object") {
+          return [];
+        }
+
+        const hashValue =
+          typeof algorithm.hash === "string"
+            ? algorithm.hash
+            : algorithm.hash && typeof algorithm.hash.name === "string"
+            ? algorithm.hash.name
+            : "Unknown";
+
+        return [
+          { label: "Algorithm", value: typeof algorithm.name === "string" ? algorithm.name : "Unknown", isMonospace: false },
+          { label: "Hash", value: hashValue, isMonospace: false },
+          { label: "Modulus", value: typeof algorithm.modulusLength === "number" ? `${algorithm.modulusLength} bits` : "Unknown", isMonospace: false },
+          { label: "Format", value: typeof algorithm.format === "string" ? algorithm.format : "Unknown", isMonospace: true },
+        ];
+      }
+
       function RegisterPage() {
         const [values, setValues] = useState({ username: "", displayName: "", password: "" });
         const [touched, setTouched] = useState({ username: false, displayName: false, password: false });
@@ -1315,6 +1362,7 @@
         const currentDevice = devices.find((entry) => entry && entry.isCurrentDevice) ?? null;
         const localKeyStatus = readStoredDeviceKeyMetadata(deviceId);
         const keyStatus = localKeyStatus || currentDevice?.keyStatus || { present: false, algorithm: null, fingerprint: null, updatedAt: null };
+        const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -1390,13 +1438,13 @@
                   "div",
                   { className: "account-row" },
                   React.createElement("strong", null, "User internal ID"),
-                  React.createElement("span", null, user && typeof user.id === "string" ? user.id : "Unavailable")
+                  React.createElement("span", { className: user && typeof user.id === "string" ? "mono-value wrap-safe" : "muted" }, user && typeof user.id === "string" ? user.id : "Unavailable")
                 ),
                 React.createElement(
                   "div",
                   { className: "account-row" },
                   React.createElement("strong", null, "Registered device ID"),
-                  React.createElement("span", null, deviceId || "Unavailable")
+                  React.createElement("span", { className: deviceId ? "mono-value wrap-safe" : "muted" }, deviceId || "Unavailable")
                 ),
                 React.createElement(
                   "div",
@@ -1408,13 +1456,25 @@
                   "div",
                   { className: "account-row" },
                   React.createElement("strong", null, "Key algorithm"),
-                  React.createElement("span", { className: keyStatus.algorithm ? "" : "muted" }, keyStatus.algorithm ? JSON.stringify(keyStatus.algorithm) : "Unavailable")
+                  keyStatus.algorithm
+                    ? React.createElement(
+                        "div",
+                        { className: "algorithm-metadata" },
+                        algorithmRows.map((row) =>
+                          React.createElement(
+                            "span",
+                            { key: row.label, className: `algorithm-chip wrap-safe${row.isMonospace ? " mono-value" : ""}` },
+                            `${row.label}: ${row.value}`
+                          )
+                        )
+                      )
+                    : React.createElement("span", { className: "muted" }, "Unavailable")
                 ),
                 React.createElement(
                   "div",
                   { className: "account-row" },
                   React.createElement("strong", null, "Key fingerprint"),
-                  React.createElement("span", { className: keyStatus.fingerprint ? "" : "muted" }, keyStatus.fingerprint || "Unavailable")
+                  React.createElement("span", { className: keyStatus.fingerprint ? "mono-value wrap-safe" : "muted" }, keyStatus.fingerprint || "Unavailable")
                 ),
                 React.createElement(
                   "div",
