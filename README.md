@@ -43,6 +43,25 @@ Then start services and access them remotely via:
 - `http://<WEB_HOST>:<WEB_PORT>`
 - `http://<API_HOST>:<API_PORT>`
 
+### Cookie/security environment settings for remote testing
+
+The web server cookie is configurable so local localhost development keeps working without HTTPS, while remote/ZeroTier tests can opt into stricter behavior.
+
+- `COOKIE_SECURE=true` forces the session cookie to include `Secure` even if TLS is terminated upstream.
+- `COOKIE_SAME_SITE` sets `SameSite` (`Strict` default, or `Lax` / `None`).
+- `COOKIE_DOMAIN` optionally scopes the session cookie domain for shared hostnames/subdomains.
+- `COOKIE_PATH` overrides cookie path (`/` by default).
+- `SESSION_COOKIE_NAME` overrides the cookie name (`session_token` by default).
+- `WEB_HTTPS=true` (or `HTTPS=true`) can be set when the app is effectively running behind HTTPS so cookies are marked secure in forwarded/proxied setups.
+
+Example hardened ZeroTier/remote config:
+
+```bash
+COOKIE_SECURE=true
+COOKIE_SAME_SITE=Strict
+WEB_HTTPS=true
+```
+
 ## Firewall and CORS reminders
 
 - Allow inbound firewall rules for the selected API/Web ports on the host machine.
