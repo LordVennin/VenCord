@@ -233,7 +233,10 @@ test("POST /devices/register enforces installationId idempotency and login remai
     deviceId: null,
   });
   const mineResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
-    headers: { Authorization: `Bearer ${accessToken}` },
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "x-device-id": String(createdBody.deviceId),
+    },
   });
 
   assert.equal(mineResponse.status, 200);
@@ -261,29 +264,39 @@ test("POST /devices/register enforces installationId idempotency and login remai
   assert.equal(typeof mineBody.devices[0]?.lastSeenAt, "string");
 
   const mineWithoutInstallationResponse = await fetch(`${API_BASE}/devices/mine`, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "x-device-id": String(createdBody.deviceId),
+    },
+  });
+
+  assert.equal(mineWithoutInstallationResponse.status, 400);
+  assert.deepEqual(await mineWithoutInstallationResponse.json(), {
+    code: "VALIDATION_ERROR",
+    message: "Validation failed",
+    errors: [{ field: "installationId", message: "installationId query param is required" }],
+  });
+
+  const mineMissingDeviceIdResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
 
-  assert.equal(mineWithoutInstallationResponse.status, 200);
-  const mineWithoutInstallationBody = (await mineWithoutInstallationResponse.json()) as {
-    devices: Array<{ deviceId: string; isCurrentDevice?: boolean }>;
-    count: number;
-    empty: boolean;
-  };
-  assert.equal(mineWithoutInstallationBody.count, 2);
-  assert.equal(mineWithoutInstallationBody.empty, false);
-  assert.equal(mineWithoutInstallationBody.devices.length, 2);
-  assert.equal(Object.hasOwn(mineWithoutInstallationBody.devices[0] ?? {}, "isCurrentDevice"), false);
-
-  const secondUserMineResponse = await fetch(`${API_BASE}/devices/mine`, {
-    headers: { Authorization: `Bearer ${secondUserToken}` },
+  assert.equal(mineMissingDeviceIdResponse.status, 400);
+  assert.deepEqual(await mineMissingDeviceIdResponse.json(), {
+    code: "DEVICE_ID_REQUIRED",
+    message: "x-device-id header is required for device-scoped endpoints",
   });
 
-  assert.equal(secondUserMineResponse.status, 200);
+  const secondUserMineResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
+    headers: {
+      Authorization: `Bearer ${secondUserToken}`,
+      "x-device-id": String(createdBody.deviceId),
+    },
+  });
+
+  assert.equal(secondUserMineResponse.status, 403);
   assert.deepEqual(await secondUserMineResponse.json(), {
-    devices: [],
-    count: 0,
-    empty: true,
-    message: "No active devices found for this user.",
+    code: "DEVICE_OWNERSHIP_INVALID",
+    message: "Authenticated user does not own the provided deviceId",
   });
 });
