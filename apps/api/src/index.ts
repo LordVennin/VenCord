@@ -7,8 +7,9 @@ import { DeviceInputValidationError, DeviceRepository } from "./models/device.ts
 import { DeviceKeyRepository } from "./models/deviceKey.ts";
 import { DuplicateUsernameError, UserInputValidationError, UserRepository } from "./models/user.ts";
 
-const host = process.env.API_HOST ?? process.env.HOST ?? "127.0.0.1";
-const port = Number(process.env.API_PORT ?? process.env.PORT ?? 3001);
+const rawHost = (process.env.API_HOST ?? process.env.HOST ?? "0.0.0.0").trim();
+const host = rawHost || "0.0.0.0";
+const port = Number((process.env.API_PORT ?? process.env.PORT ?? "3001").trim());
 const db = createDatabase();
 const userRepository = new UserRepository(db);
 const deviceRepository = new DeviceRepository(db);
@@ -856,5 +857,5 @@ const server = createServer(async (req, res) => {
 });
 
 server.listen(port, host, () => {
-  console.log(`API listening on http://${host}:${port}`);
+  console.log(`API listening on http://${host}:${port} (host="${host}")`);
 });
