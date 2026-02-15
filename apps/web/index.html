@@ -395,6 +395,28 @@
         return errors;
       }
 
+      function validateDeviceName(value) {
+        const trimmed = typeof value === "string" ? value.trim() : "";
+
+        if (!trimmed) {
+          return "Device name is required.";
+        }
+
+        if (trimmed.length < 3) {
+          return "Device name must be at least 3 characters.";
+        }
+
+        if (trimmed.length > 64) {
+          return "Device name must be 64 characters or less.";
+        }
+
+        if (!/^[a-zA-Z0-9 _.-]+$/.test(trimmed)) {
+          return "Use only letters, numbers, spaces, periods, hyphens, or underscores.";
+        }
+
+        return "";
+      }
+
       function RegisterPage() {
         const [values, setValues] = useState({ username: "", displayName: "", password: "" });
         const [touched, setTouched] = useState({ username: false, displayName: false, password: false });
@@ -692,12 +714,15 @@
 
       function DeviceSetupPage({ route }) {
         const [deviceName, setDeviceName] = useState("");
-        const [fieldError, setFieldError] = useState("");
+        const [touched, setTouched] = useState(false);
         const initialServerError =
           route.state && typeof route.state.message === "string" ? route.state.message : "";
         const [serverError, setServerError] = useState(initialServerError);
         const [isSubmitting, setIsSubmitting] = useState(false);
         const [canRetry, setCanRetry] = useState(() => Boolean(initialServerError));
+        const [retryCount, setRetryCount] = useState(0);
+
+        const fieldError = useMemo(() => (touched ? validateDeviceName(deviceName) : ""), [deviceName, touched]);
 
         React.useEffect(() => {
           let isMounted = true;
@@ -738,22 +763,16 @@
           };
         }, []);
 
-        async function handleSubmit(event) {
-          event.preventDefault();
+        async function submitRegistration() {
+          setTouched(true);
 
           const trimmed = deviceName.trim();
+          const validationError = validateDeviceName(trimmed);
 
-          if (!trimmed) {
-            setFieldError("Device name is required.");
+          if (validationError) {
             return;
           }
 
-          if (trimmed.length > 64) {
-            setFieldError("Device name must be 64 characters or less.");
-            return;
-          }
-
-          setFieldError("");
           setServerError("");
           setCanRetry(false);
           setIsSubmitting(true);
@@ -769,6 +788,7 @@
             if (registration.status === "error") {
               setServerError(registration.message);
               setCanRetry(true);
+              setRetryCount((count) => count + 1);
               return;
             }
 
@@ -776,9 +796,15 @@
           } catch {
             setServerError("Network error: unable to register this device.");
             setCanRetry(true);
+            setRetryCount((count) => count + 1);
           } finally {
             setIsSubmitting(false);
           }
+        }
+
+        async function handleSubmit(event) {
+          event.preventDefault();
+          await submitRegistration();
         }
 
         return React.createElement(
@@ -805,17 +831,30 @@
                   value: deviceName,
                   onChange: (event) => {
                     setDeviceName(event.target.value);
-                    setFieldError("");
                     setServerError("");
                     setCanRetry(false);
                   },
+                  onBlur: () => setTouched(true),
                   autoComplete: "off",
                   maxLength: 64,
                   className: fieldError ? "input-error" : "",
                 }),
-                fieldError && React.createElement("span", { className: "field-error" }, fieldError)
+                fieldError && React.createElement("span", { className: "field-error" }, fieldError),
+                React.createElement(
+                  "span",
+                  { className: "muted" },
+                  "3-64 chars. Allowed: letters, numbers, spaces, periods, hyphens, underscores."
+                )
               ),
               serverError && React.createElement("div", { className: "error-box" }, serverError),
+              canRetry &&
+                React.createElement(
+                  "p",
+                  { className: "muted" },
+                  retryCount > 1
+                    ? `Registration has failed ${retryCount} times. You can edit the name and retry.`
+                    : "Registration failed. Please retry."
+                ),
               React.createElement(
                 "div",
                 { className: "button-row" },
@@ -827,7 +866,11 @@
                 canRetry &&
                   React.createElement(
                     "button",
-                    { type: "submit", disabled: isSubmitting },
+                    {
+                      type: "button",
+                      disabled: isSubmitting,
+                      onClick: submitRegistration,
+                    },
                     "Retry registration"
                   )
               )
