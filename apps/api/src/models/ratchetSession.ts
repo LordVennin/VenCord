@@ -34,6 +34,26 @@ export type DeliveryOrderingMetadata = {
   createdAt: string;
 };
 
+export type MessageEnvelopeRecord = {
+  id: string;
+  conversationId: string;
+  messageId: string;
+  senderDeviceId: string;
+  receiverDeviceId: string;
+  keySessionRef: string;
+  keyEpoch: number;
+  messageCounter: number;
+  receiveCounterHint: number;
+  envelopeVersion: string;
+  algorithmVersion: string;
+  nonce: string;
+  ciphertext: string;
+  authTag: string;
+  aadJson: string;
+  ratchetJson: string | null;
+  createdAt: string;
+};
+
 export class RatchetSessionRepository {
   private readonly db: DatabaseSync;
 
@@ -196,6 +216,168 @@ export class RatchetSessionRepository {
       ...input,
       createdAt,
     };
+  }
+
+  hasMessageIdReplay(input: {
+    conversationId: string;
+    keySessionRef: string;
+    receiverDeviceId: string;
+    messageId: string;
+  }): boolean {
+    const row = this.db
+      .prepare(
+        `
+      SELECT 1
+      FROM message_delivery_ordering
+      WHERE conversation_id = ?
+        AND key_session_ref = ?
+        AND receiver_device_id = ?
+        AND message_id = ?
+      LIMIT 1
+      `,
+      )
+      .get(input.conversationId, input.keySessionRef, input.receiverDeviceId, input.messageId) as { 1: number } | undefined;
+
+    return Boolean(row);
+  }
+
+  isMessageCounterReplay(input: {
+    receiverDeviceId: string;
+    senderDeviceId: string;
+    keySessionRef: string;
+    messageCounter: number;
+  }): boolean {
+    const row = this.db
+      .prepare(
+        `
+      SELECT 1
+      FROM message_delivery_ordering
+      WHERE receiver_device_id = ?
+        AND sender_device_id = ?
+        AND key_session_ref = ?
+        AND message_counter = ?
+      LIMIT 1
+      `,
+      )
+      .get(input.receiverDeviceId, input.senderDeviceId, input.keySessionRef, input.messageCounter) as { 1: number } | undefined;
+
+    return Boolean(row);
+  }
+
+  storeEncryptedEnvelope(input: {
+    conversationId: string;
+    messageId: string;
+    senderDeviceId: string;
+    receiverDeviceId: string;
+    keySessionRef: string;
+    keyEpoch: number;
+    messageCounter: number;
+    receiveCounterHint: number;
+    envelopeVersion: string;
+    algorithmVersion: string;
+    nonce: string;
+    ciphertext: string;
+    authTag: string;
+    aadJson: string;
+    ratchetJson: string | null;
+  }): MessageEnvelopeRecord {
+    const id = randomUUID();
+    const createdAt = new Date().toISOString();
+
+    this.db.prepare(
+      `
+      INSERT INTO message_envelopes (
+        id,
+        conversation_id,
+        message_id,
+        sender_device_id,
+        receiver_device_id,
+        key_session_ref,
+        key_epoch,
+        message_counter,
+        receive_counter_hint,
+        envelope_version,
+        algorithm_version,
+        nonce,
+        ciphertext,
+        auth_tag,
+        aad_json,
+        ratchet_json,
+        created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+    ).run(
+      id,
+      input.conversationId,
+      input.messageId,
+      input.senderDeviceId,
+      input.receiverDeviceId,
+      input.keySessionRef,
+      input.keyEpoch,
+      input.messageCounter,
+      input.receiveCounterHint,
+      input.envelopeVersion,
+      input.algorithmVersion,
+      input.nonce,
+      input.ciphertext,
+      input.authTag,
+      input.aadJson,
+      input.ratchetJson,
+      createdAt,
+    );
+
+    return {
+      id,
+      ...input,
+      createdAt,
+    };
+  }
+
+  listEncryptedEnvelopesForReceiver(input: {
+    receiverDeviceId: string;
+    senderDeviceId?: string;
+    conversationId?: string;
+  }): MessageEnvelopeRecord[] {
+    const clauses = ["receiver_device_id = ?"];
+    const values: Array<string> = [input.receiverDeviceId];
+
+    if (input.senderDeviceId) {
+      clauses.push("sender_device_id = ?");
+      values.push(input.senderDeviceId);
+    }
+
+    if (input.conversationId) {
+      clauses.push("conversation_id = ?");
+      values.push(input.conversationId);
+    }
+
+    return this.db
+      .prepare(
+        `
+      SELECT
+        id,
+        conversation_id as conversationId,
+        message_id as messageId,
+        sender_device_id as senderDeviceId,
+        receiver_device_id as receiverDeviceId,
+        key_session_ref as keySessionRef,
+        key_epoch as keyEpoch,
+        message_counter as messageCounter,
+        receive_counter_hint as receiveCounterHint,
+        envelope_version as envelopeVersion,
+        algorithm_version as algorithmVersion,
+        nonce,
+        ciphertext,
+        auth_tag as authTag,
+        aad_json as aadJson,
+        ratchet_json as ratchetJson,
+        created_at as createdAt
+      FROM message_envelopes
+      WHERE ${clauses.join(" AND ")}
+      ORDER BY created_at ASC
+      `,
+      )
+      .all(...values) as MessageEnvelopeRecord[];
   }
 
   listPendingDeliveryMetadata(input: {

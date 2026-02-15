@@ -160,7 +160,7 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     CREATE TABLE IF NOT EXISTS message_delivery_ordering (
       id TEXT PRIMARY KEY,
       conversation_id TEXT NOT NULL,
-      message_id TEXT NOT NULL UNIQUE,
+      message_id TEXT NOT NULL,
       sender_device_id TEXT NOT NULL,
       receiver_device_id TEXT NOT NULL,
       key_session_ref TEXT NOT NULL,
@@ -176,6 +176,50 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_message_delivery_ordering_receiver_sender_counter
     ON message_delivery_ordering(receiver_device_id, sender_device_id, message_counter);
+  `);
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_message_delivery_ordering_conversation_session_receiver_message
+    ON message_delivery_ordering(conversation_id, key_session_ref, receiver_device_id, message_id);
+  `);
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_message_delivery_ordering_session_counter
+    ON message_delivery_ordering(receiver_device_id, sender_device_id, key_session_ref, message_counter);
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS message_envelopes (
+      id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      sender_device_id TEXT NOT NULL,
+      receiver_device_id TEXT NOT NULL,
+      key_session_ref TEXT NOT NULL,
+      key_epoch INTEGER NOT NULL,
+      message_counter INTEGER NOT NULL,
+      receive_counter_hint INTEGER NOT NULL,
+      envelope_version TEXT NOT NULL,
+      algorithm_version TEXT NOT NULL,
+      nonce TEXT NOT NULL,
+      ciphertext TEXT NOT NULL,
+      auth_tag TEXT NOT NULL,
+      aad_json TEXT NOT NULL,
+      ratchet_json TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (sender_device_id) REFERENCES devices (id),
+      FOREIGN KEY (receiver_device_id) REFERENCES devices (id)
+    );
+  `);
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_message_envelopes_conversation_session_receiver_message
+    ON message_envelopes(conversation_id, key_session_ref, receiver_device_id, message_id);
+  `);
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_message_envelopes_session_counter
+    ON message_envelopes(receiver_device_id, sender_device_id, key_session_ref, message_counter);
   `);
 
   ensureDevicesInstallationId(db);
