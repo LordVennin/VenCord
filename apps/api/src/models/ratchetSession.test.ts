@@ -21,7 +21,8 @@ test("persists ratchet session state per device pair and records delivery orderi
     INSERT INTO devices (id, user_id, installation_id, device_name, created_at, last_seen_at, revoked_at)
     VALUES
       ('d1', 'u1', 'inst-1', 'Laptop', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', NULL),
-      ('d2', 'u1', 'inst-2', 'Phone', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', NULL);
+      ('d2', 'u1', 'inst-2', 'Phone', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', NULL),
+      ('d3', 'u1', 'inst-3', 'Tablet', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', NULL);
   `);
 
   const repository = new RatchetSessionRepository(db);
@@ -77,6 +78,76 @@ test("persists ratchet session state per device pair and records delivery orderi
 
   assert.equal(pending.length, 1);
   assert.equal(pending[0]?.messageId, "m2");
+
+  assert.equal(
+    repository.hasMessageIdReplay({
+      conversationId: "c1",
+      keySessionRef: "session-1:epoch:0",
+      receiverDeviceId: "d2",
+      messageId: "m2",
+    }),
+    true,
+  );
+
+  assert.equal(
+    repository.isMessageCounterReplay({
+      receiverDeviceId: "d2",
+      senderDeviceId: "d1",
+      keySessionRef: "session-1:epoch:0",
+      messageCounter: 2,
+    }),
+    true,
+  );
+
+  repository.storeEncryptedEnvelope({
+    conversationId: "c1",
+    messageId: "m2",
+    senderDeviceId: "d1",
+    receiverDeviceId: "d2",
+    keySessionRef: "session-1:epoch:0",
+    keyEpoch: 0,
+    messageCounter: 2,
+    receiveCounterHint: 1,
+    envelopeVersion: "v1",
+    algorithmVersion: "aead-aes-256-gcm-v1",
+    nonce: "bm9uY2U=",
+    ciphertext: "Y2lwaGVydGV4dA==",
+    authTag: "YXV0aA==",
+    aadJson: '{"conversationId":"c1"}',
+    ratchetJson: '{"messageCounter":2}',
+  });
+
+  repository.storeEncryptedEnvelope({
+    conversationId: "c1",
+    messageId: "m2",
+    senderDeviceId: "d1",
+    receiverDeviceId: "d3",
+    keySessionRef: "session-2:epoch:0",
+    keyEpoch: 0,
+    messageCounter: 1,
+    receiveCounterHint: 0,
+    envelopeVersion: "v1",
+    algorithmVersion: "aead-aes-256-gcm-v1",
+    nonce: "bm9uY2UtMg==",
+    ciphertext: "Y2lwaGVydGV4dC0y",
+    authTag: "YXV0aC0y",
+    aadJson: '{"conversationId":"c1"}',
+    ratchetJson: '{"messageCounter":1}',
+  });
+
+  const fanOutForD2 = repository.listEncryptedEnvelopesForReceiver({
+    receiverDeviceId: "d2",
+  });
+
+  assert.equal(fanOutForD2.length, 1);
+  assert.equal(fanOutForD2[0]?.ciphertext, "Y2lwaGVydGV4dA==");
+
+  const fanOutForD3 = repository.listEncryptedEnvelopesForReceiver({
+    receiverDeviceId: "d3",
+  });
+
+  assert.equal(fanOutForD3.length, 1);
+  assert.equal(fanOutForD3[0]?.keySessionRef, "session-2:epoch:0");
 
   db.close();
   rmSync(tempDir, { recursive: true, force: true });
