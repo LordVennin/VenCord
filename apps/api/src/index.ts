@@ -29,6 +29,11 @@ class BadRequestError extends Error {
   }
 }
 
+type ValidationErrorDetail = {
+  field: string;
+  message: string;
+};
+
 type RegisterRequestBody = {
   username?: unknown;
   displayName?: unknown;
@@ -233,22 +238,55 @@ function resolveDeviceContext(req: IncomingMessage, sessionUserId: string, insta
   return { deviceId: device.id };
 }
 
+function sendValidationError(res: ServerResponse, details: ValidationErrorDetail[], defaultMessage = "Validation failed"): void {
+  sendJson(res, 400, {
+    code: "VALIDATION_ERROR",
+    message: defaultMessage,
+    errors: details,
+  });
+}
+
 function validateDeviceRegisterPayload(body: unknown): { deviceName: string; installationId: string } {
   if (!body || typeof body !== "object") {
-    throw new BadRequestError("request body must be an object");
+    throw new DeviceInputValidationError("body", "request body must be an object");
   }
 
   const { deviceName, installationId } = body as DeviceRegisterRequestBody;
 
   if (typeof deviceName !== "string") {
-    throw new BadRequestError("deviceName is required and must be a string");
+    throw new DeviceInputValidationError("deviceName", "deviceName is required and must be a string");
   }
 
   if (typeof installationId !== "string" || !installationId.trim()) {
-    throw new BadRequestError("installationId is required and must be a non-empty string");
+    throw new DeviceInputValidationError("installationId", "installationId is required and must be a non-empty string");
   }
 
   return { deviceName, installationId: installationId.trim() };
+}
+
+function serializeDevice(device: {
+  id: string;
+  installationId: string;
+  deviceName: string;
+  createdAt: Date;
+  lastSeenAt: Date;
+  revokedAt?: Date;
+}): {
+  deviceId: string;
+  installationId: string;
+  deviceName: string;
+  createdAt: string;
+  lastSeenAt: string;
+  revokedAt: string | null;
+} {
+  return {
+    deviceId: device.id,
+    installationId: device.installationId,
+    deviceName: device.deviceName,
+    createdAt: device.createdAt.toISOString(),
+    lastSeenAt: device.lastSeenAt.toISOString(),
+    revokedAt: device.revokedAt ? device.revokedAt.toISOString() : null,
+  };
 }
 
 
@@ -407,14 +445,21 @@ const server = createServer(async (req, res) => {
       }));
 
       sendJson(res, statusCode, {
-        deviceId: device.id,
-        deviceName: device.deviceName,
-        installationId: device.installationId,
+        ...serializeDevice(device),
+        registered: true,
+        isCurrentDevice: true,
+        matchesInstallationId: true,
+        created: registrationResult.created,
       });
       return;
     } catch (error) {
-      if (error instanceof BadRequestError || error instanceof DeviceInputValidationError) {
-        sendJson(res, 400, { code: "VALIDATION_ERROR", message: error.message });
+      if (error instanceof DeviceInputValidationError) {
+        sendValidationError(res, [{ field: error.field, message: error.message }]);
+        return;
+      }
+
+      if (error instanceof BadRequestError) {
+        sendValidationError(res, [{ field: "body", message: error.message }]);
         return;
       }
 
@@ -422,6 +467,36 @@ const server = createServer(async (req, res) => {
       sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
       return;
     }
+  }
+
+  if (req.method === "GET" && requestUrl.pathname === "/devices/current") {
+    const session = requireAuth(req, res);
+
+    if (!session) {
+      return;
+    }
+
+    const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+    if (!installationId) {
+      sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+      return;
+    }
+
+    const device = deviceRepository.findActiveByUserIdAndInstallationId(session.userId, installationId);
+
+    sendJson(res, 200, {
+      registered: Boolean(device),
+      isCurrentDevice: Boolean(device),
+      matchesInstallationId: Boolean(device),
+      device: device
+        ? {
+            ...serializeDevice(device),
+          }
+        : null,
+      deviceId: device?.id ?? null,
+    });
+    return;
   }
 
   if (req.method === "GET" && requestUrl.pathname === "/devices/mine") {
