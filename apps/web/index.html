@@ -332,7 +332,11 @@
 
       async function fetchCurrentDeviceStatus() {
         const installationId = getOrCreateInstallationId();
-        const response = await fetch(`/devices/mine?installationId=${encodeURIComponent(installationId)}`);
+        const deviceId = readStoredDeviceId();
+        const headers = deviceId ? { "x-device-id": deviceId } : undefined;
+        const response = await fetch(`/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
+          headers,
+        });
 
         if (response.status === 401) {
           return { status: "unauthorized" };
@@ -610,7 +614,7 @@
             }
 
             if (handshake.status === "error") {
-              setServerError(handshake.message);
+              navigate("/device-setup", { message: handshake.message, retryRequired: true });
               return;
             }
 
@@ -677,12 +681,14 @@
         );
       }
 
-      function DeviceSetupPage() {
+      function DeviceSetupPage({ route }) {
         const [deviceName, setDeviceName] = useState("");
         const [fieldError, setFieldError] = useState("");
-        const [serverError, setServerError] = useState("");
+        const initialServerError =
+          route.state && typeof route.state.message === "string" ? route.state.message : "";
+        const [serverError, setServerError] = useState(initialServerError);
         const [isSubmitting, setIsSubmitting] = useState(false);
-        const [canRetry, setCanRetry] = useState(false);
+        const [canRetry, setCanRetry] = useState(() => Boolean(initialServerError));
 
         React.useEffect(() => {
           let isMounted = true;

@@ -280,10 +280,23 @@ const server = createServer(async (req, res) => {
     }
 
     try {
+      const incomingDeviceIdHeader = req.headers["x-device-id"];
+      const deviceId =
+        typeof incomingDeviceIdHeader === "string"
+          ? incomingDeviceIdHeader.trim()
+          : Array.isArray(incomingDeviceIdHeader)
+            ? (incomingDeviceIdHeader[0] ?? "").trim()
+            : "";
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${token}`,
+      };
+
+      if (deviceId) {
+        headers["x-device-id"] = deviceId;
+      }
+
       const response = await fetch(`${apiBase}${req.url}`, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+        headers,
       });
 
       const body = await response.text();
