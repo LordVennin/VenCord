@@ -171,6 +171,24 @@ test("POST /devices/register enforces installationId idempotency and login remai
   assert.equal(duplicateBody.deviceName, "My Laptop");
   assert.equal(duplicateBody.created, false);
 
+  const secondInstallationId = "installation-def";
+  const secondInstallationResponse = await fetch(`${API_BASE}/devices/register`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ deviceName: "Workstation", installationId: secondInstallationId }),
+  });
+
+  assert.equal(secondInstallationResponse.status, 201);
+  const secondInstallationBody = (await secondInstallationResponse.json()) as Record<string, string | boolean>;
+  assert.equal(secondInstallationBody.deviceName, "Workstation");
+  assert.equal(secondInstallationBody.installationId, secondInstallationId);
+  assert.equal(secondInstallationBody.registered, true);
+  assert.equal(secondInstallationBody.created, true);
+  assert.notEqual(secondInstallationBody.deviceId, createdBody.deviceId);
+
 
   const currentMissingInstallationResponse = await fetch(`${API_BASE}/devices/current`, {
     headers: { Authorization: `Bearer ${accessToken}` },

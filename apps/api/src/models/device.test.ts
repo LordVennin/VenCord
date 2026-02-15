@@ -104,7 +104,7 @@ test("DeviceRepository finds by installationId and updates lastSeenAt", () => {
 });
 
 
-test("DeviceRepository createOrReturnActive creates once per user-installation pair", () => {
+test("DeviceRepository createOrReturnActive is idempotent per installation and allows multiple devices per user", () => {
   const repository = createTestRepository();
 
   const first = repository.createOrReturnActive({
@@ -127,4 +127,22 @@ test("DeviceRepository createOrReturnActive creates once per user-installation p
   assert.equal(second.created, false);
   assert.equal(second.device.id, "d4");
   assert.equal(second.device.deviceName, "Tablet");
+
+  const third = repository.createOrReturnActive({
+    id: "d6",
+    userId: "u1",
+    installationId: "inst-6",
+    deviceName: "Phone",
+  });
+
+  assert.equal(third.created, true);
+  assert.equal(third.device.id, "d6");
+
+  const firstInstallation = repository.findActiveByUserIdAndInstallationId("u1", "inst-4");
+  assert.ok(firstInstallation);
+  assert.equal(firstInstallation.id, "d4");
+
+  const secondInstallation = repository.findActiveByUserIdAndInstallationId("u1", "inst-6");
+  assert.ok(secondInstallation);
+  assert.equal(secondInstallation.id, "d6");
 });
