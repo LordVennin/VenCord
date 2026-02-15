@@ -284,6 +284,8 @@
       const DEVICE_NAME_STORAGE_KEY = "device_name";
       const INSTALLATION_STORAGE_KEY = "installation_id";
       const DEVICE_KEYPAIR_STORAGE_PREFIX = "device_keypair_v1";
+      const HANDSHAKE_SESSION_STORAGE_PREFIX = "handshake_session_v1";
+      const HANDSHAKE_PAYLOAD_VERSION = 1;
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
       const SHOW_PRIVATE_KEY_DEBUG_FLAG =
@@ -329,6 +331,17 @@
         return btoa(binary);
       }
 
+      function fromBase64(value) {
+        const binary = atob(value);
+        const bytes = new Uint8Array(binary.length);
+
+        for (let i = 0; i < binary.length; i += 1) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+
+        return bytes;
+      }
+
       async function sha256Base64(input) {
         const bytes = new TextEncoder().encode(input);
         const digest = await crypto.subtle.digest("SHA-256", bytes);
@@ -337,6 +350,372 @@
 
       function getDeviceKeyStorageKey(deviceId) {
         return `${DEVICE_KEYPAIR_STORAGE_PREFIX}:${deviceId}`;
+      }
+
+      function getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId) {
+        return `${HANDSHAKE_SESSION_STORAGE_PREFIX}:${conversationId}:${localDeviceId}:${remoteDeviceId}`;
+      }
+
+      function readStoredDeviceKeyRecord(deviceId = readStoredDeviceId()) {
+        if (typeof window === "undefined" || !deviceId) {
+          return null;
+        }
+
+        try {
+          const raw = window.localStorage.getItem(getDeviceKeyStorageKey(deviceId));
+
+          if (!raw) {
+            return null;
+          }
+
+          const parsed = JSON.parse(raw);
+
+          if (!parsed || typeof parsed !== "object") {
+            return null;
+          }
+
+          if (!parsed.publicJwk || typeof parsed.publicJwk !== "object" || !parsed.privateJwk || typeof parsed.privateJwk !== "object") {
+            return null;
+          }
+
+          return parsed;
+        } catch {
+          return null;
+        }
+      }
+
+      function readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId) {
+        if (typeof window === "undefined") {
+          return null;
+        }
+
+        try {
+          const raw = window.localStorage.getItem(getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId));
+
+          if (!raw) {
+            return null;
+          }
+
+          const parsed = JSON.parse(raw);
+          return parsed && typeof parsed === "object" ? parsed : null;
+        } catch {
+          return null;
+        }
+      }
+
+      function saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, session) {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        try {
+          window.localStorage.setItem(
+            getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId),
+            JSON.stringify({
+              ...session,
+              version: HANDSHAKE_PAYLOAD_VERSION,
+              conversationId,
+              localDeviceId,
+              remoteDeviceId,
+              updatedAt: new Date().toISOString(),
+            })
+          );
+        } catch {
+          // noop
+        }
+      }
+
+      async function importDeviceIdentityPrivateKey(deviceRecord) {
+        return crypto.subtle.importKey(
+          "jwk",
+          deviceRecord.privateJwk,
+          {
+            name: "RSA-PSS",
+            hash: "SHA-256",
+          },
+          false,
+          ["sign"]
+        );
+      }
+
+      async function importDeviceIdentityPublicKey(publicJwk) {
+        return crypto.subtle.importKey(
+          "jwk",
+          publicJwk,
+          {
+            name: "RSA-PSS",
+            hash: "SHA-256",
+          },
+          false,
+          ["verify"]
+        );
+      }
+
+      async function generateHandshakeAgreementKeyPair() {
+        return crypto.subtle.generateKey(
+          {
+            name: "ECDH",
+            namedCurve: "P-256",
+          },
+          true,
+          ["deriveBits"]
+        );
+      }
+
+      function encodeHandshakePayloadForSignature(payload) {
+        const encoded = JSON.stringify(payload);
+        return new TextEncoder().encode(encoded);
+      }
+
+      async function deriveConversationSymmetricMaterial(sharedSecret, salt, role) {
+        const hkdfKey = await crypto.subtle.importKey("raw", sharedSecret, "HKDF", false, ["deriveBits"]);
+        const info = new TextEncoder().encode(`conversation-session:${role}:v${HANDSHAKE_PAYLOAD_VERSION}`);
+        const derivedBits = await crypto.subtle.deriveBits(
+          {
+            name: "HKDF",
+            hash: "SHA-256",
+            salt,
+            info,
+          },
+          hkdfKey,
+          512
+        );
+
+        const derived = new Uint8Array(derivedBits);
+        return {
+          sendKey: toBase64(derived.slice(0, 32)),
+          receiveKey: toBase64(derived.slice(32, 64)),
+        };
+      }
+
+      async function createHandshakeInitPayload(conversationId, localDeviceId, remoteDeviceId, remoteIdentityPublicJwk) {
+        const localDeviceRecord = readStoredDeviceKeyRecord(localDeviceId);
+
+        if (!localDeviceRecord) {
+          throw new Error("Missing local long-term device key material.");
+        }
+
+        const agreementPair = await generateHandshakeAgreementKeyPair();
+        const agreementPublicRaw = await crypto.subtle.exportKey("raw", agreementPair.publicKey);
+        const agreementPrivateJwk = await crypto.subtle.exportKey("jwk", agreementPair.privateKey);
+        const handshakeId =
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `hs-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+        const unsignedPayload = {
+          version: HANDSHAKE_PAYLOAD_VERSION,
+          handshakeId,
+          conversationId,
+          stage: "init",
+          senderDeviceId: localDeviceId,
+          recipientDeviceId: remoteDeviceId,
+          keyAgreement: {
+            algorithm: "ECDH-P256",
+            publicKey: toBase64(agreementPublicRaw),
+          },
+          identity: {
+            algorithm: "RSA-PSS-SHA-256",
+            publicJwk: localDeviceRecord.publicJwk,
+            fingerprint: localDeviceRecord.fingerprint,
+          },
+          createdAt: new Date().toISOString(),
+        };
+
+        const signingKey = await importDeviceIdentityPrivateKey(localDeviceRecord);
+        const signature = await crypto.subtle.sign(
+          { name: "RSA-PSS", saltLength: 32 },
+          signingKey,
+          encodeHandshakePayloadForSignature(unsignedPayload)
+        );
+
+        saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
+          stage: "init-sent",
+          handshakeId,
+          localAgreementPrivateJwk: agreementPrivateJwk,
+          remoteIdentityPublicJwk,
+        });
+
+        return {
+          ...unsignedPayload,
+          identity: {
+            ...unsignedPayload.identity,
+            signature: toBase64(signature),
+          },
+        };
+      }
+
+      async function respondToHandshakePayload(payload, localDeviceId, remoteIdentityPublicJwk) {
+        if (!payload || payload.version !== HANDSHAKE_PAYLOAD_VERSION) {
+          throw new Error("Unsupported handshake payload version.");
+        }
+
+        const localDeviceRecord = readStoredDeviceKeyRecord(localDeviceId);
+
+        if (!localDeviceRecord) {
+          throw new Error("Missing local long-term device key material.");
+        }
+
+        const verificationPayload = {
+          ...payload,
+          identity: {
+            ...payload.identity,
+            signature: undefined,
+          },
+        };
+        delete verificationPayload.identity.signature;
+
+        const remoteVerifyKey = await importDeviceIdentityPublicKey(remoteIdentityPublicJwk);
+        const signatureValid = await crypto.subtle.verify(
+          { name: "RSA-PSS", saltLength: 32 },
+          remoteVerifyKey,
+          fromBase64(payload.identity.signature),
+          encodeHandshakePayloadForSignature(verificationPayload)
+        );
+
+        if (!signatureValid) {
+          throw new Error("Handshake identity signature verification failed.");
+        }
+
+        const localAgreementPair = await generateHandshakeAgreementKeyPair();
+        const remoteAgreementPublicKey = await crypto.subtle.importKey(
+          "raw",
+          fromBase64(payload.keyAgreement.publicKey),
+          {
+            name: "ECDH",
+            namedCurve: "P-256",
+          },
+          false,
+          []
+        );
+
+        const sharedSecret = await crypto.subtle.deriveBits({ name: "ECDH", public: remoteAgreementPublicKey }, localAgreementPair.privateKey, 256);
+        const localAgreementPublicRaw = await crypto.subtle.exportKey("raw", localAgreementPair.publicKey);
+        const localAgreementPrivateJwk = await crypto.subtle.exportKey("jwk", localAgreementPair.privateKey);
+        const bootstrapSalt = await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(`${payload.identity.fingerprint}:${localDeviceRecord.fingerprint}:${payload.conversationId}`)
+        );
+        const material = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "responder");
+
+        saveStoredHandshakeSession(payload.conversationId, localDeviceId, payload.senderDeviceId, {
+          stage: "response-sent",
+          handshakeId: payload.handshakeId,
+          localAgreementPrivateJwk,
+          remoteIdentityPublicJwk,
+          keys: material,
+        });
+
+        const responseUnsignedPayload = {
+          version: HANDSHAKE_PAYLOAD_VERSION,
+          handshakeId: payload.handshakeId,
+          conversationId: payload.conversationId,
+          stage: "response",
+          senderDeviceId: localDeviceId,
+          recipientDeviceId: payload.senderDeviceId,
+          keyAgreement: {
+            algorithm: "ECDH-P256",
+            publicKey: toBase64(localAgreementPublicRaw),
+          },
+          identity: {
+            algorithm: "RSA-PSS-SHA-256",
+            publicJwk: localDeviceRecord.publicJwk,
+            fingerprint: localDeviceRecord.fingerprint,
+          },
+          createdAt: new Date().toISOString(),
+        };
+
+        const signingKey = await importDeviceIdentityPrivateKey(localDeviceRecord);
+        const signature = await crypto.subtle.sign(
+          { name: "RSA-PSS", saltLength: 32 },
+          signingKey,
+          encodeHandshakePayloadForSignature(responseUnsignedPayload)
+        );
+
+        return {
+          responsePayload: {
+            ...responseUnsignedPayload,
+            identity: {
+              ...responseUnsignedPayload.identity,
+              signature: toBase64(signature),
+            },
+          },
+          keys: material,
+        };
+      }
+
+      async function completeHandshakeWithResponse(responsePayload, localDeviceId, remoteIdentityPublicJwk) {
+        if (!responsePayload || responsePayload.version !== HANDSHAKE_PAYLOAD_VERSION) {
+          throw new Error("Unsupported handshake payload version.");
+        }
+
+        const session = readStoredHandshakeSession(responsePayload.conversationId, localDeviceId, responsePayload.senderDeviceId);
+
+        if (!session || typeof session.localAgreementPrivateJwk !== "object") {
+          throw new Error("Missing pending handshake session state.");
+        }
+
+        const verificationPayload = {
+          ...responsePayload,
+          identity: {
+            ...responsePayload.identity,
+            signature: undefined,
+          },
+        };
+        delete verificationPayload.identity.signature;
+
+        const remoteVerifyKey = await importDeviceIdentityPublicKey(remoteIdentityPublicJwk);
+        const signatureValid = await crypto.subtle.verify(
+          { name: "RSA-PSS", saltLength: 32 },
+          remoteVerifyKey,
+          fromBase64(responsePayload.identity.signature),
+          encodeHandshakePayloadForSignature(verificationPayload)
+        );
+
+        if (!signatureValid) {
+          throw new Error("Handshake response signature verification failed.");
+        }
+
+        const localAgreementPrivateKey = await crypto.subtle.importKey(
+          "jwk",
+          session.localAgreementPrivateJwk,
+          {
+            name: "ECDH",
+            namedCurve: "P-256",
+          },
+          false,
+          ["deriveBits"]
+        );
+        const remoteAgreementPublicKey = await crypto.subtle.importKey(
+          "raw",
+          fromBase64(responsePayload.keyAgreement.publicKey),
+          {
+            name: "ECDH",
+            namedCurve: "P-256",
+          },
+          false,
+          []
+        );
+        const sharedSecret = await crypto.subtle.deriveBits({ name: "ECDH", public: remoteAgreementPublicKey }, localAgreementPrivateKey, 256);
+        const localDeviceRecord = readStoredDeviceKeyRecord(localDeviceId);
+
+        if (!localDeviceRecord) {
+          throw new Error("Missing local long-term device key material.");
+        }
+
+        const bootstrapSalt = await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(`${localDeviceRecord.fingerprint}:${responsePayload.identity.fingerprint}:${responsePayload.conversationId}`)
+        );
+        const material = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "initiator");
+
+        saveStoredHandshakeSession(responsePayload.conversationId, localDeviceId, responsePayload.senderDeviceId, {
+          ...session,
+          stage: "established",
+          keys: material,
+        });
+
+        return material;
       }
 
       function readStoredDeviceKeyMetadata(deviceId = readStoredDeviceId()) {
