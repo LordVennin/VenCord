@@ -1010,8 +1010,12 @@
         const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceId);
         const recordKey = buildDeviceKeyRecordId(resolvedDeviceId);
 
-        if (typeof window === "undefined" || !resolvedDeviceId || !PRIVATE_KEY_DEBUG_ENABLED) {
+        if (typeof window === "undefined" || !resolvedDeviceId) {
           return null;
+        }
+
+        if (!PRIVATE_KEY_DEBUG_ENABLED) {
+          return "Debug key view is disabled for this build.";
         }
 
         if (recordKey) {
@@ -2238,8 +2242,7 @@
         const localKeyStatus = readStoredDeviceKeyMetadata(deviceId);
         const keyStatus = localKeyStatus || currentDevice?.keyStatus || { present: false, algorithm: null, fingerprint: null, updatedAt: null };
         const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
-        // Temporary test visibility override: always allow rendering this panel in local validation builds.
-        const canShowPrivateKeyDebug = true;
+        const canShowPrivateKeyDebug = PRIVATE_KEY_DEBUG_ENABLED;
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
