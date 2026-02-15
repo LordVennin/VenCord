@@ -325,22 +325,9 @@ const server = createServer(async (req, res) => {
 
 
       if (installationId) {
-        const deviceContext = resolveDeviceContext(req, user.id, installationId);
-
-        if ("error" in deviceContext) {
-          sendJson(res, deviceContext.error.status, {
-            code: deviceContext.error.code,
-            message: deviceContext.error.message,
-            forceReregister: deviceContext.error.code === "DEVICE_CONTEXT_MISMATCH",
-          });
-          return;
-        }
-
-        deviceRepository.touchLastSeen(deviceContext.deviceId);
-
-        console.info("Device login audit", extractAuditFields(req, {
+        console.info("Login audit", extractAuditFields(req, {
           userId: user.id,
-          deviceId: deviceContext.deviceId,
+          deviceId: null,
           installationId,
         }));
       }
