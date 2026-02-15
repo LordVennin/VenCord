@@ -2,8 +2,9 @@ import { createServer, type IncomingMessage } from "node:http";
 import { readFile } from "node:fs/promises";
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-const host = process.env.WEB_HOST ?? process.env.HOST ?? "127.0.0.1";
-const port = Number(process.env.WEB_PORT ?? process.env.PORT ?? 3000);
+const rawHost = (process.env.WEB_HOST ?? process.env.HOST ?? "0.0.0.0").trim();
+const host = rawHost || "0.0.0.0";
+const port = Number((process.env.WEB_PORT ?? process.env.PORT ?? "3000").trim());
 const apiBase = process.env.API_BASE_URL ?? "http://localhost:3001";
 
 type CookieSameSite = "Strict" | "Lax" | "None";
@@ -577,5 +578,5 @@ const server = createServer(async (req, res) => {
 });
 
 server.listen(port, host, () => {
-  console.log(`Web app listening on http://${host}:${port}`);
+  console.log(`Web app listening on http://${host}:${port} (host="${host}")`);
 });
