@@ -125,6 +125,59 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     );
   `);
 
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ratchet_sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      device_id TEXT NOT NULL,
+      peer_device_id TEXT NOT NULL,
+      base_key_session_ref TEXT NOT NULL,
+      active_key_session_ref TEXT NOT NULL,
+      key_epoch INTEGER NOT NULL,
+      send_counter INTEGER NOT NULL,
+      receive_counter INTEGER NOT NULL,
+      send_chain_key TEXT NOT NULL,
+      receive_chain_key TEXT NOT NULL,
+      skipped_message_keys TEXT NOT NULL,
+      last_rotation_at TEXT NOT NULL,
+      rotation_interval_messages INTEGER NOT NULL,
+      rotation_interval_ms INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users (id),
+      FOREIGN KEY (device_id) REFERENCES devices (id),
+      FOREIGN KEY (peer_device_id) REFERENCES devices (id)
+    );
+  `);
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_ratchet_sessions_device_pair
+    ON ratchet_sessions(device_id, peer_device_id);
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS message_delivery_ordering (
+      id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL,
+      message_id TEXT NOT NULL UNIQUE,
+      sender_device_id TEXT NOT NULL,
+      receiver_device_id TEXT NOT NULL,
+      key_session_ref TEXT NOT NULL,
+      key_epoch INTEGER NOT NULL,
+      message_counter INTEGER NOT NULL,
+      receive_counter_hint INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (sender_device_id) REFERENCES devices (id),
+      FOREIGN KEY (receiver_device_id) REFERENCES devices (id)
+    );
+  `);
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_message_delivery_ordering_receiver_sender_counter
+    ON message_delivery_ordering(receiver_device_id, sender_device_id, message_counter);
+  `);
+
   ensureDevicesInstallationId(db);
   migrateDevicesUniqueConstraint(db);
 

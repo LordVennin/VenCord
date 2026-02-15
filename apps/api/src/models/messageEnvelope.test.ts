@@ -5,9 +5,12 @@ import {
   AES_GCM_ALGORITHM_VERSION,
   CHACHA20_POLY1305_ALGORITHM_VERSION,
   MessageEnvelopeValidationError,
+  createRatchetSessionState,
   decryptMessageEnvelope,
+  decryptMessageEnvelopeWithRatchet,
   deriveSessionKey,
   encryptMessageEnvelope,
+  encryptMessageEnvelopeWithRatchet,
   verifyEnvelopeBeforePersistence,
 } from "./messageEnvelope.ts";
 
@@ -127,4 +130,98 @@ test("rejects malformed envelope before persistence", () => {
       ),
     (error: unknown) => error instanceof MessageEnvelopeValidationError,
   );
+});
+
+test("derives per-message keys with send/receive counters and handles out-of-order recovery", () => {
+  const sender = createRatchetSessionState({ rootSecret, baseKeySessionRef: "session-oo", rotationIntervalMessages: 10_000 });
+  const receiver = createRatchetSessionState({ rootSecret, baseKeySessionRef: "session-oo", rotationIntervalMessages: 10_000 });
+
+  const m1 = encryptMessageEnvelopeWithRatchet("first", {
+    algorithmVersion: AES_GCM_ALGORITHM_VERSION,
+    senderDeviceId: "device-sender",
+    aad: { ...immutableMetadata, messageId: "oo-1" },
+    session: sender,
+  });
+  const m2 = encryptMessageEnvelopeWithRatchet("second", {
+    algorithmVersion: AES_GCM_ALGORITHM_VERSION,
+    senderDeviceId: "device-sender",
+    aad: { ...immutableMetadata, messageId: "oo-2" },
+    session: sender,
+  });
+
+  const secondPlaintext = decryptMessageEnvelopeWithRatchet(m2, {
+    expectedConversationId: immutableMetadata.conversationId,
+    expectedSenderId: immutableMetadata.senderId,
+    expectedMessageId: "oo-2",
+    expectedTimestampBucket: immutableMetadata.timestampBucket,
+    expectedSenderDeviceId: "device-sender",
+    session: receiver,
+  });
+
+  const firstPlaintext = decryptMessageEnvelopeWithRatchet(m1, {
+    expectedConversationId: immutableMetadata.conversationId,
+    expectedSenderId: immutableMetadata.senderId,
+    expectedMessageId: "oo-1",
+    expectedTimestampBucket: immutableMetadata.timestampBucket,
+    expectedSenderDeviceId: "device-sender",
+    session: receiver,
+  });
+
+  assert.equal(secondPlaintext, "second");
+  assert.equal(firstPlaintext, "first");
+});
+
+test("rotates key epoch after message threshold to avoid indefinite key reuse", () => {
+  const sender = createRatchetSessionState({ rootSecret, baseKeySessionRef: "session-rotate", rotationIntervalMessages: 2 });
+  const receiver = createRatchetSessionState({ rootSecret, baseKeySessionRef: "session-rotate", rotationIntervalMessages: 2 });
+
+  const first = encryptMessageEnvelopeWithRatchet("one", {
+    algorithmVersion: AES_GCM_ALGORITHM_VERSION,
+    senderDeviceId: "device-sender",
+    aad: { ...immutableMetadata, messageId: "rotate-1" },
+    session: sender,
+  });
+  const second = encryptMessageEnvelopeWithRatchet("two", {
+    algorithmVersion: AES_GCM_ALGORITHM_VERSION,
+    senderDeviceId: "device-sender",
+    aad: { ...immutableMetadata, messageId: "rotate-2" },
+    session: sender,
+  });
+  const third = encryptMessageEnvelopeWithRatchet("three", {
+    algorithmVersion: AES_GCM_ALGORITHM_VERSION,
+    senderDeviceId: "device-sender",
+    aad: { ...immutableMetadata, messageId: "rotate-3" },
+    session: sender,
+  });
+
+  assert.equal(first.ratchet?.keyEpoch, 0);
+  assert.equal(second.ratchet?.keyEpoch, 0);
+  assert.equal(third.ratchet?.keyEpoch, 1);
+
+  decryptMessageEnvelopeWithRatchet(first, {
+    expectedConversationId: immutableMetadata.conversationId,
+    expectedSenderId: immutableMetadata.senderId,
+    expectedMessageId: "rotate-1",
+    expectedTimestampBucket: immutableMetadata.timestampBucket,
+    expectedSenderDeviceId: "device-sender",
+    session: receiver,
+  });
+  decryptMessageEnvelopeWithRatchet(second, {
+    expectedConversationId: immutableMetadata.conversationId,
+    expectedSenderId: immutableMetadata.senderId,
+    expectedMessageId: "rotate-2",
+    expectedTimestampBucket: immutableMetadata.timestampBucket,
+    expectedSenderDeviceId: "device-sender",
+    session: receiver,
+  });
+  const thirdPlaintext = decryptMessageEnvelopeWithRatchet(third, {
+    expectedConversationId: immutableMetadata.conversationId,
+    expectedSenderId: immutableMetadata.senderId,
+    expectedMessageId: "rotate-3",
+    expectedTimestampBucket: immutableMetadata.timestampBucket,
+    expectedSenderDeviceId: "device-sender",
+    session: receiver,
+  });
+
+  assert.equal(thirdPlaintext, "three");
 });
