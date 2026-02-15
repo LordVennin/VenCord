@@ -37,10 +37,12 @@ if not exist "node_modules" (
 
 echo [start-dev] Web URL: http://%WEB_HOST%:%WEB_PORT%
 echo [start-dev] API URL: http://%API_HOST%:%API_PORT%
+echo [start-dev] WEB_HOST delimiter check: [%WEB_HOST%]
+echo [start-dev] API_HOST delimiter check: [%API_HOST%]
 
 echo [start-dev] Starting API and Web services in separate windows...
-start "VenCord API" cmd /k "set API_HOST=%API_HOST% && set API_PORT=%API_PORT% && npm run start:api"
-start "VenCord Web" cmd /k "set WEB_HOST=%WEB_HOST% && set WEB_PORT=%WEB_PORT% && npm run start:web"
+start "VenCord API" cmd /k "set API_HOST=%API_HOST%&&set API_PORT=%API_PORT%&&npm run start:api"
+start "VenCord Web" cmd /k "set WEB_HOST=%WEB_HOST%&&set WEB_PORT=%WEB_PORT%&&npm run start:web"
 
 echo [start-dev] Both services launched. Close the opened windows to stop them.
 

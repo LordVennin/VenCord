@@ -10,6 +10,9 @@ WEB_PORT="${WEB_PORT:-3000}"
 API_HOST="${API_HOST:-0.0.0.0}"
 API_PORT="${API_PORT:-3001}"
 
+API_HOST="$(echo "$API_HOST" | xargs)"
+WEB_HOST="$(echo "$WEB_HOST" | xargs)"
+
 log() {
   printf '[start-dev] %s\n' "$1"
 }
@@ -51,6 +54,8 @@ fi
 
 log "Web URL: http://${WEB_HOST}:${WEB_PORT}"
 log "API URL: http://${API_HOST}:${API_PORT}"
+log "WEB_HOST delimiter check: [${WEB_HOST}]"
+log "API_HOST delimiter check: [${API_HOST}]"
 
 API_HOST="$API_HOST" API_PORT="$API_PORT" npm run start:api &
 API_PID=$!
