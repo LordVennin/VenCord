@@ -88,7 +88,10 @@ function buildSessionCookie(accessToken: string, expiresIn: number): string {
 
 const server = createServer(async (req, res) => {
   if (req.method === "GET" && req.url && appRoutes.has(new URL(req.url, `http://localhost:${port}`).pathname)) {
-    const html = await readFile(new URL("./index.html", import.meta.url), "utf-8");
+    const htmlTemplate = await readFile(new URL("./index.html", import.meta.url), "utf-8");
+    const html = htmlTemplate
+      .replace("__NODE_ENV__", String(process.env.NODE_ENV ?? "production"))
+      .replace("__SHOW_PRIVATE_KEY_DEBUG__", String(process.env.VITE_SHOW_PRIVATE_KEY_DEBUG ?? "false"));
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(html);
     return;
