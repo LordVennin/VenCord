@@ -323,3 +323,107 @@ test("POST /devices/register enforces installationId idempotency and login remai
   assert.match(serverStdout, /Route audit[\s\S]*route: '\/devices\/register'[\s\S]*outcome: 'success'[\s\S]*installationId: 'installation-abc'[\s\S]*deviceId: '[^']+'/);
   assert.match(serverStdout, /Route audit[\s\S]*route: '\/devices\/register'[\s\S]*outcome: 'success'[\s\S]*installationId: 'installation-def'[\s\S]*deviceId: '[^']+'/);
 });
+
+test("PATCH /devices/:id and revoke endpoints update state and block future device-scoped access", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const installationId = "installation-rename-revoke";
+
+  await fetch(`${API_BASE}/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "rename_revoke_user",
+      displayName: "Rename Revoke User",
+      password: "supersecret",
+    }),
+  });
+
+  const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "rename_revoke_user",
+      password: "supersecret",
+      installationId,
+    }),
+  });
+  assert.equal(loginResponse.status, 200);
+  const accessToken = ((await loginResponse.json()) as Record<string, string>).accessToken;
+
+  const registerResponse = await fetch(`${API_BASE}/devices/register`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ deviceName: "Original Name", installationId }),
+  });
+  assert.equal(registerResponse.status, 201);
+  const registered = (await registerResponse.json()) as { deviceId: string };
+
+  const renameResponse = await fetch(`${API_BASE}/devices/${registered.deviceId}`, {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ deviceName: "Renamed Device" }),
+  });
+  assert.equal(renameResponse.status, 200);
+  const renamedBody = (await renameResponse.json()) as Record<string, string | boolean | null>;
+  assert.equal(renamedBody.deviceName, "Renamed Device");
+  assert.equal(renamedBody.renamed, true);
+
+  const revokeResponse = await fetch(`${API_BASE}/devices/${registered.deviceId}/revoke`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  assert.equal(revokeResponse.status, 200);
+  const revokedBody = (await revokeResponse.json()) as Record<string, string | boolean | null>;
+  assert.equal(revokedBody.revoked, true);
+  assert.equal(typeof revokedBody.revokedAt, "string");
+
+  const deviceScopedAfterRevoke = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "x-device-id": registered.deviceId,
+    },
+  });
+
+  assert.equal(deviceScopedAfterRevoke.status, 409);
+  assert.deepEqual(await deviceScopedAfterRevoke.json(), {
+    code: "DEVICE_CONTEXT_MISMATCH",
+    message: "Provided deviceId does not match the authenticated user/device installation context",
+  });
+
+  const revokeAgainDelete = await fetch(`${API_BASE}/devices/${registered.deviceId}`, {
+    method: "DELETE",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+
+  assert.equal(revokeAgainDelete.status, 404);
+});

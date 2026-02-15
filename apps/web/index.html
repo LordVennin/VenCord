@@ -210,6 +210,20 @@
         font-size: 0.75rem;
         font-weight: 600;
       }
+
+      .device-actions {
+        display: flex;
+        gap: 0.4rem;
+      }
+
+      .tiny-button {
+        font-size: 0.82rem;
+        padding: 0.35rem 0.55rem;
+      }
+
+      .danger-button {
+        background: #dc2626;
+      }
     </style>
   </head>
   <body>
@@ -341,6 +355,19 @@
         }
       }
 
+      function clearStoredDeviceId() {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        try {
+          window.localStorage.removeItem(DEVICE_STORAGE_KEY);
+          window.localStorage.removeItem(DEVICE_BINDING_STORAGE_KEY);
+        } catch {
+          // noop
+        }
+      }
+
       function getDefaultDeviceName() {
         if (typeof window === "undefined") {
           return "This Device";
@@ -447,6 +474,36 @@
           isKnown: knownFromApi,
           deviceId: apiDeviceId,
         };
+      }
+
+      async function renameDevice(deviceId, deviceName) {
+        const response = await fetch(`/devices/${encodeURIComponent(deviceId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deviceName }),
+        });
+
+        const payload = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error(payload && typeof payload.message === "string" ? payload.message : "Failed to rename device.");
+        }
+
+        return payload;
+      }
+
+      async function revokeDevice(deviceId) {
+        const response = await fetch(`/devices/${encodeURIComponent(deviceId)}/revoke`, {
+          method: "POST",
+        });
+
+        const payload = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error(payload && typeof payload.message === "string" ? payload.message : "Failed to revoke device.");
+        }
+
+        return payload;
       }
 
       function validateRegister(values) {
@@ -978,6 +1035,7 @@
         const [devices, setDevices] = useState([]);
         const [devicesLoading, setDevicesLoading] = useState(true);
         const [devicesError, setDevicesError] = useState("");
+        const [deviceActionBusyId, setDeviceActionBusyId] = useState("");
 
         React.useEffect(() => {
           let isActive = true;
@@ -1092,6 +1150,62 @@
 
         const currentDevice = devices.find((entry) => entry && entry.isCurrentDevice) ?? null;
 
+        async function handleRenameDevice(entry) {
+          const nextName = window.prompt("Rename device", entry?.deviceName || "");
+
+          if (typeof nextName !== "string") {
+            return;
+          }
+
+          const validationError = validateDeviceName(nextName);
+
+          if (validationError) {
+            setDevicesError(validationError);
+            return;
+          }
+
+          try {
+            setDeviceActionBusyId(entry.deviceId);
+            setDevicesError("");
+            const payload = await renameDevice(entry.deviceId, nextName.trim());
+            const renamed = payload && typeof payload.deviceName === "string" ? payload.deviceName : nextName.trim();
+            if (entry.isCurrentDevice) {
+              saveStoredDeviceName(renamed);
+            }
+            setDevices((current) => current.map((device) => (device?.deviceId === entry.deviceId ? { ...device, deviceName: renamed } : device)));
+          } catch (error) {
+            setDevicesError(error instanceof Error ? error.message : "Unable to rename device.");
+          } finally {
+            setDeviceActionBusyId("");
+          }
+        }
+
+        async function handleRevokeDevice(entry) {
+          const confirmed = window.confirm(`Revoke device "${entry?.deviceName || "Unnamed device"}"? This action cannot be undone.`);
+
+          if (!confirmed) {
+            return;
+          }
+
+          try {
+            setDeviceActionBusyId(entry.deviceId);
+            setDevicesError("");
+            await revokeDevice(entry.deviceId);
+            const revokedCurrent = Boolean(entry?.isCurrentDevice);
+            setDevices((current) => current.filter((device) => device?.deviceId !== entry.deviceId));
+
+            if (revokedCurrent) {
+              clearStoredDeviceId();
+              setDeviceId("");
+              navigate("/device-setup", { message: "This device was revoked. Please register again." });
+            }
+          } catch (error) {
+            setDevicesError(error instanceof Error ? error.message : "Unable to revoke device.");
+          } finally {
+            setDeviceActionBusyId("");
+          }
+        }
+
         return React.createElement(
           "main",
           null,
@@ -1197,7 +1311,31 @@
                             "div",
                             { className: "device-name-row" },
                             React.createElement("strong", null, entry?.deviceName || "Unnamed device"),
-                            entry?.isCurrentDevice && React.createElement("span", { className: "current-chip" }, "Current")
+                            React.createElement(
+                              "div",
+                              { className: "device-actions" },
+                              entry?.isCurrentDevice && React.createElement("span", { className: "current-chip" }, "Current"),
+                              React.createElement(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "tiny-button",
+                                  disabled: deviceActionBusyId === entry?.deviceId,
+                                  onClick: () => handleRenameDevice(entry),
+                                },
+                                "Rename"
+                              ),
+                              React.createElement(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "tiny-button danger-button",
+                                  disabled: deviceActionBusyId === entry?.deviceId,
+                                  onClick: () => handleRevokeDevice(entry),
+                                },
+                                "Revoke"
+                              )
+                            )
                           ),
                           React.createElement("div", { className: "device-id" }, entry?.deviceId || "Unknown device ID"),
                           React.createElement("div", { className: "timestamp" }, `Registered: ${formatTimestamp(entry?.createdAt)}`),

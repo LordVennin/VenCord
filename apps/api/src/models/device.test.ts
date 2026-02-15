@@ -146,3 +146,29 @@ test("DeviceRepository createOrReturnActive is idempotent per installation and a
   assert.ok(secondInstallation);
   assert.equal(secondInstallation.id, "d6");
 });
+
+
+test("DeviceRepository can rename and revoke active devices", () => {
+  const repository = createTestRepository();
+
+  repository.create({
+    id: "d7",
+    userId: "u1",
+    installationId: "inst-7",
+    deviceName: "Office PC",
+  });
+
+  const renamed = repository.renameActiveByIdAndUserId("d7", "u1", "  Home PC  ");
+  assert.ok(renamed);
+  assert.equal(renamed.deviceName, "Home PC");
+
+  const revoked = repository.revokeByIdAndUserId("d7", "u1");
+  assert.ok(revoked);
+  assert.ok(revoked.revokedAt instanceof Date);
+
+  const afterRevoke = repository.findActiveByIdAndUserId("d7", "u1");
+  assert.equal(afterRevoke, undefined);
+
+  const renameAfterRevoke = repository.renameActiveByIdAndUserId("d7", "u1", "Again");
+  assert.equal(renameAfterRevoke, undefined);
+});

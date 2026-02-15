@@ -233,6 +233,48 @@ export class DeviceRepository {
     return rows.map(mapDeviceRow);
   }
 
+  renameActiveByIdAndUserId(deviceId: string, userId: string, deviceName: string): Device | undefined {
+    const normalizedDeviceName = validateDeviceName(deviceName);
+    const nowIso = new Date().toISOString();
+    const result = this.db
+      .prepare(
+        `UPDATE devices
+         SET device_name = ?, last_seen_at = ?
+         WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
+      )
+      .run(normalizedDeviceName, nowIso, deviceId.trim(), userId.trim());
+
+    if (result.changes === 0) {
+      return undefined;
+    }
+
+    return this.findActiveByIdAndUserId(deviceId, userId);
+  }
+
+  revokeByIdAndUserId(deviceId: string, userId: string, revokedAt = new Date()): Device | undefined {
+    const result = this.db
+      .prepare(
+        `UPDATE devices
+         SET revoked_at = ?
+         WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
+      )
+      .run(revokedAt.toISOString(), deviceId.trim(), userId.trim());
+
+    if (result.changes === 0) {
+      return undefined;
+    }
+
+    const row = this.db
+      .prepare(
+        `SELECT * FROM devices
+         WHERE id = ? AND user_id = ?
+         LIMIT 1`
+      )
+      .get(deviceId.trim(), userId.trim()) as DeviceRow | undefined;
+
+    return row ? mapDeviceRow(row) : undefined;
+  }
+
   touchLastSeen(deviceId: string, when = new Date()): void {
     this.db.prepare(`UPDATE devices SET last_seen_at = ? WHERE id = ?`).run(when.toISOString(), deviceId.trim());
   }
