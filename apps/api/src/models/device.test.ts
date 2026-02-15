@@ -23,6 +23,12 @@ function createTestRepository(): DeviceRepository {
     );
   `);
 
+  db.exec(`
+    CREATE UNIQUE INDEX idx_devices_user_installation_active
+    ON devices(user_id, installation_id)
+    WHERE revoked_at IS NULL;
+  `);
+
   return new DeviceRepository(db);
 }
 
@@ -95,4 +101,30 @@ test("DeviceRepository finds by installationId and updates lastSeenAt", () => {
   const touched = repository.findActiveByUserIdAndInstallationId("u1", "inst-3");
   assert.ok(touched);
   assert.equal(touched.lastSeenAt.toISOString(), touchedAt.toISOString());
+});
+
+
+test("DeviceRepository createOrReturnActive creates once per user-installation pair", () => {
+  const repository = createTestRepository();
+
+  const first = repository.createOrReturnActive({
+    id: "d4",
+    userId: "u1",
+    installationId: "inst-4",
+    deviceName: "Tablet",
+  });
+
+  assert.equal(first.created, true);
+  assert.equal(first.device.id, "d4");
+
+  const second = repository.createOrReturnActive({
+    id: "d5",
+    userId: "u1",
+    installationId: "inst-4",
+    deviceName: "Renamed Tablet",
+  });
+
+  assert.equal(second.created, false);
+  assert.equal(second.device.id, "d4");
+  assert.equal(second.device.deviceName, "Tablet");
 });

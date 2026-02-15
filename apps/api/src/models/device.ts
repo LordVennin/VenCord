@@ -153,6 +153,37 @@ export class DeviceRepository {
     return device;
   }
 
+  createOrReturnActive(input: NewDeviceInput): { device: Device; created: boolean } {
+    const device = validateNewDeviceInput(input);
+
+    const insertResult = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO devices (id, user_id, installation_id, device_name, created_at, last_seen_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        device.id,
+        device.userId,
+        device.installationId,
+        device.deviceName,
+        device.createdAt.toISOString(),
+        device.lastSeenAt.toISOString(),
+        device.revokedAt ? device.revokedAt.toISOString() : null
+      );
+
+    if (insertResult.changes > 0) {
+      return { device, created: true };
+    }
+
+    const existingDevice = this.findActiveByUserIdAndInstallationId(device.userId, device.installationId);
+
+    if (!existingDevice) {
+      throw new Error("failed to resolve device after unique insert");
+    }
+
+    return { device: existingDevice, created: false };
+  }
+
   findLatestActiveByUserId(userId: string): Device | undefined {
     const row = this.db
       .prepare(
