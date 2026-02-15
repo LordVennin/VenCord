@@ -294,6 +294,7 @@
       const SHOW_PRIVATE_KEY_DEBUG_FLAG =
         typeof RUNTIME_ENV.showPrivateKeyDebug === "string" ? RUNTIME_ENV.showPrivateKeyDebug.toLowerCase() === "true" : false;
       const PRIVATE_KEY_DEBUG_ENABLED = NODE_ENV !== "production" && (NODE_ENV === "test" || SHOW_PRIVATE_KEY_DEBUG_FLAG);
+      const PRIVATE_KEY_EXPORT_DEBUG_ENABLED = NODE_ENV !== "production" && SHOW_PRIVATE_KEY_DEBUG_FLAG;
 
       function getRouteData() {
         const url = new URL(window.location.href);
@@ -908,12 +909,29 @@
         }
       }
 
-      function readStoredPrivateJwk(deviceId = readStoredDeviceId()) {
+      async function readStoredPrivateJwk(deviceId = readStoredDeviceId()) {
         if (typeof window === "undefined" || !deviceId || !PRIVATE_KEY_DEBUG_ENABLED) {
           return null;
         }
 
-        return "Private key is stored as a non-exportable CryptoKey in IndexedDB.";
+        await migrateLegacyDeviceKeyRecordIfNeeded(deviceId);
+
+        const keyRecord = await readIndexedDbDeviceKeyRecord(deviceId).catch(() => null);
+
+        if (!keyRecord || !(keyRecord.privateKey instanceof CryptoKey)) {
+          return null;
+        }
+
+        if (PRIVATE_KEY_EXPORT_DEBUG_ENABLED && keyRecord.privateKey.extractable) {
+          try {
+            const privateJwk = await crypto.subtle.exportKey("jwk", keyRecord.privateKey);
+            return JSON.stringify(privateJwk, null, 2);
+          } catch {
+            return "Private key exists locally (export blocked by browser).";
+          }
+        }
+
+        return "Private key exists locally (non-exportable).";
       }
 
       async function postDeviceKey(deviceId, payload) {
@@ -978,7 +996,7 @@
             publicExponent: new Uint8Array([1, 0, 1]),
             hash: "SHA-256",
           },
-          false,
+          PRIVATE_KEY_EXPORT_DEBUG_ENABLED,
           ["sign", "verify"]
         );
 
@@ -1843,6 +1861,7 @@
         const [devicesError, setDevicesError] = useState("");
         const [deviceActionBusyId, setDeviceActionBusyId] = useState("");
         const [showPrivateKeyDebug, setShowPrivateKeyDebug] = useState(false);
+        const [privateKeyDebugStatus, setPrivateKeyDebugStatus] = useState("");
 
         React.useEffect(() => {
           let isActive = true;
@@ -1897,6 +1916,31 @@
         React.useEffect(() => {
           setDeviceId(readStoredDeviceId());
         }, [route.pathname]);
+
+        React.useEffect(() => {
+          let isActive = true;
+
+          async function loadPrivateKeyDebugStatus() {
+            if (!showPrivateKeyDebug) {
+              if (isActive) {
+                setPrivateKeyDebugStatus("");
+              }
+              return;
+            }
+
+            const status = await readStoredPrivateJwk(deviceId);
+
+            if (isActive) {
+              setPrivateKeyDebugStatus(status || "");
+            }
+          }
+
+          loadPrivateKeyDebugStatus();
+
+          return () => {
+            isActive = false;
+          };
+        }, [showPrivateKeyDebug, deviceId]);
 
         React.useEffect(() => {
           let isActive = true;
@@ -1961,7 +2005,6 @@
         const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
         // Temporary test visibility override: always allow rendering this panel in local validation builds.
         const canShowPrivateKeyDebug = true;
-        const privateKeyForDebug = showPrivateKeyDebug ? readStoredPrivateJwk(deviceId) : null;
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -2102,8 +2145,8 @@
                       React.createElement("div", { className: "warning-box" }, "Temporary test view — remove before production."),
                       React.createElement(
                         "pre",
-                        { className: privateKeyForDebug ? "mono-value wrap-safe" : "muted" },
-                        privateKeyForDebug || "No private key found for this device."
+                        { className: privateKeyDebugStatus ? "mono-value wrap-safe" : "muted" },
+                        privateKeyDebugStatus || "No private key handle found for this device in IndexedDB."
                       )
                     )
                 ),
