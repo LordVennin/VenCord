@@ -1,10 +1,59 @@
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { readFile } from "node:fs/promises";
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 const host = process.env.WEB_HOST ?? process.env.HOST ?? "127.0.0.1";
 const port = Number(process.env.WEB_PORT ?? process.env.PORT ?? 3000);
 const apiBase = process.env.API_BASE_URL ?? "http://localhost:3001";
+
+type CookieSameSite = "Strict" | "Lax" | "None";
+
+type SessionCookieConfig = {
+  name: string;
+  path: string;
+  sameSite: CookieSameSite;
+  domain?: string;
+  secure: boolean;
+};
+
+function isTruthyEnv(value: string | undefined): boolean {
+  if (!value) {
+    return false;
+  }
+
+  const normalized = value.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
+}
+
+function getCookieSameSite(value: string | undefined): CookieSameSite {
+  if (!value) {
+    return "Strict";
+  }
+
+  const normalized = value.trim().toLowerCase();
+
+  if (normalized === "lax") {
+    return "Lax";
+  }
+
+  if (normalized === "none") {
+    return "None";
+  }
+
+  return "Strict";
+}
+
+function getSessionCookieConfig(isHttpsRequest: boolean): SessionCookieConfig {
+  const forceSecure = isTruthyEnv(process.env.COOKIE_SECURE);
+
+  return {
+    name: process.env.SESSION_COOKIE_NAME?.trim() || "session_token",
+    path: process.env.COOKIE_PATH?.trim() || "/",
+    sameSite: getCookieSameSite(process.env.COOKIE_SAME_SITE),
+    domain: process.env.COOKIE_DOMAIN?.trim() || undefined,
+    secure: forceSecure || isHttpsRequest,
+  };
+}
 
 const appRoutes = new Set(["/", "/register", "/login", "/app", "/device-setup"]);
 
@@ -82,9 +131,38 @@ function readSessionFromToken(token: string): SessionPayload | null {
   }
 }
 
-function buildSessionCookie(accessToken: string, expiresIn: number): string {
+function buildSessionCookie(accessToken: string, expiresIn: number, isHttpsRequest: boolean): string {
+  const config = getSessionCookieConfig(isHttpsRequest);
   const maxAge = Number.isFinite(expiresIn) && expiresIn > 0 ? Math.floor(expiresIn) : 3600;
-  return `session_token=${encodeURIComponent(accessToken)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}`;
+
+  const cookieParts = [
+    `${config.name}=${encodeURIComponent(accessToken)}`,
+    "HttpOnly",
+    `SameSite=${config.sameSite}`,
+    `Path=${config.path}`,
+    `Max-Age=${maxAge}`,
+  ];
+
+  if (config.domain) {
+    cookieParts.push(`Domain=${config.domain}`);
+  }
+
+  if (config.secure) {
+    cookieParts.push("Secure");
+  }
+
+  return cookieParts.join("; ");
+}
+
+function isHttpsRequest(req: IncomingMessage): boolean {
+  const forwardedProto = req.headers["x-forwarded-proto"];
+  const protocol = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
+
+  if (typeof protocol === "string" && protocol.toLowerCase().includes("https")) {
+    return true;
+  }
+
+  return isTruthyEnv(process.env.WEB_HTTPS) || isTruthyEnv(process.env.HTTPS);
 }
 
 const server = createServer(async (req, res) => {
@@ -186,7 +264,7 @@ const server = createServer(async (req, res) => {
 
       res.writeHead(200, {
         "Content-Type": "application/json",
-        "Set-Cookie": buildSessionCookie(accessToken, expiresIn),
+        "Set-Cookie": buildSessionCookie(accessToken, expiresIn, isHttpsRequest(req)),
       });
       res.end(JSON.stringify({ user }));
     } catch {
