@@ -133,6 +133,83 @@
         display: block;
         margin-bottom: 0.2rem;
       }
+
+      .section-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+
+      .count-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 999px;
+        background: #dbeafe;
+        color: #1d4ed8;
+        font-size: 0.8rem;
+        font-weight: 600;
+        padding: 0.2rem 0.55rem;
+        min-width: 1.5rem;
+      }
+
+      .device-card {
+        border: 1px solid #dbeafe;
+        border-radius: 10px;
+        padding: 0.9rem;
+        background: #eff6ff;
+      }
+
+      .device-card h2,
+      .devices-list h2 {
+        margin: 0;
+        font-size: 1rem;
+      }
+
+      .device-id {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+        font-size: 0.82rem;
+        word-break: break-all;
+      }
+
+      .timestamp {
+        font-size: 0.85rem;
+        color: #374151;
+      }
+
+      .devices-list-items {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+        display: grid;
+        gap: 0.6rem;
+      }
+
+      .devices-list-item {
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        padding: 0.7rem;
+        background: #fff;
+        display: grid;
+        gap: 0.35rem;
+      }
+
+      .device-name-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.6rem;
+      }
+
+      .current-chip {
+        border-radius: 999px;
+        padding: 0.15rem 0.5rem;
+        background: #dcfce7;
+        color: #166534;
+        font-size: 0.75rem;
+        font-weight: 600;
+      }
     </style>
   </head>
   <body>
@@ -415,6 +492,20 @@
         }
 
         return "";
+      }
+
+      function formatTimestamp(value) {
+        if (typeof value !== "string" || !value.trim()) {
+          return "Unavailable";
+        }
+
+        const date = new Date(value);
+
+        if (Number.isNaN(date.getTime())) {
+          return "Unavailable";
+        }
+
+        return date.toLocaleString();
       }
 
       function RegisterPage() {
@@ -884,6 +975,9 @@
         const [isLoading, setIsLoading] = useState(() => !route.state?.user);
         const [loadError, setLoadError] = useState("");
         const [deviceId, setDeviceId] = useState(() => readStoredDeviceId());
+        const [devices, setDevices] = useState([]);
+        const [devicesLoading, setDevicesLoading] = useState(true);
+        const [devicesError, setDevicesError] = useState("");
 
         React.useEffect(() => {
           let isActive = true;
@@ -939,6 +1033,63 @@
           setDeviceId(readStoredDeviceId());
         }, [route.pathname]);
 
+        React.useEffect(() => {
+          let isActive = true;
+
+          async function loadDevices() {
+            setDevicesLoading(true);
+            setDevicesError("");
+
+            try {
+              const installationId = getOrCreateInstallationId();
+              const response = await fetch(`/devices/mine?installationId=${encodeURIComponent(installationId)}`);
+
+              if (response.status === 401) {
+                navigate("/login");
+                return;
+              }
+
+              const payload = await response.json().catch(() => ({}));
+
+              if (!response.ok) {
+                if (isActive) {
+                  setDevices([]);
+                  setDevicesError(
+                    payload && typeof payload.message === "string"
+                      ? payload.message
+                      : "Unable to load registered devices right now."
+                  );
+                }
+                return;
+              }
+
+              if (!isActive) {
+                return;
+              }
+
+              const nextDevices = Array.isArray(payload?.devices) ? payload.devices : [];
+              setDevices(nextDevices);
+            } catch {
+              if (isActive) {
+                setDevices([]);
+                setDevicesError("Network error: unable to load registered devices.");
+              }
+            } finally {
+              if (isActive) {
+                setDevicesLoading(false);
+              }
+            }
+          }
+
+          loadDevices();
+
+          return () => {
+            isActive = false;
+          };
+        }, [route.pathname]);
+
+        const currentDevice = devices.find((entry) => entry && entry.isCurrentDevice) ?? null;
+
         return React.createElement(
           "main",
           null,
@@ -976,6 +1127,82 @@
                   { className: "account-row" },
                   React.createElement("strong", null, "Private key"),
                   React.createElement("span", { className: "muted" }, "not generated yet")
+                ),
+                React.createElement(
+                  "div",
+                  { className: "device-card" },
+                  React.createElement(
+                    "div",
+                    { className: "section-header" },
+                    React.createElement("h2", null, "Current device"),
+                    React.createElement("span", { className: "count-badge" }, currentDevice ? "1" : "0")
+                  ),
+                  devicesLoading && React.createElement("p", { className: "muted" }, "Loading current device..."),
+                  !devicesLoading && devicesError && React.createElement("div", { className: "error-box" }, devicesError),
+                  !devicesLoading && !devicesError && !currentDevice &&
+                    React.createElement(
+                      "p",
+                      { className: "muted" },
+                      "No current device match was returned for this installation."
+                    ),
+                  !devicesLoading &&
+                    !devicesError &&
+                    currentDevice &&
+                    React.createElement(
+                      React.Fragment,
+                      null,
+                      React.createElement("strong", null, currentDevice.deviceName || "Unnamed device"),
+                      React.createElement("div", { className: "device-id" }, currentDevice.deviceId || "Unknown device ID"),
+                      React.createElement(
+                        "div",
+                        { className: "timestamp" },
+                        `Registered: ${formatTimestamp(currentDevice.createdAt)}`
+                      ),
+                      React.createElement(
+                        "div",
+                        { className: "timestamp" },
+                        `Last seen: ${formatTimestamp(currentDevice.lastSeenAt)}`
+                      )
+                    )
+                ),
+                React.createElement(
+                  "div",
+                  { className: "devices-list" },
+                  React.createElement(
+                    "div",
+                    { className: "section-header" },
+                    React.createElement("h2", null, "All registered devices"),
+                    React.createElement("span", { className: "count-badge" }, String(devices.length))
+                  ),
+                  devicesLoading && React.createElement("p", { className: "muted" }, "Loading registered devices..."),
+                  !devicesLoading && devicesError && React.createElement("div", { className: "error-box" }, devicesError),
+                  !devicesLoading && !devicesError && devices.length === 0 &&
+                    React.createElement("p", { className: "muted" }, "No registered devices found."),
+                  !devicesLoading &&
+                    !devicesError &&
+                    devices.length > 0 &&
+                    React.createElement(
+                      "ul",
+                      { className: "devices-list-items" },
+                      devices.map((entry, index) =>
+                        React.createElement(
+                          "li",
+                          {
+                            key: typeof entry?.deviceId === "string" ? entry.deviceId : `${entry?.deviceName ?? "device"}-${index}`,
+                            className: "devices-list-item",
+                          },
+                          React.createElement(
+                            "div",
+                            { className: "device-name-row" },
+                            React.createElement("strong", null, entry?.deviceName || "Unnamed device"),
+                            entry?.isCurrentDevice && React.createElement("span", { className: "current-chip" }, "Current")
+                          ),
+                          React.createElement("div", { className: "device-id" }, entry?.deviceId || "Unknown device ID"),
+                          React.createElement("div", { className: "timestamp" }, `Registered: ${formatTimestamp(entry?.createdAt)}`),
+                          React.createElement("div", { className: "timestamp" }, `Last seen: ${formatTimestamp(entry?.lastSeenAt)}`)
+                        )
+                      )
+                    )
                 )
               )
           )
