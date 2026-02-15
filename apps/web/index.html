@@ -284,6 +284,9 @@
       const DEVICE_NAME_STORAGE_KEY = "device_name";
       const INSTALLATION_STORAGE_KEY = "installation_id";
       const DEVICE_KEYPAIR_STORAGE_PREFIX = "device_keypair_v1";
+      const DEVICE_KEYPAIR_DB_NAME = "auth_app_device_keys";
+      const DEVICE_KEYPAIR_DB_VERSION = 1;
+      const DEVICE_KEYPAIR_STORE_NAME = "device_identity_keys";
       const HANDSHAKE_SESSION_STORAGE_PREFIX = "handshake_session_v1";
       const HANDSHAKE_PAYLOAD_VERSION = 1;
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
@@ -356,7 +359,77 @@
         return `${HANDSHAKE_SESSION_STORAGE_PREFIX}:${conversationId}:${localDeviceId}:${remoteDeviceId}`;
       }
 
-      function readStoredDeviceKeyRecord(deviceId = readStoredDeviceId()) {
+      function openDeviceKeyDatabase() {
+        return new Promise((resolve, reject) => {
+          const request = window.indexedDB.open(DEVICE_KEYPAIR_DB_NAME, DEVICE_KEYPAIR_DB_VERSION);
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to open IndexedDB for device keys."));
+          request.onupgradeneeded = () => {
+            const db = request.result;
+
+            if (!db.objectStoreNames.contains(DEVICE_KEYPAIR_STORE_NAME)) {
+              db.createObjectStore(DEVICE_KEYPAIR_STORE_NAME, { keyPath: "deviceId" });
+            }
+          };
+          request.onsuccess = () => resolve(request.result);
+        });
+      }
+
+      async function readIndexedDbDeviceKeyRecord(deviceId) {
+        const db = await openDeviceKeyDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(DEVICE_KEYPAIR_STORE_NAME, "readonly");
+          const store = transaction.objectStore(DEVICE_KEYPAIR_STORE_NAME);
+          const request = store.get(deviceId);
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to read device key from IndexedDB."));
+          request.onsuccess = () => {
+            const result = request.result;
+            resolve(result && typeof result === "object" ? result : null);
+          };
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
+      async function writeIndexedDbDeviceKeyRecord(deviceRecord) {
+        const db = await openDeviceKeyDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(DEVICE_KEYPAIR_STORE_NAME, "readwrite");
+          const store = transaction.objectStore(DEVICE_KEYPAIR_STORE_NAME);
+          const request = store.put(deviceRecord);
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to persist device key in IndexedDB."));
+          request.onsuccess = () => resolve();
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
+      async function deleteIndexedDbDeviceKeyRecord(deviceId) {
+        const db = await openDeviceKeyDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(DEVICE_KEYPAIR_STORE_NAME, "readwrite");
+          const store = transaction.objectStore(DEVICE_KEYPAIR_STORE_NAME);
+          const request = store.delete(deviceId);
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to delete device key in IndexedDB."));
+          request.onsuccess = () => resolve();
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
+      function readLegacyDeviceKeyRecord(deviceId = readStoredDeviceId()) {
         if (typeof window === "undefined" || !deviceId) {
           return null;
         }
@@ -379,6 +452,99 @@
           }
 
           return parsed;
+        } catch {
+          return null;
+        }
+      }
+
+      async function migrateLegacyDeviceKeyRecordIfNeeded(deviceId = readStoredDeviceId()) {
+        if (typeof window === "undefined" || !deviceId) {
+          return;
+        }
+
+        const legacyRecord = readLegacyDeviceKeyRecord(deviceId);
+
+        if (!legacyRecord) {
+          return;
+        }
+
+        try {
+          const [privateKey, publicKey] = await Promise.all([
+            crypto.subtle.importKey(
+              "jwk",
+              legacyRecord.privateJwk,
+              {
+                name: "RSA-PSS",
+                hash: "SHA-256",
+              },
+              false,
+              ["sign"]
+            ),
+            crypto.subtle.importKey(
+              "jwk",
+              legacyRecord.publicJwk,
+              {
+                name: "RSA-PSS",
+                hash: "SHA-256",
+              },
+              true,
+              ["verify"]
+            ),
+          ]);
+
+          await writeIndexedDbDeviceKeyRecord({
+            deviceId,
+            privateKey,
+            publicKey,
+            algorithm: legacyRecord.algorithm,
+            fingerprint: legacyRecord.fingerprint,
+            updatedAt: legacyRecord.updatedAt,
+          });
+
+          window.localStorage.setItem(
+            getDeviceKeyStorageKey(deviceId),
+            JSON.stringify({
+              deviceId,
+              algorithm: legacyRecord.algorithm,
+              fingerprint: legacyRecord.fingerprint,
+              updatedAt: legacyRecord.updatedAt,
+            })
+          );
+        } catch {
+          return;
+        }
+      }
+
+      async function readStoredDeviceKeyRecord(deviceId = readStoredDeviceId()) {
+        await migrateLegacyDeviceKeyRecordIfNeeded(deviceId);
+
+        if (typeof window === "undefined" || !deviceId) {
+          return null;
+        }
+
+        const metadata = readStoredDeviceKeyMetadata(deviceId);
+
+        if (!metadata || !metadata.present) {
+          return null;
+        }
+
+        try {
+          const keyRecord = await readIndexedDbDeviceKeyRecord(deviceId);
+
+          if (!keyRecord || !(keyRecord.privateKey instanceof CryptoKey) || !(keyRecord.publicKey instanceof CryptoKey)) {
+            return null;
+          }
+
+          const publicJwk = await crypto.subtle.exportKey("jwk", keyRecord.publicKey);
+
+          return {
+            deviceId,
+            algorithm: metadata.algorithm,
+            fingerprint: metadata.fingerprint,
+            updatedAt: metadata.updatedAt,
+            publicJwk,
+            privateKey: keyRecord.privateKey,
+          };
         } catch {
           return null;
         }
@@ -426,16 +592,11 @@
       }
 
       async function importDeviceIdentityPrivateKey(deviceRecord) {
-        return crypto.subtle.importKey(
-          "jwk",
-          deviceRecord.privateJwk,
-          {
-            name: "RSA-PSS",
-            hash: "SHA-256",
-          },
-          false,
-          ["sign"]
-        );
+        if (!deviceRecord || !(deviceRecord.privateKey instanceof CryptoKey)) {
+          throw new Error("Missing local signing key.");
+        }
+
+        return deviceRecord.privateKey;
       }
 
       async function importDeviceIdentityPublicKey(publicJwk) {
@@ -489,7 +650,7 @@
       }
 
       async function createHandshakeInitPayload(conversationId, localDeviceId, remoteDeviceId, remoteIdentityPublicJwk) {
-        const localDeviceRecord = readStoredDeviceKeyRecord(localDeviceId);
+        const localDeviceRecord = await readStoredDeviceKeyRecord(localDeviceId);
 
         if (!localDeviceRecord) {
           throw new Error("Missing local long-term device key material.");
@@ -550,7 +711,7 @@
           throw new Error("Unsupported handshake payload version.");
         }
 
-        const localDeviceRecord = readStoredDeviceKeyRecord(localDeviceId);
+        const localDeviceRecord = await readStoredDeviceKeyRecord(localDeviceId);
 
         if (!localDeviceRecord) {
           throw new Error("Missing local long-term device key material.");
@@ -697,7 +858,7 @@
           []
         );
         const sharedSecret = await crypto.subtle.deriveBits({ name: "ECDH", public: remoteAgreementPublicKey }, localAgreementPrivateKey, 256);
-        const localDeviceRecord = readStoredDeviceKeyRecord(localDeviceId);
+        const localDeviceRecord = await readStoredDeviceKeyRecord(localDeviceId);
 
         if (!localDeviceRecord) {
           throw new Error("Missing local long-term device key material.");
@@ -748,31 +909,11 @@
       }
 
       function readStoredPrivateJwk(deviceId = readStoredDeviceId()) {
-        if (typeof window === "undefined" || !deviceId) {
+        if (typeof window === "undefined" || !deviceId || !PRIVATE_KEY_DEBUG_ENABLED) {
           return null;
         }
 
-        try {
-          const raw = window.localStorage.getItem(getDeviceKeyStorageKey(deviceId));
-
-          if (!raw) {
-            return null;
-          }
-
-          const parsed = JSON.parse(raw);
-
-          if (!parsed || typeof parsed !== "object") {
-            return null;
-          }
-
-          if (!parsed.privateJwk || typeof parsed.privateJwk !== "object") {
-            return null;
-          }
-
-          return JSON.stringify(parsed.privateJwk, null, 2);
-        } catch {
-          return null;
-        }
+        return "Private key is stored as a non-exportable CryptoKey in IndexedDB.";
       }
 
       async function postDeviceKey(deviceId, payload) {
@@ -809,13 +950,25 @@
           return { status: "error", message: "WebCrypto is unavailable in this browser." };
         }
 
+        if (!window.indexedDB) {
+          return { status: "error", message: "IndexedDB is unavailable in this browser." };
+        }
+
+        await migrateLegacyDeviceKeyRecordIfNeeded(deviceId);
+
         const storageKey = getDeviceKeyStorageKey(deviceId);
 
         if (!rotate) {
           const existing = readStoredDeviceKeyMetadata(deviceId);
-          if (existing && existing.present) {
+          const keyRecord = await readIndexedDbDeviceKeyRecord(deviceId).catch(() => null);
+
+          if (existing && existing.present && keyRecord && keyRecord.privateKey instanceof CryptoKey && keyRecord.publicKey instanceof CryptoKey) {
             return { status: "ok", keyStatus: existing, generated: false };
           }
+        }
+
+        if (rotate) {
+          await deleteIndexedDbDeviceKeyRecord(deviceId).catch(() => undefined);
         }
 
         const keyPair = await crypto.subtle.generateKey(
@@ -825,7 +978,7 @@
             publicExponent: new Uint8Array([1, 0, 1]),
             hash: "SHA-256",
           },
-          true,
+          false,
           ["sign", "verify"]
         );
 
@@ -839,19 +992,24 @@
           publicKeyFormat: "spki/base64",
         };
 
-        const publicJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
-        const privateJwk = await crypto.subtle.exportKey("jwk", keyPair.privateKey);
         const nowIso = new Date().toISOString();
 
         try {
+          await writeIndexedDbDeviceKeyRecord({
+            deviceId,
+            privateKey: keyPair.privateKey,
+            publicKey: keyPair.publicKey,
+            algorithm,
+            fingerprint,
+            updatedAt: nowIso,
+          });
+
           window.localStorage.setItem(
             storageKey,
             JSON.stringify({
               deviceId,
               algorithm,
               fingerprint,
-              publicJwk,
-              privateJwk,
               updatedAt: nowIso,
             })
           );
@@ -973,6 +1131,12 @@
         }
 
         try {
+          const currentDeviceId = readStoredDeviceId();
+
+          if (currentDeviceId) {
+            deleteIndexedDbDeviceKeyRecord(currentDeviceId).catch(() => undefined);
+          }
+
           window.localStorage.removeItem(DEVICE_STORAGE_KEY);
           window.localStorage.removeItem(DEVICE_BINDING_STORAGE_KEY);
         } catch {
