@@ -2,7 +2,8 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-const port = Number(process.env.PORT ?? 3000);
+const host = process.env.WEB_HOST ?? process.env.HOST ?? "127.0.0.1";
+const port = Number(process.env.WEB_PORT ?? process.env.PORT ?? 3000);
 const apiBase = process.env.API_BASE_URL ?? "http://localhost:3001";
 
 const appRoutes = new Set(["/", "/register", "/login", "/app", "/device-setup"]);
@@ -497,6 +498,6 @@ const server = createServer(async (req, res) => {
   res.end("Not Found");
 });
 
-server.listen(port, () => {
-  console.log(`Web app listening on http://localhost:${port}`);
+server.listen(port, host, () => {
+  console.log(`Web app listening on http://${host}:${port}`);
 });
