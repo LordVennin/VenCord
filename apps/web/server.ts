@@ -352,6 +352,93 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+
+  if ((req.method === "PATCH" || req.method === "DELETE") && req.url) {
+    const devicePathMatch = new URL(req.url, `http://localhost:${port}`).pathname.match(/^\/devices\/([^/]+)$/);
+
+    if (devicePathMatch) {
+      const cookies = parseCookies(req.headers.cookie);
+      const token = cookies.session_token;
+
+      if (!token) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "UNAUTHORIZED" }));
+        return;
+      }
+
+      try {
+        const requestBody =
+          req.method === "PATCH"
+            ? await new Promise<string>((resolve, reject) => {
+                let body = "";
+
+                req.on("data", (chunk) => {
+                  body += chunk;
+                  if (body.length > 1_000_000) {
+                    reject(new Error("request body too large"));
+                  }
+                });
+
+                req.on("end", () => resolve(body));
+                req.on("error", reject);
+              })
+            : undefined;
+
+        const response = await fetch(`${apiBase}${req.url}`, {
+          method: req.method,
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: requestBody,
+        });
+
+        const body = await response.text();
+        res.writeHead(response.status, { "Content-Type": "application/json" });
+        res.end(body);
+      } catch {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "upstream_error", message: "failed to update device" }));
+      }
+
+      return;
+    }
+  }
+
+  if (req.method === "POST" && req.url) {
+    const deviceRevokeMatch = new URL(req.url, `http://localhost:${port}`).pathname.match(/^\/devices\/([^/]+)\/revoke$/);
+
+    if (deviceRevokeMatch) {
+      const cookies = parseCookies(req.headers.cookie);
+      const token = cookies.session_token;
+
+      if (!token) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "UNAUTHORIZED" }));
+        return;
+      }
+
+      try {
+        const response = await fetch(`${apiBase}${req.url}`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+
+        const body = await response.text();
+        res.writeHead(response.status, { "Content-Type": "application/json" });
+        res.end(body);
+      } catch {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "upstream_error", message: "failed to revoke device" }));
+      }
+
+      return;
+    }
+  }
+
+
   res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
   res.end("Not Found");
 });

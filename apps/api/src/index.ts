@@ -51,6 +51,10 @@ type DeviceRegisterRequestBody = {
   installationId?: unknown;
 };
 
+type DeviceRenameRequestBody = {
+  deviceName?: unknown;
+};
+
 type RequestAuditFields = {
   userId: string;
   deviceId: string | null;
@@ -209,7 +213,7 @@ function getDeviceIdFromHeader(req: IncomingMessage): string | null {
 }
 
 function logRouteEvent(
-  route: "/auth/login" | "/devices/register" | "/devices/mine",
+  route: "/auth/login" | "/devices/register" | "/devices/mine" | "/devices/:id" | "/devices/:id/revoke",
   outcome: RouteOutcome,
   req: IncomingMessage,
   context: { userId: string; installationId: string | null; deviceId: string | null },
@@ -283,6 +287,20 @@ function validateDeviceRegisterPayload(body: unknown): { deviceName: string; ins
   }
 
   return { deviceName, installationId: installationId.trim() };
+}
+
+function validateDeviceRenamePayload(body: unknown): { deviceName: string } {
+  if (!body || typeof body !== "object") {
+    throw new DeviceInputValidationError("body", "request body must be an object");
+  }
+
+  const { deviceName } = body as DeviceRenameRequestBody;
+
+  if (typeof deviceName !== "string") {
+    throw new DeviceInputValidationError("deviceName", "deviceName is required and must be a string");
+  }
+
+  return { deviceName };
 }
 
 function serializeDevice(device: {
@@ -600,6 +618,101 @@ const server = createServer(async (req, res) => {
     });
     return;
   }
+  if (req.method === "PATCH") {
+    const deviceRenameMatch = requestUrl.pathname.match(/^\/devices\/([^/]+)$/);
+
+    if (deviceRenameMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      try {
+        const body = await parseJsonBody(req);
+        const { deviceName } = validateDeviceRenamePayload(body);
+        const renamedDevice = deviceRepository.renameActiveByIdAndUserId(deviceRenameMatch[1] ?? "", session.userId, deviceName);
+
+        if (!renamedDevice) {
+          sendJson(res, 404, { code: "DEVICE_NOT_FOUND", message: "Device not found." });
+          return;
+        }
+
+        logRouteEvent("/devices/:id", "success", req, {
+          userId: session.userId,
+          deviceId: renamedDevice.id,
+          installationId: renamedDevice.installationId,
+        });
+
+        sendJson(res, 200, {
+          ...serializeDevice(renamedDevice),
+          renamed: true,
+        });
+        return;
+      } catch (error) {
+        if (error instanceof DeviceInputValidationError) {
+          logRouteEvent("/devices/:id", "invalid_input", req, {
+            userId: session.userId,
+            deviceId: deviceRenameMatch[1] ?? null,
+            installationId: null,
+          });
+          sendValidationError(res, [{ field: error.field, message: error.message }]);
+          return;
+        }
+
+        if (error instanceof BadRequestError) {
+          logRouteEvent("/devices/:id", "invalid_input", req, {
+            userId: session.userId,
+            deviceId: deviceRenameMatch[1] ?? null,
+            installationId: null,
+          });
+          sendValidationError(res, [{ field: "body", message: error.message }]);
+          return;
+        }
+
+        console.error("Unexpected error during device rename", error);
+        logRouteEvent("/devices/:id", "internal_error", req, {
+          userId: session.userId,
+          deviceId: deviceRenameMatch[1] ?? null,
+          installationId: null,
+        });
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+        return;
+      }
+    }
+  }
+
+  if (req.method === "POST" || req.method === "DELETE") {
+    const revokeMatch = req.method === "POST" ? requestUrl.pathname.match(/^\/devices\/([^/]+)\/revoke$/) : requestUrl.pathname.match(/^\/devices\/([^/]+)$/);
+
+    if (revokeMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const revokedDevice = deviceRepository.revokeByIdAndUserId(revokeMatch[1] ?? "", session.userId);
+
+      if (!revokedDevice) {
+        sendJson(res, 404, { code: "DEVICE_NOT_FOUND", message: "Device not found." });
+        return;
+      }
+
+      logRouteEvent("/devices/:id/revoke", "success", req, {
+        userId: session.userId,
+        deviceId: revokedDevice.id,
+        installationId: revokedDevice.installationId,
+      });
+
+      sendJson(res, 200, {
+        ...serializeDevice(revokedDevice),
+        revoked: true,
+      });
+      return;
+    }
+  }
+
 
   sendJson(res, 404, { error: "Not Found" });
 });
