@@ -1442,6 +1442,29 @@
         };
       }
 
+
+      async function ensureKnownDeviceKeyMaterial(status) {
+        if (!status || status.status !== "ok" || !status.isKnown) {
+          return status;
+        }
+
+        const resolvedDeviceId =
+          status.deviceId && typeof status.deviceId === "string" && status.deviceId.trim()
+            ? status.deviceId.trim()
+            : readStoredDeviceId();
+
+        if (!resolvedDeviceId) {
+          return { status: "error", message: "Known device is missing a device id for local key setup." };
+        }
+
+        const keyResult = await ensureDeviceKeyMaterial(resolvedDeviceId);
+
+        if (keyResult.status !== "ok") {
+          return keyResult;
+        }
+
+        return status;
+      }
       async function renameDevice(deviceId, deviceName) {
         const response = await fetch(`/devices/${encodeURIComponent(deviceId)}`, {
           method: "PATCH",
@@ -1823,6 +1846,21 @@
 
             if (!status.isKnown) {
               navigate("/device-setup");
+              return;
+            }
+
+            const keyStatus = await ensureKnownDeviceKeyMaterial(status);
+
+            if (keyStatus.status === "unauthorized") {
+              navigate("/login");
+              return;
+            }
+
+            if (keyStatus.status === "error") {
+              navigate("/device-setup", {
+                message: keyStatus.message || "Unable to restore local device key material.",
+                retryRequired: true,
+              });
               return;
             }
 
@@ -2548,6 +2586,23 @@
             }
 
             if (status.isKnown) {
+              const keyStatus = await ensureKnownDeviceKeyMaterial(status);
+
+              if (keyStatus.status === "unauthorized") {
+                setGateStatus("blocked");
+                navigate("/login");
+                return;
+              }
+
+              if (keyStatus.status === "error") {
+                setGateStatus("blocked");
+                navigate("/device-setup", {
+                  message: keyStatus.message || "Unable to restore local device key material.",
+                  retryRequired: true,
+                });
+                return;
+              }
+
               if (status.deviceId) {
                 saveStoredDeviceId(status.deviceId);
               }
