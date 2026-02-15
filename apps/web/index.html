@@ -251,10 +251,29 @@
       .danger-button {
         background: #dc2626;
       }
+
+      .warning-box {
+        border: 1px solid #f59e0b;
+        background: #fffbeb;
+        color: #92400e;
+        border-radius: 8px;
+        padding: 0.7rem;
+        font-size: 0.9rem;
+      }
+
+      .inline-button {
+        width: fit-content;
+      }
     </style>
   </head>
   <body>
     <div id="root"></div>
+    <script>
+      window.__APP_RUNTIME_ENV__ = {
+        nodeEnv: "__NODE_ENV__",
+        showPrivateKeyDebug: "__SHOW_PRIVATE_KEY_DEBUG__",
+      };
+    </script>
     <script type="module">
       import React, { useMemo, useState } from "https://esm.sh/react@18.3.1";
       import { createRoot } from "https://esm.sh/react-dom@18.3.1/client";
@@ -265,6 +284,11 @@
       const DEVICE_NAME_STORAGE_KEY = "device_name";
       const INSTALLATION_STORAGE_KEY = "installation_id";
       const DEVICE_KEYPAIR_STORAGE_PREFIX = "device_keypair_v1";
+      const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
+      const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
+      const SHOW_PRIVATE_KEY_DEBUG_FLAG =
+        typeof RUNTIME_ENV.showPrivateKeyDebug === "string" ? RUNTIME_ENV.showPrivateKeyDebug.toLowerCase() === "true" : false;
+      const PRIVATE_KEY_DEBUG_ENABLED = NODE_ENV !== "production" && (NODE_ENV === "test" || SHOW_PRIVATE_KEY_DEBUG_FLAG);
 
       function getRouteData() {
         const url = new URL(window.location.href);
@@ -339,6 +363,34 @@
             fingerprint: typeof parsed.fingerprint === "string" ? parsed.fingerprint : null,
             updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
           };
+        } catch {
+          return null;
+        }
+      }
+
+      function readStoredPrivateJwk(deviceId = readStoredDeviceId()) {
+        if (!PRIVATE_KEY_DEBUG_ENABLED || typeof window === "undefined" || !deviceId) {
+          return null;
+        }
+
+        try {
+          const raw = window.localStorage.getItem(getDeviceKeyStorageKey(deviceId));
+
+          if (!raw) {
+            return null;
+          }
+
+          const parsed = JSON.parse(raw);
+
+          if (!parsed || typeof parsed !== "object") {
+            return null;
+          }
+
+          if (!parsed.privateJwk || typeof parsed.privateJwk !== "object") {
+            return null;
+          }
+
+          return JSON.stringify(parsed.privateJwk, null, 2);
         } catch {
           return null;
         }
@@ -1247,6 +1299,7 @@
         const [devicesLoading, setDevicesLoading] = useState(true);
         const [devicesError, setDevicesError] = useState("");
         const [deviceActionBusyId, setDeviceActionBusyId] = useState("");
+        const [showPrivateKeyDebug, setShowPrivateKeyDebug] = useState(false);
 
         React.useEffect(() => {
           let isActive = true;
@@ -1363,6 +1416,8 @@
         const localKeyStatus = readStoredDeviceKeyMetadata(deviceId);
         const keyStatus = localKeyStatus || currentDevice?.keyStatus || { present: false, algorithm: null, fingerprint: null, updatedAt: null };
         const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
+        const canShowPrivateKeyDebug = PRIVATE_KEY_DEBUG_ENABLED;
+        const privateKeyForDebug = canShowPrivateKeyDebug && showPrivateKeyDebug ? readStoredPrivateJwk(deviceId) : null;
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -1480,7 +1535,33 @@
                   "div",
                   { className: "account-row" },
                   React.createElement("strong", null, "Private key material"),
-                  React.createElement("span", { className: "muted" }, "Stored locally only; hidden by default")
+                  React.createElement(
+                    "button",
+                    {
+                      type: "button",
+                      className: "secondary-button inline-button",
+                      onClick: () => setShowPrivateKeyDebug((current) => !current),
+                      disabled: !canShowPrivateKeyDebug,
+                    },
+                    showPrivateKeyDebug ? "Hide private key (debug)" : "Show private key (debug)"
+                  ),
+                  !canShowPrivateKeyDebug &&
+                    React.createElement("span", { className: "muted" }, "Debug key view is disabled outside non-production debug mode."),
+                  canShowPrivateKeyDebug &&
+                    !showPrivateKeyDebug &&
+                    React.createElement("span", { className: "muted" }, "Stored locally only; hidden by default"),
+                  canShowPrivateKeyDebug &&
+                    showPrivateKeyDebug &&
+                    React.createElement(
+                      React.Fragment,
+                      null,
+                      React.createElement("div", { className: "warning-box" }, "Debug only — remove before production."),
+                      React.createElement(
+                        "pre",
+                        { className: privateKeyForDebug ? "mono-value wrap-safe" : "muted" },
+                        privateKeyForDebug || "No private key found for this device."
+                      )
+                    )
                 ),
                 React.createElement(
                   "div",
