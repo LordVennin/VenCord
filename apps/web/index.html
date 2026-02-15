@@ -606,19 +606,28 @@
 
             setValues((current) => ({ ...current, password: "" }));
 
-            const handshake = await registerCurrentDevice();
+            const status = await fetchCurrentDeviceStatus();
 
-            if (handshake.status === "unauthorized") {
+            if (status.status === "unauthorized") {
               navigate("/login");
               return;
             }
 
-            if (handshake.status === "error") {
-              navigate("/device-setup", { message: handshake.message, retryRequired: true });
+            if (status.status === "error") {
+              navigate("/device-setup", { message: status.message, retryRequired: true });
               return;
             }
 
-            navigate("/app", { deviceId: handshake.deviceId });
+            if (!status.isKnown) {
+              navigate("/device-setup");
+              return;
+            }
+
+            if (status.deviceId) {
+              saveStoredDeviceId(status.deviceId);
+            }
+
+            navigate("/app");
           } catch {
             setServerError("Network error: unable to reach the server. Please try again.");
           } finally {
