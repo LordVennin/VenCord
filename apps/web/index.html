@@ -1010,6 +1010,10 @@
           return null;
         }
 
+        if (!PRIVATE_KEY_DEBUG_ENABLED) {
+          return "Debug key view is disabled for this build.";
+        }
+
         if (recordKey) {
           logDeviceKeyStorageDiagnostic("debug lookup", resolvedDeviceId, recordKey);
         }
