@@ -992,20 +992,28 @@
 
         const keyRecord = await readIndexedDbDeviceKeyRecord(resolvedDeviceId).catch(() => null);
 
-        if (!keyRecord || !(keyRecord.privateKey instanceof CryptoKey)) {
-          return null;
+        const privateKeyHandle = keyRecord && typeof keyRecord === "object" ? keyRecord.privateKey : null;
+        const hasPrivateKeyHandle =
+          privateKeyHandle instanceof CryptoKey ||
+          (privateKeyHandle &&
+            typeof privateKeyHandle === "object" &&
+            privateKeyHandle.constructor &&
+            privateKeyHandle.constructor.name === "CryptoKey");
+
+        if (!hasPrivateKeyHandle) {
+          return "No private key handle found for this device in IndexedDB.";
         }
 
-        if (PRIVATE_KEY_EXPORT_DEBUG_ENABLED && keyRecord.privateKey.extractable) {
+        if (PRIVATE_KEY_EXPORT_DEBUG_ENABLED && privateKeyHandle.extractable && privateKeyHandle instanceof CryptoKey) {
           try {
-            const privateJwk = await crypto.subtle.exportKey("jwk", keyRecord.privateKey);
+            const privateJwk = await crypto.subtle.exportKey("jwk", privateKeyHandle);
             return JSON.stringify(privateJwk, null, 2);
           } catch {
-            return "Private key exists locally (export blocked by browser).";
+            return "Private key handle present in IndexedDB (export blocked by browser).";
           }
         }
 
-        return "Private key exists locally (non-exportable).";
+        return "Private key handle present in IndexedDB";
       }
 
       async function postDeviceKey(deviceId, payload) {
@@ -2235,7 +2243,7 @@
                       React.createElement(
                         "pre",
                         { className: privateKeyDebugStatus ? "mono-value wrap-safe" : "muted" },
-                        privateKeyDebugStatus || "No private key handle found for this device in IndexedDB."
+                        privateKeyDebugStatus
                       )
                     )
                 ),
