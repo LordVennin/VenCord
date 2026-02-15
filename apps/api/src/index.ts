@@ -506,39 +506,22 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    const installationId = requestUrl.searchParams.get("installationId")?.trim();
+    const activeDevices = deviceRepository.listActiveByUserId(session.userId);
+    const currentInstallationId = requestUrl.searchParams.get("installationId")?.trim();
 
-    if (!installationId) {
-      sendJson(res, 400, { code: "VALIDATION_ERROR", message: "installationId query param is required" });
-      return;
-    }
-
-    const deviceContext = resolveDeviceContext(req, session.userId, installationId);
-
-    if ("error" in deviceContext) {
-      sendJson(res, deviceContext.error.status, {
-        code: deviceContext.error.code,
-        message: deviceContext.error.message,
-        forceReregister: deviceContext.error.code === "DEVICE_CONTEXT_MISMATCH",
-      });
-      return;
-    }
-
-    const device = deviceRepository.findActiveByIdAndUserId(deviceContext.deviceId, session.userId);
+    const devices = activeDevices.map((device) => ({
+      deviceId: device.id,
+      deviceName: device.deviceName,
+      createdAt: device.createdAt.toISOString(),
+      lastSeenAt: device.lastSeenAt.toISOString(),
+      ...(currentInstallationId ? { isCurrentDevice: device.installationId === currentInstallationId } : {}),
+    }));
 
     sendJson(res, 200, {
-      known: Boolean(device),
-      device: device
-        ? {
-            id: device.id,
-            userId: device.userId,
-            deviceName: device.deviceName,
-            createdAt: device.createdAt.toISOString(),
-            lastSeenAt: device.lastSeenAt.toISOString(),
-            revokedAt: device.revokedAt ? device.revokedAt.toISOString() : null,
-          }
-        : null,
-      deviceId: device?.id ?? null,
+      devices,
+      count: devices.length,
+      empty: devices.length === 0,
+      message: devices.length === 0 ? "No active devices found for this user." : undefined,
     });
     return;
   }
