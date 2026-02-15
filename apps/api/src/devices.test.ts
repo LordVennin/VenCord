@@ -232,77 +232,58 @@ test("POST /devices/register enforces installationId idempotency and login remai
     device: null,
     deviceId: null,
   });
-  const beforeTouchMineMissingHeaderResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
+  const mineResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
-  assert.equal(beforeTouchMineMissingHeaderResponse.status, 400);
-  assert.deepEqual(await beforeTouchMineMissingHeaderResponse.json(), {
-    code: "DEVICE_ID_REQUIRED",
-    message: "x-device-id header is required for device-scoped endpoints",
-    forceReregister: false,
-  });
 
-  const beforeTouchMineResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "x-device-id": createdBody.deviceId,
-    },
-  });
-  assert.equal(beforeTouchMineResponse.status, 200);
-  const beforeTouchMineBody = (await beforeTouchMineResponse.json()) as {
-    device: { lastSeenAt: string } | null;
+  assert.equal(mineResponse.status, 200);
+  const mineBody = (await mineResponse.json()) as {
+    devices: Array<{
+      deviceId: string;
+      deviceName: string;
+      createdAt: string;
+      lastSeenAt: string;
+      isCurrentDevice: boolean;
+    }>;
+    count: number;
+    empty: boolean;
+    message?: string;
   };
-  assert.ok(beforeTouchMineBody.device);
 
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(mineBody.empty, false);
+  assert.equal(mineBody.count, 2);
+  assert.equal(mineBody.devices.length, 2);
+  assert.equal(mineBody.devices[0]?.deviceId, secondInstallationBody.deviceId);
+  assert.equal(mineBody.devices[0]?.isCurrentDevice, false);
+  assert.equal(mineBody.devices[1]?.deviceId, createdBody.deviceId);
+  assert.equal(mineBody.devices[1]?.isCurrentDevice, true);
+  assert.equal(typeof mineBody.devices[0]?.createdAt, "string");
+  assert.equal(typeof mineBody.devices[0]?.lastSeenAt, "string");
 
-
-  const missingDeviceHeaderLoginResponse = await fetch(`${API_BASE}/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      username: "device_user",
-      password: "supersecret",
-      installationId,
-    }),
+  const mineWithoutInstallationResponse = await fetch(`${API_BASE}/devices/mine`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
   });
 
-  assert.equal(missingDeviceHeaderLoginResponse.status, 200);
-
-  const afterTouchMineResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "x-device-id": createdBody.deviceId,
-    },
-  });
-  assert.equal(afterTouchMineResponse.status, 200);
-  const afterTouchMineBody = (await afterTouchMineResponse.json()) as {
-    device: { lastSeenAt: string } | null;
+  assert.equal(mineWithoutInstallationResponse.status, 200);
+  const mineWithoutInstallationBody = (await mineWithoutInstallationResponse.json()) as {
+    devices: Array<{ deviceId: string; isCurrentDevice?: boolean }>;
+    count: number;
+    empty: boolean;
   };
-  assert.ok(afterTouchMineBody.device);
+  assert.equal(mineWithoutInstallationBody.count, 2);
+  assert.equal(mineWithoutInstallationBody.empty, false);
+  assert.equal(mineWithoutInstallationBody.devices.length, 2);
+  assert.equal(Object.hasOwn(mineWithoutInstallationBody.devices[0] ?? {}, "isCurrentDevice"), false);
 
-  assert.equal(afterTouchMineBody.device.lastSeenAt, beforeTouchMineBody.device.lastSeenAt);
-
-  const mineWrongOwnerResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
-    headers: {
-      Authorization: `Bearer ${secondUserToken}`,
-      "x-device-id": createdBody.deviceId,
-    },
+  const secondUserMineResponse = await fetch(`${API_BASE}/devices/mine`, {
+    headers: { Authorization: `Bearer ${secondUserToken}` },
   });
 
-  assert.equal(mineWrongOwnerResponse.status, 403);
-
-  const mineMismatchedInstallationResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent("different-installation")}`, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "x-device-id": createdBody.deviceId,
-    },
-  });
-
-  assert.equal(mineMismatchedInstallationResponse.status, 409);
-  assert.deepEqual(await mineMismatchedInstallationResponse.json(), {
-    code: "DEVICE_CONTEXT_MISMATCH",
-    message: "installationId does not match the registered device context; re-register this device",
-    forceReregister: true,
+  assert.equal(secondUserMineResponse.status, 200);
+  assert.deepEqual(await secondUserMineResponse.json(), {
+    devices: [],
+    count: 0,
+    empty: true,
+    message: "No active devices found for this user.",
   });
 });

@@ -189,7 +189,7 @@ export class DeviceRepository {
       .prepare(
         `SELECT * FROM devices
          WHERE user_id = ? AND revoked_at IS NULL
-         ORDER BY datetime(last_seen_at) DESC
+         ORDER BY last_seen_at DESC, created_at DESC, id DESC
          LIMIT 1`
       )
       .get(userId.trim()) as DeviceRow | undefined;
@@ -219,6 +219,18 @@ export class DeviceRepository {
       .get(deviceId.trim(), userId.trim()) as DeviceRow | undefined;
 
     return row ? mapDeviceRow(row) : undefined;
+  }
+
+  listActiveByUserId(userId: string): Device[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM devices
+         WHERE user_id = ? AND revoked_at IS NULL
+         ORDER BY last_seen_at DESC, created_at DESC, id DESC`
+      )
+      .all(userId.trim()) as DeviceRow[];
+
+    return rows.map(mapDeviceRow);
   }
 
   touchLastSeen(deviceId: string, when = new Date()): void {
