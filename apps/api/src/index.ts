@@ -506,15 +506,31 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+    if (!installationId) {
+      sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+      return;
+    }
+
+    const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+    if ("error" in deviceContext) {
+      sendJson(res, deviceContext.error.status, {
+        code: deviceContext.error.code,
+        message: deviceContext.error.message,
+      });
+      return;
+    }
+
     const activeDevices = deviceRepository.listActiveByUserId(session.userId);
-    const currentInstallationId = requestUrl.searchParams.get("installationId")?.trim();
 
     const devices = activeDevices.map((device) => ({
       deviceId: device.id,
       deviceName: device.deviceName,
       createdAt: device.createdAt.toISOString(),
       lastSeenAt: device.lastSeenAt.toISOString(),
-      ...(currentInstallationId ? { isCurrentDevice: device.installationId === currentInstallationId } : {}),
+      isCurrentDevice: device.id === deviceContext.deviceId,
     }));
 
     sendJson(res, 200, {

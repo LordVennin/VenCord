@@ -269,6 +269,48 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+
+  if (req.method === "GET" && req.url && new URL(req.url, `http://localhost:${port}`).pathname === "/devices/current") {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies.session_token;
+
+    if (!token) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "UNAUTHORIZED" }));
+      return;
+    }
+
+    try {
+      const incomingDeviceIdHeader = req.headers["x-device-id"];
+      const deviceId =
+        typeof incomingDeviceIdHeader === "string"
+          ? incomingDeviceIdHeader.trim()
+          : Array.isArray(incomingDeviceIdHeader)
+            ? (incomingDeviceIdHeader[0] ?? "").trim()
+            : "";
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${token}`,
+      };
+
+      if (deviceId) {
+        headers["x-device-id"] = deviceId;
+      }
+
+      const response = await fetch(`${apiBase}${req.url}`, {
+        headers,
+      });
+
+      const body = await response.text();
+      res.writeHead(response.status, { "Content-Type": "application/json" });
+      res.end(body);
+    } catch {
+      res.writeHead(502, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "upstream_error", message: "failed to check device status" }));
+    }
+
+    return;
+  }
+
   if (req.method === "GET" && req.url && new URL(req.url, `http://localhost:${port}`).pathname === "/devices/mine") {
     const cookies = parseCookies(req.headers.cookie);
     const token = cookies.session_token;
