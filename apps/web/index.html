@@ -413,6 +413,15 @@
         });
       }
 
+      function isValidPersistedDeviceKeyRecord(record, deviceId) {
+        return Boolean(
+          record &&
+            record.deviceId === deviceId &&
+            record.privateKey instanceof CryptoKey &&
+            record.publicKey instanceof CryptoKey
+        );
+      }
+
       async function deleteIndexedDbDeviceKeyRecord(deviceId) {
         const db = await openDeviceKeyDatabase();
 
@@ -1022,6 +1031,12 @@
             updatedAt: nowIso,
           });
 
+          const persistedKeyRecord = await readIndexedDbDeviceKeyRecord(deviceId);
+
+          if (!isValidPersistedDeviceKeyRecord(persistedKeyRecord, deviceId)) {
+            throw new Error("IndexedDB key verification failed.");
+          }
+
           window.localStorage.setItem(
             storageKey,
             JSON.stringify({
@@ -1032,7 +1047,10 @@
             })
           );
         } catch {
-          return { status: "error", message: "Unable to persist key material locally." };
+          return {
+            status: "error",
+            message: "Unable to persist key material locally. Please retry setup.",
+          };
         }
 
         const upload = await postDeviceKey(deviceId, { publicKey, algorithm, fingerprint });
