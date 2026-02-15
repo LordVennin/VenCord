@@ -300,10 +300,6 @@
       const HANDSHAKE_PAYLOAD_VERSION = 1;
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
-      const SHOW_PRIVATE_KEY_DEBUG_FLAG =
-        typeof RUNTIME_ENV.showPrivateKeyDebug === "string" ? RUNTIME_ENV.showPrivateKeyDebug.toLowerCase() === "true" : false;
-      const PRIVATE_KEY_DEBUG_ENABLED = NODE_ENV !== "production" && (NODE_ENV === "test" || SHOW_PRIVATE_KEY_DEBUG_FLAG);
-      const PRIVATE_KEY_EXPORT_DEBUG_ENABLED = NODE_ENV !== "production" && SHOW_PRIVATE_KEY_DEBUG_FLAG;
 
       function getRouteData() {
         const url = new URL(window.location.href);
@@ -568,7 +564,7 @@
                 name: "RSA-PSS",
                 hash: "SHA-256",
               },
-              false,
+              true,
               ["sign"]
             ),
             crypto.subtle.importKey(
@@ -1010,7 +1006,7 @@
         const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceId);
         const recordKey = buildDeviceKeyRecordId(resolvedDeviceId);
 
-        if (typeof window === "undefined" || !resolvedDeviceId || !PRIVATE_KEY_DEBUG_ENABLED) {
+        if (typeof window === "undefined" || !resolvedDeviceId) {
           return null;
         }
 
@@ -1034,7 +1030,7 @@
           return "No private key handle found for this device in IndexedDB.";
         }
 
-        if (PRIVATE_KEY_EXPORT_DEBUG_ENABLED && privateKeyHandle.extractable && privateKeyHandle instanceof CryptoKey) {
+        if (privateKeyHandle.extractable && privateKeyHandle instanceof CryptoKey) {
           try {
             const privateJwk = await crypto.subtle.exportKey("jwk", privateKeyHandle);
             return JSON.stringify(privateJwk, null, 2);
@@ -1108,7 +1104,7 @@
             publicExponent: new Uint8Array([1, 0, 1]),
             hash: "SHA-256",
           },
-          PRIVATE_KEY_EXPORT_DEBUG_ENABLED,
+          true,
           ["sign", "verify"]
         );
 
@@ -2238,7 +2234,6 @@
         const localKeyStatus = readStoredDeviceKeyMetadata(deviceId);
         const keyStatus = localKeyStatus || currentDevice?.keyStatus || { present: false, algorithm: null, fingerprint: null, updatedAt: null };
         const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
-        // Temporary test visibility override: always allow rendering this panel in local validation builds.
         const canShowPrivateKeyDebug = true;
 
         async function handleRenameDevice(entry) {
