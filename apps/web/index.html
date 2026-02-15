@@ -72,6 +72,15 @@
         font-size: 0.9rem;
       }
 
+      .warning-box {
+        border: 1px solid #fcd34d;
+        background: #fffbeb;
+        color: #92400e;
+        border-radius: 8px;
+        padding: 0.7rem;
+        font-size: 0.9rem;
+      }
+
       button {
         border: none;
         background: #2563eb;
@@ -424,6 +433,26 @@
         });
       }
 
+      async function readAllIndexedDbDeviceKeyRecords() {
+        const db = await openDeviceKeyDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(DEVICE_KEYPAIR_STORE_NAME, "readonly");
+          const store = transaction.objectStore(DEVICE_KEYPAIR_STORE_NAME);
+          const request = store.getAll();
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to read device keys from IndexedDB."));
+          request.onsuccess = () => {
+            const records = Array.isArray(request.result) ? request.result.filter((record) => record && typeof record === "object") : [];
+            resolve(records);
+          };
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
       async function writeIndexedDbDeviceKeyRecord(deviceRecord) {
         const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceRecord?.deviceId);
 
@@ -556,6 +585,7 @@
 
           await writeIndexedDbDeviceKeyRecord({
             deviceId: resolvedDeviceId,
+            installationId: readStoredInstallationId(),
             privateKey,
             publicKey,
             algorithm: legacyRecord.algorithm,
@@ -1097,6 +1127,7 @@
         try {
           await writeIndexedDbDeviceKeyRecord({
             deviceId: resolvedDeviceId,
+            installationId: readStoredInstallationId(),
             privateKey: keyPair.privateKey,
             publicKey: keyPair.publicKey,
             algorithm,
@@ -1158,6 +1189,52 @@
         }
       }
 
+      function readStoredDeviceBinding() {
+        if (typeof window === "undefined") {
+          return null;
+        }
+
+        const installationId = readStoredInstallationId();
+
+        function parseBinding(raw, source) {
+          if (typeof raw !== "string" || !raw.trim()) {
+            return null;
+          }
+
+          try {
+            const parsed = JSON.parse(raw);
+
+            if (
+              parsed &&
+              typeof parsed === "object" &&
+              typeof parsed.installationId === "string" &&
+              typeof parsed.deviceId === "string" &&
+              parsed.installationId.trim() &&
+              parsed.deviceId.trim()
+            ) {
+              return {
+                source,
+                installationId: parsed.installationId.trim(),
+                deviceId: parsed.deviceId.trim(),
+                matchesCurrentInstallation: Boolean(installationId) && parsed.installationId.trim() === installationId,
+              };
+            }
+          } catch {
+            return null;
+          }
+
+          return null;
+        }
+
+        const sessionBinding = parseBinding(window.sessionStorage.getItem(DEVICE_BINDING_STORAGE_KEY), "sessionStorage");
+
+        if (sessionBinding) {
+          return sessionBinding;
+        }
+
+        return parseBinding(window.localStorage.getItem(DEVICE_BINDING_STORAGE_KEY), "localStorage");
+      }
+
       function getOrCreateInstallationId() {
         const stored = readStoredInstallationId();
 
@@ -1185,22 +1262,10 @@
         }
 
         try {
-          const installationId = readStoredInstallationId();
-          const bindingRaw = window.localStorage.getItem(DEVICE_BINDING_STORAGE_KEY);
+          const binding = readStoredDeviceBinding();
 
-          if (typeof bindingRaw === "string" && bindingRaw.trim()) {
-            const parsed = JSON.parse(bindingRaw);
-
-            if (
-              parsed &&
-              typeof parsed === "object" &&
-              typeof parsed.installationId === "string" &&
-              typeof parsed.deviceId === "string" &&
-              parsed.installationId.trim() === installationId &&
-              parsed.deviceId.trim()
-            ) {
-              return parsed.deviceId.trim();
-            }
+          if (binding && binding.matchesCurrentInstallation) {
+            return binding.deviceId;
           }
 
           const legacyValue = window.localStorage.getItem(DEVICE_STORAGE_KEY);
@@ -1225,10 +1290,9 @@
             }
 
             window.localStorage.setItem(DEVICE_STORAGE_KEY, normalizedDeviceId);
-            window.localStorage.setItem(
-              DEVICE_BINDING_STORAGE_KEY,
-              JSON.stringify({ installationId: normalizedInstallationId, deviceId: normalizedDeviceId })
-            );
+            const serializedBinding = JSON.stringify({ installationId: normalizedInstallationId, deviceId: normalizedDeviceId });
+            window.localStorage.setItem(DEVICE_BINDING_STORAGE_KEY, serializedBinding);
+            window.sessionStorage.setItem(DEVICE_BINDING_STORAGE_KEY, serializedBinding);
           }
         } catch {
           // noop
@@ -1254,6 +1318,7 @@
 
           window.localStorage.removeItem(DEVICE_STORAGE_KEY);
           window.localStorage.removeItem(DEVICE_BINDING_STORAGE_KEY);
+          window.sessionStorage.removeItem(DEVICE_BINDING_STORAGE_KEY);
         } catch {
           // noop
         }
@@ -1405,6 +1470,53 @@
         }
 
         return payload;
+      }
+
+      async function runDeviceKeyConsistencyCheck() {
+        if (NODE_ENV === "production") {
+          return null;
+        }
+
+        const binding = readStoredDeviceBinding();
+        const localDeviceId = readStoredDeviceId();
+        const installationId = getOrCreateInstallationId();
+        const normalizedDeviceId = normalizeDeviceIdForKeyRecord(localDeviceId);
+
+        if (!normalizedDeviceId) {
+          return null;
+        }
+
+        const exactRecord = await readIndexedDbDeviceKeyRecord(normalizedDeviceId).catch(() => null);
+
+        if (exactRecord) {
+          return null;
+        }
+
+        const allRecords = await readAllIndexedDbDeviceKeyRecords().catch(() => []);
+        const sameInstallationRecords = allRecords.filter(
+          (record) =>
+            typeof record?.installationId === "string" &&
+            record.installationId.trim() &&
+            installationId &&
+            record.installationId.trim() === installationId
+        );
+
+        const fallbackCandidates = sameInstallationRecords.length > 0 ? sameInstallationRecords : allRecords;
+        const candidateKeys = fallbackCandidates
+          .map((record) => (typeof record?.deviceId === "string" ? record.deviceId.trim() : ""))
+          .filter(Boolean)
+          .slice(0, 5);
+
+        return {
+          localDeviceId,
+          normalizedDeviceId,
+          installationId,
+          bindingSource: binding?.source || "none",
+          bindingDeviceId: binding?.deviceId || "",
+          bindingInstallationId: binding?.installationId || "",
+          sameInstallationMatches: sameInstallationRecords.length,
+          candidateKeys,
+        };
       }
 
       function validateRegister(values) {
@@ -1959,6 +2071,7 @@
         const [deviceActionBusyId, setDeviceActionBusyId] = useState("");
         const [showPrivateKeyDebug, setShowPrivateKeyDebug] = useState(false);
         const [privateKeyDebugStatus, setPrivateKeyDebugStatus] = useState("");
+        const [deviceConsistencyWarning, setDeviceConsistencyWarning] = useState(null);
 
         React.useEffect(() => {
           let isActive = true;
@@ -2013,6 +2126,31 @@
         React.useEffect(() => {
           setDeviceId(readStoredDeviceId());
         }, [route.pathname]);
+
+        React.useEffect(() => {
+          let isActive = true;
+
+          async function checkDeviceKeyConsistency() {
+            if (NODE_ENV === "production") {
+              if (isActive) {
+                setDeviceConsistencyWarning(null);
+              }
+              return;
+            }
+
+            const warning = await runDeviceKeyConsistencyCheck();
+
+            if (isActive) {
+              setDeviceConsistencyWarning(warning);
+            }
+          }
+
+          checkDeviceKeyConsistency();
+
+          return () => {
+            isActive = false;
+          };
+        }, [deviceId, route.pathname]);
 
         React.useEffect(() => {
           let isActive = true;
@@ -2173,6 +2311,18 @@
               React.createElement(
                 "div",
                 { className: "account-info" },
+                deviceConsistencyWarning &&
+                  React.createElement(
+                    "div",
+                    { className: "warning-box" },
+                    `Device/key mismatch detected: bound device "${deviceConsistencyWarning.localDeviceId}" (${deviceConsistencyWarning.bindingSource}) has no IndexedDB key record "${deviceConsistencyWarning.normalizedDeviceId}". ` +
+                      `Installation: ${deviceConsistencyWarning.installationId || "none"}. ` +
+                      `Binding installation: ${deviceConsistencyWarning.bindingInstallationId || "none"}. ` +
+                      `Binding device: ${deviceConsistencyWarning.bindingDeviceId || "none"}. ` +
+                      `Candidate IndexedDB keys (${deviceConsistencyWarning.sameInstallationMatches > 0 ? "same installation" : "all records"}): ${
+                        deviceConsistencyWarning.candidateKeys.length > 0 ? deviceConsistencyWarning.candidateKeys.join(", ") : "none"
+                      }. Repair: re-run device setup or rotate keys for the bound device.`
+                  ),
                 React.createElement(
                   "div",
                   { className: "account-row" },
