@@ -390,40 +390,26 @@ const server = createServer(async (req, res) => {
       const body = await parseJsonBody(req);
       const { deviceName, installationId } = validateDeviceRegisterPayload(body);
 
-      const existingDevice = deviceRepository.findActiveByUserIdAndInstallationId(session.userId, installationId);
-
-      if (existingDevice) {
-        console.info("Device registration audit", extractAuditFields(req, {
-          userId: session.userId,
-          deviceId: existingDevice.id,
-          installationId: existingDevice.installationId,
-        }));
-
-        sendJson(res, 200, {
-          deviceId: existingDevice.id,
-          deviceName: existingDevice.deviceName,
-          installationId: existingDevice.installationId,
-        });
-        return;
-      }
-
-      const createdDevice = deviceRepository.create({
+      const registrationResult = deviceRepository.createOrReturnActive({
         id: randomUUID(),
         userId: session.userId,
         installationId,
         deviceName,
       });
 
+      const statusCode = registrationResult.created ? 201 : 200;
+      const device = registrationResult.device;
+
       console.info("Device registration audit", extractAuditFields(req, {
         userId: session.userId,
-        deviceId: createdDevice.id,
-        installationId: createdDevice.installationId,
+        deviceId: device.id,
+        installationId: device.installationId,
       }));
 
-      sendJson(res, 201, {
-        deviceId: createdDevice.id,
-        deviceName: createdDevice.deviceName,
-        installationId: createdDevice.installationId,
+      sendJson(res, statusCode, {
+        deviceId: device.id,
+        deviceName: device.deviceName,
+        installationId: device.installationId,
       });
       return;
     } catch (error) {
