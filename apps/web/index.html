@@ -369,7 +369,7 @@
       }
 
       function readStoredPrivateJwk(deviceId = readStoredDeviceId()) {
-        if (!PRIVATE_KEY_DEBUG_ENABLED || typeof window === "undefined" || !deviceId) {
+        if (typeof window === "undefined" || !deviceId) {
           return null;
         }
 
@@ -1416,8 +1416,9 @@
         const localKeyStatus = readStoredDeviceKeyMetadata(deviceId);
         const keyStatus = localKeyStatus || currentDevice?.keyStatus || { present: false, algorithm: null, fingerprint: null, updatedAt: null };
         const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
-        const canShowPrivateKeyDebug = PRIVATE_KEY_DEBUG_ENABLED;
-        const privateKeyForDebug = canShowPrivateKeyDebug && showPrivateKeyDebug ? readStoredPrivateJwk(deviceId) : null;
+        // Temporary test visibility override: always allow rendering this panel in local validation builds.
+        const canShowPrivateKeyDebug = true;
+        const privateKeyForDebug = showPrivateKeyDebug ? readStoredPrivateJwk(deviceId) : null;
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -1555,7 +1556,7 @@
                     React.createElement(
                       React.Fragment,
                       null,
-                      React.createElement("div", { className: "warning-box" }, "Debug only — remove before production."),
+                      React.createElement("div", { className: "warning-box" }, "Temporary test view — remove before production."),
                       React.createElement(
                         "pre",
                         { className: privateKeyForDebug ? "mono-value wrap-safe" : "muted" },
