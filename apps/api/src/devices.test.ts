@@ -120,7 +120,8 @@ test("POST /devices/register enforces installationId idempotency and login remai
   assert.equal(invalidResponse.status, 400);
   assert.deepEqual(await invalidResponse.json(), {
     code: "VALIDATION_ERROR",
-    message: "deviceName must not include control characters",
+    message: "Validation failed",
+    errors: [{ field: "deviceName", message: "deviceName must not include control characters" }],
   });
 
   const missingInstallationIdResponse = await fetch(`${API_BASE}/devices/register`, {
@@ -144,10 +145,16 @@ test("POST /devices/register enforces installationId idempotency and login remai
   });
 
   assert.equal(createdResponse.status, 201);
-  const createdBody = (await createdResponse.json()) as Record<string, string>;
+  const createdBody = (await createdResponse.json()) as Record<string, string | boolean>;
   assert.equal(createdBody.deviceName, "My Laptop");
   assert.equal(createdBody.installationId, installationId);
   assert.equal(typeof createdBody.deviceId, "string");
+  assert.equal(createdBody.registered, true);
+  assert.equal(createdBody.isCurrentDevice, true);
+  assert.equal(createdBody.matchesInstallationId, true);
+  assert.equal(createdBody.created, true);
+  assert.equal(typeof createdBody.createdAt, "string");
+  assert.equal(typeof createdBody.lastSeenAt, "string");
 
   const duplicateResponse = await fetch(`${API_BASE}/devices/register`, {
     method: "POST",
@@ -159,10 +166,54 @@ test("POST /devices/register enforces installationId idempotency and login remai
   });
 
   assert.equal(duplicateResponse.status, 200);
-  const duplicateBody = (await duplicateResponse.json()) as Record<string, string>;
+  const duplicateBody = (await duplicateResponse.json()) as Record<string, string | boolean>;
   assert.equal(duplicateBody.deviceId, createdBody.deviceId);
   assert.equal(duplicateBody.deviceName, "My Laptop");
+  assert.equal(duplicateBody.created, false);
 
+
+  const currentMissingInstallationResponse = await fetch(`${API_BASE}/devices/current`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  assert.equal(currentMissingInstallationResponse.status, 400);
+  assert.deepEqual(await currentMissingInstallationResponse.json(), {
+    code: "VALIDATION_ERROR",
+    message: "Validation failed",
+    errors: [{ field: "installationId", message: "installationId query param is required" }],
+  });
+
+  const currentKnownResponse = await fetch(`${API_BASE}/devices/current?installationId=${encodeURIComponent(installationId)}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  assert.equal(currentKnownResponse.status, 200);
+  const currentKnownBody = (await currentKnownResponse.json()) as {
+    registered: boolean;
+    isCurrentDevice: boolean;
+    matchesInstallationId: boolean;
+    deviceId: string | null;
+    device: { deviceId: string; installationId: string } | null;
+  };
+  assert.equal(currentKnownBody.registered, true);
+  assert.equal(currentKnownBody.isCurrentDevice, true);
+  assert.equal(currentKnownBody.matchesInstallationId, true);
+  assert.equal(currentKnownBody.deviceId, createdBody.deviceId);
+  assert.equal(currentKnownBody.device?.deviceId, createdBody.deviceId);
+  assert.equal(currentKnownBody.device?.installationId, installationId);
+
+  const currentUnknownResponse = await fetch(`${API_BASE}/devices/current?installationId=${encodeURIComponent("installation-other")}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  assert.equal(currentUnknownResponse.status, 200);
+  assert.deepEqual(await currentUnknownResponse.json(), {
+    registered: false,
+    isCurrentDevice: false,
+    matchesInstallationId: false,
+    device: null,
+    deviceId: null,
+  });
   const beforeTouchMineMissingHeaderResponse = await fetch(`${API_BASE}/devices/mine?installationId=${encodeURIComponent(installationId)}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
