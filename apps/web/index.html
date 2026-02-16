@@ -273,6 +273,47 @@
       .inline-button {
         width: fit-content;
       }
+
+      .conversation-panel {
+        border: 1px solid #e5e7eb;
+        border-radius: 10px;
+        padding: 0.9rem;
+        background: #f8fafc;
+        display: grid;
+        gap: 0.6rem;
+      }
+
+      .message-list {
+        max-height: 200px;
+        overflow: auto;
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        background: #fff;
+        padding: 0.6rem;
+        display: grid;
+        gap: 0.45rem;
+      }
+
+      .message-item {
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        padding: 0.45rem;
+        font-size: 0.85rem;
+      }
+
+      .message-item.me {
+        border-color: #bfdbfe;
+        background: #eff6ff;
+      }
+
+      select,
+      textarea {
+        border: 1px solid #d1d5db;
+        border-radius: 8px;
+        padding: 0.6rem 0.75rem;
+        font-size: 0.95rem;
+        font-family: inherit;
+      }
     </style>
   </head>
   <body>
@@ -298,6 +339,9 @@
       const DEVICE_KEYPAIR_STORE_NAME = "device_identity_keys";
       const HANDSHAKE_SESSION_STORAGE_PREFIX = "handshake_session_v1";
       const HANDSHAKE_PAYLOAD_VERSION = 1;
+      const HANDSHAKE_SESSION_DB_NAME = "auth_app_handshake_sessions";
+      const HANDSHAKE_SESSION_DB_VERSION = 1;
+      const HANDSHAKE_SESSION_STORE_NAME = "sessions";
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
 
@@ -385,6 +429,22 @@
 
       function getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId) {
         return `${HANDSHAKE_SESSION_STORAGE_PREFIX}:${conversationId}:${localDeviceId}:${remoteDeviceId}`;
+      }
+
+      function openHandshakeSessionDatabase() {
+        return new Promise((resolve, reject) => {
+          const request = window.indexedDB.open(HANDSHAKE_SESSION_DB_NAME, HANDSHAKE_SESSION_DB_VERSION);
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to open IndexedDB for handshake sessions."));
+          request.onupgradeneeded = () => {
+            const db = request.result;
+
+            if (!db.objectStoreNames.contains(HANDSHAKE_SESSION_STORE_NAME)) {
+              db.createObjectStore(HANDSHAKE_SESSION_STORE_NAME, { keyPath: "id" });
+            }
+          };
+          request.onsuccess = () => resolve(request.result);
+        });
       }
 
       function openDeviceKeyDatabase() {
@@ -640,45 +700,59 @@
         }
       }
 
-      function readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId) {
-        if (typeof window === "undefined") {
+      async function readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId) {
+        if (typeof window === "undefined" || !window.indexedDB) {
           return null;
         }
 
-        try {
-          const raw = window.localStorage.getItem(getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId));
+        const id = getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId);
+        const db = await openHandshakeSessionDatabase();
 
-          if (!raw) {
-            return null;
-          }
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(HANDSHAKE_SESSION_STORE_NAME, "readonly");
+          const store = transaction.objectStore(HANDSHAKE_SESSION_STORE_NAME);
+          const request = store.get(id);
 
-          const parsed = JSON.parse(raw);
-          return parsed && typeof parsed === "object" ? parsed : null;
-        } catch {
-          return null;
-        }
+          request.onerror = () => reject(request.error ?? new Error("Unable to read handshake session."));
+          request.onsuccess = () => {
+            const result = request.result;
+            resolve(result && typeof result === "object" ? result : null);
+          };
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
       }
 
-      function saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, session) {
-        if (typeof window === "undefined") {
+      async function saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, session) {
+        if (typeof window === "undefined" || !window.indexedDB) {
           return;
         }
 
-        try {
-          window.localStorage.setItem(
-            getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId),
-            JSON.stringify({
-              ...session,
-              version: HANDSHAKE_PAYLOAD_VERSION,
-              conversationId,
-              localDeviceId,
-              remoteDeviceId,
-              updatedAt: new Date().toISOString(),
-            })
-          );
-        } catch {
-          // noop
-        }
+        const id = getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId);
+        const db = await openHandshakeSessionDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(HANDSHAKE_SESSION_STORE_NAME, "readwrite");
+          const store = transaction.objectStore(HANDSHAKE_SESSION_STORE_NAME);
+          const request = store.put({
+            ...session,
+            id,
+            version: HANDSHAKE_PAYLOAD_VERSION,
+            conversationId,
+            localDeviceId,
+            remoteDeviceId,
+            updatedAt: new Date().toISOString(),
+          });
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to save handshake session."));
+          request.onsuccess = () => resolve();
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
       }
 
       async function importDeviceIdentityPrivateKey(deviceRecord) {
@@ -780,7 +854,7 @@
           encodeHandshakePayloadForSignature(unsignedPayload)
         );
 
-        saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
+        await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
           stage: "init-sent",
           handshakeId,
           localAgreementPrivateJwk: agreementPrivateJwk,
@@ -849,7 +923,7 @@
         );
         const material = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "responder");
 
-        saveStoredHandshakeSession(payload.conversationId, localDeviceId, payload.senderDeviceId, {
+        await saveStoredHandshakeSession(payload.conversationId, localDeviceId, payload.senderDeviceId, {
           stage: "response-sent",
           handshakeId: payload.handshakeId,
           localAgreementPrivateJwk,
@@ -900,7 +974,7 @@
           throw new Error("Unsupported handshake payload version.");
         }
 
-        const session = readStoredHandshakeSession(responsePayload.conversationId, localDeviceId, responsePayload.senderDeviceId);
+        const session = await readStoredHandshakeSession(responsePayload.conversationId, localDeviceId, responsePayload.senderDeviceId);
 
         if (!session || typeof session.localAgreementPrivateJwk !== "object") {
           throw new Error("Missing pending handshake session state.");
@@ -960,7 +1034,7 @@
         );
         const material = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "initiator");
 
-        saveStoredHandshakeSession(responsePayload.conversationId, localDeviceId, responsePayload.senderDeviceId, {
+        await saveStoredHandshakeSession(responsePayload.conversationId, localDeviceId, responsePayload.senderDeviceId, {
           ...session,
           stage: "established",
           keys: material,
@@ -969,6 +1043,156 @@
         return material;
       }
 
+
+      async function importRemoteIdentityPublicJwkFromSpki(base64Spki) {
+        const verifyKey = await crypto.subtle.importKey(
+          "spki",
+          fromBase64(base64Spki),
+          {
+            name: "RSA-PSS",
+            hash: "SHA-256",
+          },
+          true,
+          ["verify"]
+        );
+
+        return crypto.subtle.exportKey("jwk", verifyKey);
+      }
+
+      async function postConversationHandshakeEvent(conversationId, installationId, payload) {
+        const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/handshake?installationId=${encodeURIComponent(installationId)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-device-id": readStoredDeviceId() },
+          body: JSON.stringify(payload),
+        });
+
+        const body = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error(body && typeof body.message === "string" ? body.message : "Failed to send handshake event.");
+        }
+
+        return body;
+      }
+
+      async function listConversationHandshakeEvents(conversationId, installationId, senderDeviceId, stage) {
+        const search = new URLSearchParams({ installationId });
+
+        if (senderDeviceId) {
+          search.set("senderDeviceId", senderDeviceId);
+        }
+
+        if (stage) {
+          search.set("stage", stage);
+        }
+
+        const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/handshake?${search.toString()}`, {
+          headers: { "x-device-id": readStoredDeviceId() },
+        });
+        const body = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error(body && typeof body.message === "string" ? body.message : "Failed to read handshake events.");
+        }
+
+        return Array.isArray(body.events) ? body.events : [];
+      }
+
+      async function importAesGcmKey(base64Key, usage) {
+        return crypto.subtle.importKey("raw", fromBase64(base64Key), { name: "AES-GCM" }, false, [usage]);
+      }
+
+      function generateMessageId() {
+        return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `msg-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      }
+
+      async function encryptConversationMessage(session, plaintext, localDeviceId, conversationId) {
+        const nextCounter = Number(session?.ratchet?.sendCounter || 0) + 1;
+        const receiveCounterHint = Number(session?.ratchet?.receiveCounter || 0);
+        const keyEpoch = Number(session?.ratchet?.keyEpoch || 0);
+        const messageId = generateMessageId();
+        const timestampBucket = String(Math.floor(Date.now() / 10000));
+        const nonce = crypto.getRandomValues(new Uint8Array(12));
+        const aad = {
+          conversationId,
+          senderId: localDeviceId,
+          messageId,
+          timestampBucket,
+        };
+        const aadBytes = new TextEncoder().encode(JSON.stringify(aad));
+        const encryptKey = await importAesGcmKey(session.keys.sendKey, "encrypt");
+        const encrypted = await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv: nonce, additionalData: aadBytes, tagLength: 128 },
+          encryptKey,
+          new TextEncoder().encode(plaintext)
+        );
+        const cipherBytes = new Uint8Array(encrypted);
+        const authTag = cipherBytes.slice(cipherBytes.length - 16);
+        const ciphertext = cipherBytes.slice(0, cipherBytes.length - 16);
+
+        return {
+          envelope: {
+            envelopeVersion: "1",
+            algorithmVersion: "AES-GCM-HKDF-v1",
+            senderDeviceId: localDeviceId,
+            keySessionRef: `${session.handshakeId}:epoch:${keyEpoch}`,
+            nonce: toBase64(nonce),
+            ciphertext: toBase64(ciphertext),
+            authTag: toBase64(authTag),
+            aad,
+            ratchet: {
+              messageCounter: nextCounter,
+              receiveCounterHint,
+              keyEpoch,
+            },
+          },
+          messageId,
+          ratchet: { nextCounter, receiveCounterHint, keyEpoch },
+        };
+      }
+
+      async function decryptConversationEnvelope(session, envelope) {
+        if (!envelope?.ratchet || !envelope?.aad) {
+          throw new Error("Missing ratchet metadata.");
+        }
+
+        const counter = Number(envelope.ratchet.messageCounter || 0);
+        const receiveCounter = Number(session?.ratchet?.receiveCounter || 0);
+        const skipped = session?.ratchet?.skippedMessageKeys && typeof session.ratchet.skippedMessageKeys === "object" ? session.ratchet.skippedMessageKeys : {};
+
+        if (counter <= receiveCounter && !skipped[String(counter)]) {
+          throw new Error("Replay rejection: duplicate or stale message counter.");
+        }
+
+        const nonce = fromBase64(envelope.nonce);
+        const cipher = fromBase64(envelope.ciphertext);
+        const authTag = fromBase64(envelope.authTag);
+        const combined = new Uint8Array(cipher.length + authTag.length);
+        combined.set(cipher, 0);
+        combined.set(authTag, cipher.length);
+        const aadBytes = new TextEncoder().encode(JSON.stringify(envelope.aad));
+        const decryptKey = await importAesGcmKey(session.keys.receiveKey, "decrypt");
+        const plainBuffer = await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: nonce, additionalData: aadBytes, tagLength: 128 },
+          decryptKey,
+          combined
+        );
+
+        const nextSkipped = { ...skipped };
+        for (let missing = receiveCounter + 1; missing < counter; missing += 1) {
+          nextSkipped[String(missing)] = true;
+        }
+        delete nextSkipped[String(counter)];
+
+        return {
+          plaintext: new TextDecoder().decode(plainBuffer),
+          counter,
+          keyEpoch: Number(envelope.ratchet.keyEpoch || 0),
+          skippedMessageKeys: nextSkipped,
+        };
+      }
       function readStoredDeviceKeyMetadata(deviceId = readStoredDeviceId()) {
         const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceId);
         const recordKey = buildDeviceKeyRecordId(resolvedDeviceId);
@@ -2110,6 +2334,15 @@
         const [showPrivateKeyDebug, setShowPrivateKeyDebug] = useState(false);
         const [privateKeyDebugStatus, setPrivateKeyDebugStatus] = useState("");
         const [deviceConsistencyWarning, setDeviceConsistencyWarning] = useState(null);
+        const [recipientUsername, setRecipientUsername] = useState("");
+        const [recipientDevices, setRecipientDevices] = useState([]);
+        const [recipientError, setRecipientError] = useState("");
+        const [selectedRecipientDeviceId, setSelectedRecipientDeviceId] = useState("");
+        const [composerText, setComposerText] = useState("");
+        const [messages, setMessages] = useState([]);
+        const [chatStatus, setChatStatus] = useState("");
+        const [chatError, setChatError] = useState("");
+        const [isSendingMessage, setIsSendingMessage] = useState(false);
 
         React.useEffect(() => {
           let isActive = true;
@@ -2277,6 +2510,12 @@
         const keyStatus = localKeyStatus || currentDevice?.keyStatus || { present: false, algorithm: null, fingerprint: null, updatedAt: null };
         const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
         const canShowPrivateKeyDebug = true;
+        const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
+        const normalizedRecipientUsername = recipientUsername.trim().toLowerCase();
+        const conversationId =
+          localUsername && normalizedRecipientUsername
+            ? `dm:${[localUsername, normalizedRecipientUsername].sort().join(":")}`
+            : "";
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -2331,6 +2570,224 @@
             setDevicesError(error instanceof Error ? error.message : "Unable to revoke device.");
           } finally {
             setDeviceActionBusyId("");
+          }
+        }
+
+        async function loadRecipientDevices() {
+          if (!normalizedRecipientUsername) {
+            setRecipientDevices([]);
+            setSelectedRecipientDeviceId("");
+            return;
+          }
+
+          try {
+            setRecipientError("");
+            const response = await fetch(`/users/${encodeURIComponent(normalizedRecipientUsername)}/devices/keys`);
+            const body = await response.json().catch(() => ({}));
+
+            if (!response.ok) {
+              throw new Error(body && typeof body.message === "string" ? body.message : "Unable to load recipient devices.");
+            }
+
+            const keys = Array.isArray(body.keys) ? body.keys : [];
+            setRecipientDevices(keys);
+            setSelectedRecipientDeviceId((current) => (current && keys.some((entry) => entry.deviceId === current) ? current : keys[0]?.deviceId || ""));
+          } catch (error) {
+            setRecipientDevices([]);
+            setSelectedRecipientDeviceId("");
+            setRecipientError(error instanceof Error ? error.message : "Unable to load recipient devices.");
+          }
+        }
+
+        React.useEffect(() => {
+          loadRecipientDevices();
+        }, [normalizedRecipientUsername]);
+
+        async function ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId) {
+          const existing = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+
+          if (existing?.stage === "established" && existing?.keys?.sendKey && existing?.keys?.receiveKey) {
+            return existing;
+          }
+
+          const initPayload = await createHandshakeInitPayload(conversationId, localDeviceId, remoteDeviceId, remotePublicJwk);
+          await postConversationHandshakeEvent(conversationId, installationId, {
+            recipientDeviceId: remoteDeviceId,
+            handshakeId: initPayload.handshakeId,
+            stage: "init",
+            payload: initPayload,
+          });
+
+          const responseEvents = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "response");
+          const matched = responseEvents
+            .map((entry) => entry && typeof entry === "object" ? entry : null)
+            .find((entry) => entry && entry.handshakeId === initPayload.handshakeId);
+
+          if (!matched || !matched.payload || typeof matched.payload !== "object") {
+            throw new Error("Handshake failure: no response payload available yet.");
+          }
+
+          await completeHandshakeWithResponse(matched.payload, localDeviceId, remotePublicJwk);
+          const established = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+
+          if (!established || established.stage !== "established") {
+            throw new Error("Handshake failure: session was not persisted.");
+          }
+
+          return established;
+        }
+
+        async function handleSendMessage() {
+          const trimmed = composerText.trim();
+
+          if (!trimmed || !selectedRecipientDeviceId || !conversationId) {
+            return;
+          }
+
+          const localDeviceId = readStoredDeviceId();
+          const installationId = getOrCreateInstallationId();
+
+          if (!localDeviceId) {
+            setChatError("Missing local device id. Re-run device setup.");
+            return;
+          }
+
+          const recipient = recipientDevices.find((entry) => entry?.deviceId === selectedRecipientDeviceId);
+
+          if (!recipient || typeof recipient.publicKey !== "string") {
+            setChatError("Selected recipient key is unavailable.");
+            return;
+          }
+
+          setIsSendingMessage(true);
+          setChatError("");
+
+          try {
+            const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
+            let session = await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId);
+
+            if (!session.identity || session.identity.fingerprint !== recipient.fingerprint) {
+              throw new Error("Stale identity key detected. Refresh recipient keys and re-handshake.");
+            }
+
+            const encrypted = await encryptConversationMessage(session, trimmed, localDeviceId, conversationId);
+            const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(installationId)}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "x-device-id": localDeviceId },
+              body: JSON.stringify({
+                receiverDeviceId: selectedRecipientDeviceId,
+                envelope: encrypted.envelope,
+              }),
+            });
+
+            const body = await response.json().catch(() => ({}));
+
+            if (response.status === 409 && body?.code === "MESSAGE_COUNTER_REPLAY") {
+              throw new Error("Replay rejection from server. Run recovery and retry.");
+            }
+
+            if (!response.ok) {
+              throw new Error(body && typeof body.message === "string" ? body.message : "Unable to send encrypted message.");
+            }
+
+            session = {
+              ...session,
+              stage: "established",
+              ratchet: {
+                ...(session.ratchet || {}),
+                sendCounter: encrypted.ratchet.nextCounter,
+                receiveCounter: Number(session?.ratchet?.receiveCounter || 0),
+                keyEpoch: encrypted.ratchet.keyEpoch,
+                skippedMessageKeys: session?.ratchet?.skippedMessageKeys || {},
+              },
+            };
+            await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, session);
+            setComposerText("");
+            setMessages((current) => [...current, { id: encrypted.messageId, sender: "me", text: trimmed, counter: encrypted.ratchet.nextCounter }]);
+            setChatStatus("Encrypted message sent.");
+          } catch (error) {
+            setChatError(error instanceof Error ? error.message : "Unable to send message.");
+          } finally {
+            setIsSendingMessage(false);
+          }
+        }
+
+        async function pollConversationMessages() {
+          if (!selectedRecipientDeviceId || !conversationId) {
+            return;
+          }
+
+          const localDeviceId = readStoredDeviceId();
+          const installationId = getOrCreateInstallationId();
+          const recipient = recipientDevices.find((entry) => entry?.deviceId === selectedRecipientDeviceId);
+
+          if (!localDeviceId || !recipient) {
+            return;
+          }
+
+          try {
+            setChatError("");
+            const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
+            let session = await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
+            const initEvents = await listConversationHandshakeEvents(conversationId, installationId, selectedRecipientDeviceId, "init");
+            const pendingInit = initEvents[initEvents.length - 1];
+
+            if (pendingInit?.payload && (!session || session.stage !== "established")) {
+              const response = await respondToHandshakePayload(pendingInit.payload, localDeviceId, remotePublicJwk);
+              await postConversationHandshakeEvent(conversationId, installationId, {
+                recipientDeviceId: selectedRecipientDeviceId,
+                handshakeId: response.responsePayload.handshakeId,
+                stage: "response",
+                payload: response.responsePayload,
+              });
+              session = await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
+            }
+
+            if (!session || session.stage !== "established") {
+              return;
+            }
+
+            const response = await fetch(
+              `/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(installationId)}&senderDeviceId=${encodeURIComponent(selectedRecipientDeviceId)}`,
+              { headers: { "x-device-id": localDeviceId } }
+            );
+            const body = await response.json().catch(() => ({}));
+
+            if (!response.ok) {
+              throw new Error(body && typeof body.message === "string" ? body.message : "Unable to fetch encrypted messages.");
+            }
+
+            const envelopes = Array.isArray(body.envelopes) ? body.envelopes : [];
+            const nextMessages = [];
+
+            for (const entry of envelopes) {
+              const envelope = entry?.envelope;
+
+              if (!envelope || !envelope.aad || messages.some((item) => item.id === envelope.aad.messageId)) {
+                continue;
+              }
+
+              const decrypted = await decryptConversationEnvelope(session, envelope);
+              nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
+              session = {
+                ...session,
+                ratchet: {
+                  ...(session.ratchet || {}),
+                  sendCounter: Number(session?.ratchet?.sendCounter || 0),
+                  receiveCounter: decrypted.counter,
+                  keyEpoch: decrypted.keyEpoch,
+                  skippedMessageKeys: decrypted.skippedMessageKeys,
+                },
+              };
+            }
+
+            if (nextMessages.length > 0) {
+              await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, session);
+              setMessages((current) => [...current, ...nextMessages]);
+              setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
+            }
+          } catch (error) {
+            setChatError(error instanceof Error ? error.message : "Unable to sync messages.");
           }
         }
 
@@ -2433,6 +2890,88 @@
                         privateKeyDebugStatus
                       )
                     )
+                ),
+                React.createElement(
+                  "div",
+                  { className: "conversation-panel" },
+                  React.createElement("h2", null, "1:1 conversation"),
+                  React.createElement(
+                    "label",
+                    null,
+                    "Recipient username",
+                    React.createElement("input", {
+                      value: recipientUsername,
+                      onChange: (event) => {
+                        setRecipientUsername(event.target.value);
+                        setChatError("");
+                        setMessages([]);
+                      },
+                      placeholder: "alice",
+                    })
+                  ),
+                  recipientError && React.createElement("div", { className: "error-box" }, recipientError),
+                  React.createElement(
+                    "label",
+                    null,
+                    "Recipient device",
+                    React.createElement(
+                      "select",
+                      {
+                        value: selectedRecipientDeviceId,
+                        onChange: (event) => {
+                          setSelectedRecipientDeviceId(event.target.value);
+                          setMessages([]);
+                          setChatStatus("");
+                        },
+                      },
+                      React.createElement("option", { value: "" }, recipientDevices.length > 0 ? "Select device" : "No devices"),
+                      recipientDevices.map((entry) =>
+                        React.createElement("option", { key: entry.deviceId, value: entry.deviceId }, `${entry.deviceId} · ${entry.fingerprint || "no fingerprint"}`)
+                      )
+                    )
+                  ),
+                  React.createElement("div", { className: "timestamp" }, `Conversation ID: ${conversationId || "Unavailable"}`),
+                  chatStatus && React.createElement("div", { className: "success-box" }, chatStatus),
+                  chatError && React.createElement("div", { className: "error-box" }, chatError),
+                  React.createElement(
+                    "div",
+                    { className: "message-list" },
+                    messages.length === 0 && React.createElement("div", { className: "muted" }, "No messages yet."),
+                    messages.map((entry) =>
+                      React.createElement(
+                        "div",
+                        { key: entry.id, className: `message-item ${entry.sender === "me" ? "me" : ""}` },
+                        React.createElement("strong", null, entry.sender === "me" ? "You" : "Peer"),
+                        React.createElement("div", null, entry.text),
+                        React.createElement("div", { className: "timestamp" }, `counter=${entry.counter}`)
+                      )
+                    )
+                  ),
+                  React.createElement(
+                    "label",
+                    null,
+                    "Message",
+                    React.createElement("textarea", {
+                      rows: 3,
+                      value: composerText,
+                      onChange: (event) => setComposerText(event.target.value),
+                      placeholder: "Write encrypted message",
+                    })
+                  ),
+                  React.createElement(
+                    "div",
+                    { className: "button-row" },
+                    React.createElement(
+                      "button",
+                      { type: "button", onClick: handleSendMessage, disabled: isSendingMessage || !selectedRecipientDeviceId || !composerText.trim() },
+                      isSendingMessage ? "Sending..." : "Send encrypted"
+                    ),
+                    React.createElement(
+                      "button",
+                      { type: "button", className: "secondary-button", onClick: pollConversationMessages, disabled: !selectedRecipientDeviceId },
+                      "Sync inbound"
+                    )
+                  )
                 ),
                 React.createElement(
                   "div",
