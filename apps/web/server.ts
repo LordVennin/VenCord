@@ -435,6 +435,38 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === "GET" && req.url) {
+    const userDeviceKeysMatch = new URL(req.url, `http://localhost:${port}`).pathname.match(/^\/users\/([^/]+)\/devices\/keys$/);
+
+    if (userDeviceKeysMatch) {
+      const cookies = parseCookies(req.headers.cookie);
+      const token = cookies.session_token;
+
+      if (!token) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "UNAUTHORIZED" }));
+        return;
+      }
+
+      try {
+        const response = await fetch(`${apiBase}${req.url}`, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+
+        const body = await response.text();
+        res.writeHead(response.status, { "Content-Type": "application/json" });
+        res.end(body);
+      } catch {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "upstream_error", message: "failed to load device keys" }));
+      }
+
+      return;
+    }
+  }
+
 
   if ((req.method === "PATCH" || req.method === "DELETE") && req.url) {
     const devicePathMatch = new URL(req.url, `http://localhost:${port}`).pathname.match(/^\/devices\/([^/]+)$/);
