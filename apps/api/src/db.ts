@@ -213,6 +213,26 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
   `);
 
   db.exec(`
+    CREATE TABLE IF NOT EXISTS handshake_events (
+      id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL,
+      sender_device_id TEXT NOT NULL,
+      recipient_device_id TEXT NOT NULL,
+      handshake_id TEXT NOT NULL,
+      stage TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (sender_device_id) REFERENCES devices (id),
+      FOREIGN KEY (recipient_device_id) REFERENCES devices (id)
+    );
+  `);
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_handshake_events_conversation_recipient_created
+    ON handshake_events(conversation_id, recipient_device_id, created_at DESC);
+  `);
+
+  db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_message_envelopes_conversation_session_receiver_message
     ON message_envelopes(conversation_id, key_session_ref, receiver_device_id, message_id);
   `);

@@ -349,6 +349,32 @@ function validateDeviceKeyPayload(body: unknown): {
 
 
 
+
+
+type HandshakeEventPostBody = {
+  recipientDeviceId?: unknown;
+  handshakeId?: unknown;
+  stage?: unknown;
+  payload?: unknown;
+};
+
+function validateHandshakeEventPayload(body: unknown): {
+  recipientDeviceId: string;
+  handshakeId: string;
+  stage: string;
+  payload: Record<string, unknown>;
+} {
+  const raw = assertObject(body, "body") as HandshakeEventPostBody;
+  const payload = assertObject(raw.payload, "payload");
+
+  return {
+    recipientDeviceId: assertString(raw.recipientDeviceId, "recipientDeviceId"),
+    handshakeId: assertString(raw.handshakeId, "handshakeId"),
+    stage: assertString(raw.stage, "stage"),
+    payload,
+  };
+}
+
 type ConversationMessagePostBody = {
   receiverDeviceId?: unknown;
   envelope?: unknown;
@@ -941,6 +967,90 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === "POST") {
+    const conversationHandshakeMatch = requestUrl.pathname.match(/^\/conversations\/([^/]+)\/handshake$/);
+
+    if (conversationHandshakeMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+      if ("error" in deviceContext) {
+        sendJson(res, deviceContext.error.status, {
+          code: deviceContext.error.code,
+          message: deviceContext.error.message,
+        });
+        return;
+      }
+
+      try {
+        const body = await parseJsonBody(req);
+        const { recipientDeviceId, handshakeId, stage, payload } = validateHandshakeEventPayload(body);
+        const conversationId = (conversationHandshakeMatch[1] ?? "").trim();
+
+        if (!conversationId) {
+          throw new BadRequestError("conversation id is required");
+        }
+
+        if (recipientDeviceId === deviceContext.deviceId) {
+          throw new BadRequestError("recipientDeviceId must not match sender device");
+        }
+
+        const recipientDevice = deviceRepository.findActiveById(recipientDeviceId);
+
+        if (!recipientDevice) {
+          sendJson(res, 404, { code: "RECEIVER_DEVICE_NOT_FOUND", message: "Receiver device not found." });
+          return;
+        }
+
+        const createdAt = new Date().toISOString();
+        db.prepare(
+          `
+            INSERT INTO handshake_events (
+              id,
+              conversation_id,
+              sender_device_id,
+              recipient_device_id,
+              handshake_id,
+              stage,
+              payload_json,
+              created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+        ).run(randomUUID(), conversationId, deviceContext.deviceId, recipientDeviceId, handshakeId, stage, JSON.stringify(payload), createdAt);
+
+        sendJson(res, 201, {
+          ack: "stored",
+          conversationId,
+          senderDeviceId: deviceContext.deviceId,
+          recipientDeviceId,
+          handshakeId,
+          stage,
+          createdAt,
+        });
+        return;
+      } catch (error) {
+        if (error instanceof BadRequestError) {
+          sendValidationError(res, [{ field: "body", message: error.message }]);
+          return;
+        }
+
+        console.error("Unexpected error storing handshake event", error);
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+        return;
+      }
+    }
+
     const conversationMessageMatch = requestUrl.pathname.match(/^\/conversations\/([^/]+)\/messages$/);
 
     if (conversationMessageMatch) {
@@ -1097,6 +1207,85 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === "GET") {
+    const conversationHandshakeMatch = requestUrl.pathname.match(/^\/conversations\/([^/]+)\/handshake$/);
+
+    if (conversationHandshakeMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+      if ("error" in deviceContext) {
+        sendJson(res, deviceContext.error.status, {
+          code: deviceContext.error.code,
+          message: deviceContext.error.message,
+        });
+        return;
+      }
+
+      const conversationId = (conversationHandshakeMatch[1] ?? "").trim();
+      const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
+      const stage = requestUrl.searchParams.get("stage")?.trim();
+
+      const rows = db
+        .prepare(
+          `
+            SELECT
+              id,
+              conversation_id as conversationId,
+              sender_device_id as senderDeviceId,
+              recipient_device_id as recipientDeviceId,
+              handshake_id as handshakeId,
+              stage,
+              payload_json as payloadJson,
+              created_at as createdAt
+            FROM handshake_events
+            WHERE conversation_id = ?
+              AND recipient_device_id = ?
+              AND (? = '' OR sender_device_id = ?)
+              AND (? = '' OR stage = ?)
+            ORDER BY created_at ASC
+          `,
+        )
+        .all(conversationId, deviceContext.deviceId, senderDeviceId ?? "", senderDeviceId ?? "", stage ?? "", stage ?? "") as Array<{
+        id: string;
+        conversationId: string;
+        senderDeviceId: string;
+        recipientDeviceId: string;
+        handshakeId: string;
+        stage: string;
+        payloadJson: string;
+        createdAt: string;
+      }>;
+
+      sendJson(res, 200, {
+        conversationId,
+        recipientDeviceId: deviceContext.deviceId,
+        count: rows.length,
+        events: rows.map((row) => ({
+          id: row.id,
+          conversationId: row.conversationId,
+          senderDeviceId: row.senderDeviceId,
+          recipientDeviceId: row.recipientDeviceId,
+          handshakeId: row.handshakeId,
+          stage: row.stage,
+          payload: JSON.parse(row.payloadJson),
+          createdAt: row.createdAt,
+        })),
+      });
+      return;
+    }
+
     const conversationMessageMatch = requestUrl.pathname.match(/^\/conversations\/([^/]+)\/messages$/);
 
     if (conversationMessageMatch) {
