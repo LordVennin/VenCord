@@ -924,10 +924,14 @@
         const material = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "responder");
 
         await saveStoredHandshakeSession(payload.conversationId, localDeviceId, payload.senderDeviceId, {
-          stage: "response-sent",
+          stage: "established",
           handshakeId: payload.handshakeId,
           localAgreementPrivateJwk,
           remoteIdentityPublicJwk,
+          identity: {
+            fingerprint: payload.identity.fingerprint,
+            publicJwk: payload.identity.publicJwk,
+          },
           keys: material,
         });
 
@@ -1037,6 +1041,10 @@
         await saveStoredHandshakeSession(responsePayload.conversationId, localDeviceId, responsePayload.senderDeviceId, {
           ...session,
           stage: "established",
+          identity: {
+            fingerprint: responsePayload.identity.fingerprint,
+            publicJwk: responsePayload.identity.publicJwk,
+          },
           keys: material,
         });
 
