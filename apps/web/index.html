@@ -924,10 +924,14 @@
         const material = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "responder");
 
         await saveStoredHandshakeSession(payload.conversationId, localDeviceId, payload.senderDeviceId, {
-          stage: "response-sent",
+          stage: "established",
           handshakeId: payload.handshakeId,
           localAgreementPrivateJwk,
           remoteIdentityPublicJwk,
+          identity: {
+            fingerprint: payload.identity.fingerprint,
+            publicJwk: payload.identity.publicJwk,
+          },
           keys: material,
         });
 
@@ -1037,6 +1041,10 @@
         await saveStoredHandshakeSession(responsePayload.conversationId, localDeviceId, responsePayload.senderDeviceId, {
           ...session,
           stage: "established",
+          identity: {
+            fingerprint: responsePayload.identity.fingerprint,
+            publicJwk: responsePayload.identity.publicJwk,
+          },
           keys: material,
         });
 
@@ -1134,8 +1142,8 @@
 
         return {
           envelope: {
-            envelopeVersion: "1",
-            algorithmVersion: "AES-GCM-HKDF-v1",
+            envelopeVersion: "v1",
+            algorithmVersion: "aead-aes-256-gcm-v1",
             senderDeviceId: localDeviceId,
             keySessionRef: `${session.handshakeId}:epoch:${keyEpoch}`,
             nonce: toBase64(nonce),
@@ -2343,6 +2351,7 @@
         const [chatStatus, setChatStatus] = useState("");
         const [chatError, setChatError] = useState("");
         const [isSendingMessage, setIsSendingMessage] = useState(false);
+        const inboundSyncInFlightRef = React.useRef(false);
 
         React.useEffect(() => {
           let isActive = true;
@@ -2604,6 +2613,8 @@
         }, [normalizedRecipientUsername]);
 
         async function ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId) {
+          const HANDSHAKE_RESPONSE_WAIT_MS = 10000;
+          const HANDSHAKE_POLL_INTERVAL_MS = 500;
           const existing = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
           if (existing?.stage === "established" && existing?.keys?.sendKey && existing?.keys?.receiveKey) {
@@ -2618,13 +2629,24 @@
             payload: initPayload,
           });
 
-          const responseEvents = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "response");
-          const matched = responseEvents
-            .map((entry) => entry && typeof entry === "object" ? entry : null)
-            .find((entry) => entry && entry.handshakeId === initPayload.handshakeId);
+          let matched = null;
+          const startedAt = Date.now();
+
+          while (!matched && Date.now() - startedAt < HANDSHAKE_RESPONSE_WAIT_MS) {
+            const responseEvents = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "response");
+            matched = responseEvents
+              .map((entry) => entry && typeof entry === "object" ? entry : null)
+              .find((entry) => entry && entry.handshakeId === initPayload.handshakeId);
+
+            if (matched) {
+              break;
+            }
+
+            await new Promise((resolve) => setTimeout(resolve, HANDSHAKE_POLL_INTERVAL_MS));
+          }
 
           if (!matched || !matched.payload || typeof matched.payload !== "object") {
-            throw new Error("Handshake failure: no response payload available yet.");
+            throw new Error("Handshake timeout: no response payload available yet. Ask the recipient to sync inbound and retry.");
           }
 
           await completeHandshakeWithResponse(matched.payload, localDeviceId, remotePublicJwk);
@@ -2713,9 +2735,15 @@
         }
 
         async function pollConversationMessages() {
+          if (inboundSyncInFlightRef.current) {
+            return;
+          }
+
           if (!selectedRecipientDeviceId || !conversationId) {
             return;
           }
+
+          inboundSyncInFlightRef.current = true;
 
           const localDeviceId = readStoredDeviceId();
           const installationId = getOrCreateInstallationId();
@@ -2788,8 +2816,23 @@
             }
           } catch (error) {
             setChatError(error instanceof Error ? error.message : "Unable to sync messages.");
+          } finally {
+            inboundSyncInFlightRef.current = false;
           }
         }
+
+        React.useEffect(() => {
+          if (!selectedRecipientDeviceId || !conversationId || recipientDevices.length === 0) {
+            return;
+          }
+
+          pollConversationMessages();
+          const interval = setInterval(() => {
+            pollConversationMessages();
+          }, 2000);
+
+          return () => clearInterval(interval);
+        }, [selectedRecipientDeviceId, conversationId, recipientDevices]);
 
         return React.createElement(
           "main",
