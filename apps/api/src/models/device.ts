@@ -209,6 +209,18 @@ export class DeviceRepository {
     return row ? mapDeviceRow(row) : undefined;
   }
 
+  findActiveById(deviceId: string): Device | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM devices
+         WHERE id = ? AND revoked_at IS NULL
+         LIMIT 1`
+      )
+      .get(deviceId.trim()) as DeviceRow | undefined;
+
+    return row ? mapDeviceRow(row) : undefined;
+  }
+
   findActiveByIdAndUserId(deviceId: string, userId: string): Device | undefined {
     const row = this.db
       .prepare(

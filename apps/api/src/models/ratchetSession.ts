@@ -380,6 +380,46 @@ export class RatchetSessionRepository {
       .all(...values) as MessageEnvelopeRecord[];
   }
 
+  findEncryptedEnvelopeByMessage(input: {
+    conversationId: string;
+    keySessionRef: string;
+    receiverDeviceId: string;
+    messageId: string;
+  }): MessageEnvelopeRecord | null {
+    const row = this.db
+      .prepare(
+        `
+      SELECT
+        id,
+        conversation_id as conversationId,
+        message_id as messageId,
+        sender_device_id as senderDeviceId,
+        receiver_device_id as receiverDeviceId,
+        key_session_ref as keySessionRef,
+        key_epoch as keyEpoch,
+        message_counter as messageCounter,
+        receive_counter_hint as receiveCounterHint,
+        envelope_version as envelopeVersion,
+        algorithm_version as algorithmVersion,
+        nonce,
+        ciphertext,
+        auth_tag as authTag,
+        aad_json as aadJson,
+        ratchet_json as ratchetJson,
+        created_at as createdAt
+      FROM message_envelopes
+      WHERE conversation_id = ?
+        AND key_session_ref = ?
+        AND receiver_device_id = ?
+        AND message_id = ?
+      LIMIT 1
+      `,
+      )
+      .get(input.conversationId, input.keySessionRef, input.receiverDeviceId, input.messageId) as MessageEnvelopeRecord | undefined;
+
+    return row ?? null;
+  }
+
   listPendingDeliveryMetadata(input: {
     receiverDeviceId: string;
     senderDeviceId: string;

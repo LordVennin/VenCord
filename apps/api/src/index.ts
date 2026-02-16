@@ -5,6 +5,9 @@ import { createSessionToken, requireAuth } from "./auth.ts";
 import { createDatabase } from "./db.ts";
 import { DeviceInputValidationError, DeviceRepository } from "./models/device.ts";
 import { DeviceKeyRepository } from "./models/deviceKey.ts";
+import type { MessageEnvelope, RatchetMetadata } from "./models/messageEnvelope.ts";
+import { MessageEnvelopeValidationError } from "./models/messageEnvelope.ts";
+import { RatchetSessionRepository } from "./models/ratchetSession.ts";
 import { DuplicateUsernameError, UserInputValidationError, UserRepository } from "./models/user.ts";
 
 const rawHost = (process.env.API_HOST ?? process.env.HOST ?? "0.0.0.0").trim();
@@ -14,6 +17,7 @@ const db = createDatabase();
 const userRepository = new UserRepository(db);
 const deviceRepository = new DeviceRepository(db);
 const deviceKeyRepository = new DeviceKeyRepository(db);
+const ratchetSessionRepository = new RatchetSessionRepository(db);
 
 const PASSWORD_HASHING_ALGORITHM = "scrypt";
 const SALT_BYTES = 16;
@@ -340,6 +344,136 @@ function validateDeviceKeyPayload(body: unknown): {
     publicKey: publicKey.trim(),
     algorithm: algorithm as Record<string, unknown>,
     fingerprint: fingerprint.trim(),
+  };
+}
+
+
+
+type ConversationMessagePostBody = {
+  receiverDeviceId?: unknown;
+  envelope?: unknown;
+  plaintext?: unknown;
+  message?: unknown;
+  text?: unknown;
+};
+
+function assertSafeInteger(value: unknown, field: string, min = 0): number {
+  if (!Number.isSafeInteger(value) || (value as number) < min) {
+    throw new BadRequestError(`${field} must be a ${min > 0 ? `positive` : `non-negative`} integer`);
+  }
+
+  return value as number;
+}
+
+function assertObject(value: unknown, field: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new BadRequestError(`${field} must be an object`);
+  }
+
+  return value as Record<string, unknown>;
+}
+
+function assertString(value: unknown, field: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new BadRequestError(`${field} must be a non-empty string`);
+  }
+
+  return value.trim();
+}
+
+function validateEncryptedEnvelopePayload(body: unknown): {
+  receiverDeviceId: string;
+  envelope: MessageEnvelope;
+  messageId: string;
+  timestampBucket: string;
+  ratchet: RatchetMetadata;
+} {
+  const payload = assertObject(body, "body") as ConversationMessagePostBody;
+
+  if (payload.plaintext !== undefined || payload.message !== undefined || payload.text !== undefined) {
+    throw new BadRequestError("plaintext fields are not allowed for encrypted message envelopes");
+  }
+
+  const receiverDeviceId = assertString(payload.receiverDeviceId, "receiverDeviceId");
+  const envelopeObj = assertObject(payload.envelope, "envelope");
+
+  const aad = assertObject(envelopeObj.aad, "envelope.aad");
+  const ratchetObj = assertObject(envelopeObj.ratchet, "envelope.ratchet");
+
+  const messageId = assertString(aad.messageId, "envelope.aad.messageId");
+  const timestampBucket = assertString(aad.timestampBucket, "envelope.aad.timestampBucket");
+
+  const envelope = {
+    envelopeVersion: assertString(envelopeObj.envelopeVersion, "envelope.envelopeVersion"),
+    algorithmVersion: assertString(envelopeObj.algorithmVersion, "envelope.algorithmVersion"),
+    senderDeviceId: assertString(envelopeObj.senderDeviceId, "envelope.senderDeviceId"),
+    keySessionRef: assertString(envelopeObj.keySessionRef, "envelope.keySessionRef"),
+    nonce: assertString(envelopeObj.nonce, "envelope.nonce"),
+    ciphertext: assertString(envelopeObj.ciphertext, "envelope.ciphertext"),
+    authTag: assertString(envelopeObj.authTag, "envelope.authTag"),
+    aad: {
+      conversationId: assertString(aad.conversationId, "envelope.aad.conversationId"),
+      senderId: assertString(aad.senderId, "envelope.aad.senderId"),
+      messageId,
+      timestampBucket,
+    },
+    ratchet: {
+      messageCounter: assertSafeInteger(ratchetObj.messageCounter, "envelope.ratchet.messageCounter", 1),
+      receiveCounterHint: assertSafeInteger(ratchetObj.receiveCounterHint, "envelope.ratchet.receiveCounterHint", 0),
+      keyEpoch: assertSafeInteger(ratchetObj.keyEpoch, "envelope.ratchet.keyEpoch", 0),
+    },
+  } as MessageEnvelope;
+
+  return {
+    receiverDeviceId,
+    envelope,
+    messageId,
+    timestampBucket,
+    ratchet: envelope.ratchet as RatchetMetadata,
+  };
+}
+
+function serializeEnvelopeRecord(record: {
+  id: string;
+  conversationId: string;
+  messageId: string;
+  senderDeviceId: string;
+  receiverDeviceId: string;
+  keySessionRef: string;
+  keyEpoch: number;
+  messageCounter: number;
+  receiveCounterHint: number;
+  envelopeVersion: string;
+  algorithmVersion: string;
+  nonce: string;
+  ciphertext: string;
+  authTag: string;
+  aadJson: string;
+  ratchetJson: string | null;
+  createdAt: string;
+}): Record<string, unknown> {
+  return {
+    id: record.id,
+    conversationId: record.conversationId,
+    messageId: record.messageId,
+    senderDeviceId: record.senderDeviceId,
+    receiverDeviceId: record.receiverDeviceId,
+    keySessionRef: record.keySessionRef,
+    keyEpoch: record.keyEpoch,
+    messageCounter: record.messageCounter,
+    receiveCounterHint: record.receiveCounterHint,
+    createdAt: record.createdAt,
+    envelope: {
+      envelopeVersion: record.envelopeVersion,
+      algorithmVersion: record.algorithmVersion,
+      senderDeviceId: record.senderDeviceId,
+      keySessionRef: record.keySessionRef,
+      nonce: record.nonce,
+      ciphertext: record.ciphertext,
+      authTag: record.authTag,
+      aad: JSON.parse(record.aadJson),
+      ratchet: record.ratchetJson ? JSON.parse(record.ratchetJson) : null,
+    },
   };
 }
 
@@ -757,6 +891,262 @@ const server = createServer(async (req, res) => {
     });
     return;
   }
+
+  if (req.method === "POST") {
+    const conversationMessageMatch = requestUrl.pathname.match(/^\/conversations\/([^/]+)\/messages$/);
+
+    if (conversationMessageMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+      if ("error" in deviceContext) {
+        sendJson(res, deviceContext.error.status, {
+          code: deviceContext.error.code,
+          message: deviceContext.error.message,
+        });
+        return;
+      }
+
+      try {
+        const body = await parseJsonBody(req);
+        const { receiverDeviceId, envelope, messageId, timestampBucket, ratchet } = validateEncryptedEnvelopePayload(body);
+        const conversationId = (conversationMessageMatch[1] ?? "").trim();
+
+        if (!conversationId) {
+          throw new BadRequestError("conversation id is required");
+        }
+
+        if (receiverDeviceId === deviceContext.deviceId) {
+          throw new BadRequestError("receiverDeviceId must not match sender device");
+        }
+
+        const receiverDevice = deviceRepository.findActiveById(receiverDeviceId);
+
+        if (!receiverDevice) {
+          sendJson(res, 404, { code: "RECEIVER_DEVICE_NOT_FOUND", message: "Receiver device not found." });
+          return;
+        }
+
+        if (envelope.aad.conversationId !== conversationId) {
+          throw new BadRequestError("immutable metadata mismatch: conversationId");
+        }
+
+        if (envelope.senderDeviceId !== deviceContext.deviceId) {
+          throw new BadRequestError("immutable metadata mismatch: senderDeviceId");
+        }
+
+        if (envelope.aad.senderId !== deviceContext.deviceId) {
+          throw new BadRequestError("immutable metadata mismatch: aad.senderId");
+        }
+
+        if (envelope.aad.messageId !== messageId) {
+          throw new BadRequestError("immutable metadata mismatch: messageId");
+        }
+
+        if (envelope.aad.timestampBucket !== timestampBucket) {
+          throw new BadRequestError("immutable metadata mismatch: timestampBucket");
+        }
+
+        if (envelope.keySessionRef.trim().length === 0) {
+          throw new BadRequestError("envelope.keySessionRef is required");
+        }
+
+        const existingEnvelope = ratchetSessionRepository.findEncryptedEnvelopeByMessage({
+          conversationId,
+          keySessionRef: envelope.keySessionRef,
+          receiverDeviceId,
+          messageId,
+        });
+
+        if (existingEnvelope) {
+          sendJson(res, 200, {
+            ack: "stored",
+            idempotent: true,
+            storedMessageId: existingEnvelope.messageId,
+            serverTimestamp: existingEnvelope.createdAt,
+            conversationId,
+            receiverDeviceId,
+          });
+          return;
+        }
+
+        if (
+          ratchetSessionRepository.isMessageCounterReplay({
+            receiverDeviceId,
+            senderDeviceId: deviceContext.deviceId,
+            keySessionRef: envelope.keySessionRef,
+            messageCounter: ratchet.messageCounter,
+          })
+        ) {
+          sendJson(res, 409, {
+            code: "MESSAGE_COUNTER_REPLAY",
+            message: "messageCounter already recorded for this sender/receiver session",
+          });
+          return;
+        }
+
+        const storedEnvelope = ratchetSessionRepository.storeEncryptedEnvelope({
+          conversationId,
+          messageId,
+          senderDeviceId: deviceContext.deviceId,
+          receiverDeviceId,
+          keySessionRef: envelope.keySessionRef,
+          keyEpoch: ratchet.keyEpoch,
+          messageCounter: ratchet.messageCounter,
+          receiveCounterHint: ratchet.receiveCounterHint,
+          envelopeVersion: envelope.envelopeVersion,
+          algorithmVersion: envelope.algorithmVersion,
+          nonce: envelope.nonce,
+          ciphertext: envelope.ciphertext,
+          authTag: envelope.authTag,
+          aadJson: JSON.stringify(envelope.aad),
+          ratchetJson: envelope.ratchet ? JSON.stringify(envelope.ratchet) : null,
+        });
+
+        ratchetSessionRepository.recordDeliveryMetadata({
+          conversationId,
+          messageId,
+          senderDeviceId: deviceContext.deviceId,
+          receiverDeviceId,
+          keySessionRef: envelope.keySessionRef,
+          keyEpoch: ratchet.keyEpoch,
+          messageCounter: ratchet.messageCounter,
+          receiveCounterHint: ratchet.receiveCounterHint,
+        });
+
+        sendJson(res, 201, {
+          ack: "stored",
+          idempotent: false,
+          storedMessageId: storedEnvelope.messageId,
+          serverTimestamp: storedEnvelope.createdAt,
+          conversationId,
+          receiverDeviceId,
+        });
+        return;
+      } catch (error) {
+        if (error instanceof BadRequestError || error instanceof MessageEnvelopeValidationError) {
+          sendValidationError(res, [{ field: "body", message: error.message }]);
+          return;
+        }
+
+        console.error("Unexpected error storing encrypted envelope", error);
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+        return;
+      }
+    }
+  }
+
+  if (req.method === "GET") {
+    const conversationMessageMatch = requestUrl.pathname.match(/^\/conversations\/([^/]+)\/messages$/);
+
+    if (conversationMessageMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+      if ("error" in deviceContext) {
+        sendJson(res, deviceContext.error.status, {
+          code: deviceContext.error.code,
+          message: deviceContext.error.message,
+        });
+        return;
+      }
+
+      const conversationId = (conversationMessageMatch[1] ?? "").trim();
+      const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
+
+      const envelopes = ratchetSessionRepository.listEncryptedEnvelopesForReceiver({
+        receiverDeviceId: deviceContext.deviceId,
+        conversationId,
+        senderDeviceId: senderDeviceId || undefined,
+      });
+
+      sendJson(res, 200, {
+        conversationId,
+        receiverDeviceId: deviceContext.deviceId,
+        count: envelopes.length,
+        envelopes: envelopes.map((envelope) => serializeEnvelopeRecord(envelope)),
+      });
+      return;
+    }
+
+    const inboxMatch = requestUrl.pathname.match(/^\/devices\/([^/]+)\/inbox$/);
+
+    if (inboxMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+      if ("error" in deviceContext) {
+        sendJson(res, deviceContext.error.status, {
+          code: deviceContext.error.code,
+          message: deviceContext.error.message,
+        });
+        return;
+      }
+
+      const requestedDeviceId = (inboxMatch[1] ?? "").trim();
+
+      if (requestedDeviceId !== deviceContext.deviceId) {
+        sendJson(res, 409, {
+          code: "DEVICE_CONTEXT_MISMATCH",
+          message: "Provided deviceId does not match the authenticated user/device installation context",
+        });
+        return;
+      }
+
+      const conversationId = requestUrl.searchParams.get("conversationId")?.trim();
+      const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
+
+      const envelopes = ratchetSessionRepository.listEncryptedEnvelopesForReceiver({
+        receiverDeviceId: requestedDeviceId,
+        conversationId: conversationId || undefined,
+        senderDeviceId: senderDeviceId || undefined,
+      });
+
+      sendJson(res, 200, {
+        receiverDeviceId: requestedDeviceId,
+        count: envelopes.length,
+        envelopes: envelopes.map((envelope) => serializeEnvelopeRecord(envelope)),
+      });
+      return;
+    }
+  }
+
   if (req.method === "PATCH") {
     const deviceRenameMatch = requestUrl.pathname.match(/^\/devices\/([^/]+)$/);
 
