@@ -473,3 +473,156 @@ test("PATCH /devices/:id and revoke endpoints update state and block future devi
 
   assert.equal(revokeAgainDelete.status, 404);
 });
+
+
+test("GET /users/:username/devices/keys requires auth and only returns active device public keys", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  await fetch(`${API_BASE}/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "peer_owner",
+      displayName: "Peer Owner",
+      password: "supersecret",
+    }),
+  });
+
+  await fetch(`${API_BASE}/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "peer_reader",
+      displayName: "Peer Reader",
+      password: "supersecret",
+    }),
+  });
+
+  const ownerLoginResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "peer_owner",
+      password: "supersecret",
+      installationId: "peer-owner-installation-1",
+    }),
+  });
+  assert.equal(ownerLoginResponse.status, 200);
+  const ownerToken = ((await ownerLoginResponse.json()) as Record<string, string>).accessToken;
+
+  const readerLoginResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "peer_reader",
+      password: "supersecret",
+    }),
+  });
+  assert.equal(readerLoginResponse.status, 200);
+  const readerToken = ((await readerLoginResponse.json()) as Record<string, string>).accessToken;
+
+  const deviceOneResponse = await fetch(`${API_BASE}/devices/register`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ownerToken}`,
+    },
+    body: JSON.stringify({ deviceName: "Owner Phone", installationId: "peer-owner-installation-1" }),
+  });
+  assert.equal(deviceOneResponse.status, 201);
+  const deviceOne = (await deviceOneResponse.json()) as { deviceId: string };
+
+  const deviceTwoResponse = await fetch(`${API_BASE}/devices/register`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ownerToken}`,
+    },
+    body: JSON.stringify({ deviceName: "Owner Tablet", installationId: "peer-owner-installation-2" }),
+  });
+  assert.equal(deviceTwoResponse.status, 201);
+  const deviceTwo = (await deviceTwoResponse.json()) as { deviceId: string };
+
+  const createDeviceOneKey = await fetch(`${API_BASE}/devices/${encodeURIComponent(deviceOne.deviceId)}/keys`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ownerToken}`,
+    },
+    body: JSON.stringify({
+      publicKey: "peer-owner-key-1",
+      algorithm: { name: "Ed25519" },
+      fingerprint: "peer-owner-fingerprint-1",
+    }),
+  });
+  assert.equal(createDeviceOneKey.status, 201);
+
+  const createDeviceTwoKey = await fetch(`${API_BASE}/devices/${encodeURIComponent(deviceTwo.deviceId)}/keys`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ownerToken}`,
+    },
+    body: JSON.stringify({
+      publicKey: "peer-owner-key-2",
+      algorithm: { name: "Ed25519" },
+      fingerprint: "peer-owner-fingerprint-2",
+    }),
+  });
+  assert.equal(createDeviceTwoKey.status, 201);
+
+  const revokeDeviceTwoResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(deviceTwo.deviceId)}/revoke`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${ownerToken}`,
+    },
+  });
+  assert.equal(revokeDeviceTwoResponse.status, 200);
+
+  const unauthorizedResponse = await fetch(`${API_BASE}/users/${encodeURIComponent("peer_owner")}/devices/keys`);
+  assert.equal(unauthorizedResponse.status, 401);
+
+  const keysResponse = await fetch(`${API_BASE}/users/${encodeURIComponent("peer_owner")}/devices/keys`, {
+    headers: {
+      Authorization: `Bearer ${readerToken}`,
+    },
+  });
+
+  assert.equal(keysResponse.status, 200);
+  const keysBody = (await keysResponse.json()) as {
+    username: string;
+    count: number;
+    keys: Array<Record<string, unknown>>;
+  };
+
+  assert.equal(keysBody.username, "peer_owner");
+  assert.equal(keysBody.count, 1);
+  assert.equal(keysBody.keys.length, 1);
+
+  const peerKey = keysBody.keys[0];
+  assert.deepEqual(Object.keys(peerKey).sort(), ["algorithm", "deviceId", "fingerprint", "publicKey", "updatedAt"]);
+  assert.equal(peerKey.deviceId, deviceOne.deviceId);
+  assert.equal(peerKey.publicKey, "peer-owner-key-1");
+  assert.deepEqual(peerKey.algorithm, { name: "Ed25519" });
+  assert.equal(peerKey.fingerprint, "peer-owner-fingerprint-1");
+  assert.equal(typeof peerKey.updatedAt, "string");
+});

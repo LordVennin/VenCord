@@ -10,6 +10,14 @@ export type DeviceKey = {
   updatedAt: Date;
 };
 
+export type DevicePublicKeyRecord = {
+  deviceId: string;
+  publicKey: string;
+  algorithm: Record<string, unknown>;
+  fingerprint: string;
+  updatedAt: Date;
+};
+
 type DeviceKeyRow = {
   device_id: string;
   user_id: string;
@@ -126,5 +134,36 @@ export class DeviceKeyRepository {
       .all(userId.trim(), ...normalizedIds) as DeviceKeyRow[];
 
     return new Map(rows.map((row) => [row.device_id, mapDeviceKeyRow(row)]));
+  }
+
+  listPublicByDeviceIdsAndUserId(deviceIds: string[], userId: string): DevicePublicKeyRecord[] {
+    const normalizedIds = deviceIds.map((id) => id.trim()).filter(Boolean);
+
+    if (normalizedIds.length === 0) {
+      return [];
+    }
+
+    const placeholders = normalizedIds.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `SELECT device_id, public_key, algorithm_json, fingerprint, updated_at FROM device_keys
+         WHERE user_id = ? AND device_id IN (${placeholders})
+         ORDER BY updated_at DESC, device_id ASC`
+      )
+      .all(userId.trim(), ...normalizedIds) as Array<{
+      device_id: string;
+      public_key: string;
+      algorithm_json: string;
+      fingerprint: string;
+      updated_at: string;
+    }>;
+
+    return rows.map((row) => ({
+      deviceId: row.device_id,
+      publicKey: row.public_key,
+      algorithm: parseAlgorithm(row.algorithm_json),
+      fingerprint: row.fingerprint,
+      updatedAt: new Date(row.updated_at),
+    }));
   }
 }

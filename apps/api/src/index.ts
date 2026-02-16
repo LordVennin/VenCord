@@ -795,6 +795,54 @@ const server = createServer(async (req, res) => {
     }
   }
 
+
+  if (req.method === "GET") {
+    const userDeviceKeysMatch = requestUrl.pathname.match(/^\/users\/([^/]+)\/devices\/keys$/);
+
+    if (userDeviceKeysMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const username = decodeURIComponent(userDeviceKeysMatch[1] ?? "").trim();
+
+      if (!username) {
+        sendValidationError(res, [{ field: "username", message: "username path param is required" }]);
+        return;
+      }
+
+      const user = userRepository.getByUsername(username);
+
+      if (!user) {
+        sendJson(res, 404, { code: "USER_NOT_FOUND", message: "User not found." });
+        return;
+      }
+
+      const activeDevices = deviceRepository.listActiveByUserId(user.id);
+      const publicKeys = deviceKeyRepository
+        .listPublicByDeviceIdsAndUserId(
+          activeDevices.map((device) => device.id),
+          user.id,
+        )
+        .map((key) => ({
+          deviceId: key.deviceId,
+          publicKey: key.publicKey,
+          algorithm: key.algorithm,
+          fingerprint: key.fingerprint,
+          updatedAt: key.updatedAt.toISOString(),
+        }));
+
+      sendJson(res, 200, {
+        username: user.username,
+        keys: publicKeys,
+        count: publicKeys.length,
+      });
+      return;
+    }
+  }
+
   if (req.method === "GET" && requestUrl.pathname === "/devices/current") {
     const session = requireAuth(req, res);
 
