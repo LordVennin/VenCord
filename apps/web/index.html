@@ -794,7 +794,7 @@
 
       async function deriveConversationSymmetricMaterial(sharedSecret, salt, role) {
         const hkdfKey = await crypto.subtle.importKey("raw", sharedSecret, "HKDF", false, ["deriveBits"]);
-        const info = new TextEncoder().encode(`conversation-session:${role}:v${HANDSHAKE_PAYLOAD_VERSION}`);
+        const info = new TextEncoder().encode(`conversation-session:v${HANDSHAKE_PAYLOAD_VERSION}`);
         const derivedBits = await crypto.subtle.deriveBits(
           {
             name: "HKDF",
@@ -807,9 +807,19 @@
         );
 
         const derived = new Uint8Array(derivedBits);
+        const forwardKey = toBase64(derived.slice(0, 32));
+        const reverseKey = toBase64(derived.slice(32, 64));
+
+        if (role === "responder") {
+          return {
+            sendKey: reverseKey,
+            receiveKey: forwardKey,
+          };
+        }
+
         return {
-          sendKey: toBase64(derived.slice(0, 32)),
-          receiveKey: toBase64(derived.slice(32, 64)),
+          sendKey: forwardKey,
+          receiveKey: reverseKey,
         };
       }
 
@@ -1199,11 +1209,17 @@
         combined.set(authTag, cipher.length);
         const aadBytes = new TextEncoder().encode(JSON.stringify(envelope.aad));
         const decryptKey = await importAesGcmKey(session.keys.receiveKey, "decrypt");
-        const plainBuffer = await crypto.subtle.decrypt(
-          { name: "AES-GCM", iv: nonce, additionalData: aadBytes, tagLength: 128 },
-          decryptKey,
-          combined
-        );
+        let plainBuffer;
+
+        try {
+          plainBuffer = await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv: nonce, additionalData: aadBytes, tagLength: 128 },
+            decryptKey,
+            combined
+          );
+        } catch {
+          throw new Error("Unable to decrypt inbound message. Session keys are out of sync; re-initiate the conversation handshake.");
+        }
 
         const nextSkipped = { ...skipped };
         for (let missing = receiveCounter + 1; missing < counter; missing += 1) {
@@ -2837,7 +2853,16 @@
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
             }
           } catch (error) {
-            setChatError(error instanceof Error ? error.message : "Unable to sync messages.");
+            const message = error instanceof Error ? error.message : "Unable to sync messages.";
+
+            if (message.includes("Session keys are out of sync")) {
+              await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
+                stage: "stale",
+                handshakeId: "",
+              });
+            }
+
+            setChatError(message);
           } finally {
             inboundSyncInFlightRef.current = false;
           }
