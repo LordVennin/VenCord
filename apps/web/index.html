@@ -1142,8 +1142,8 @@
 
         return {
           envelope: {
-            envelopeVersion: "1",
-            algorithmVersion: "AES-GCM-HKDF-v1",
+            envelopeVersion: "v1",
+            algorithmVersion: "aead-aes-256-gcm-v1",
             senderDeviceId: localDeviceId,
             keySessionRef: `${session.handshakeId}:epoch:${keyEpoch}`,
             nonce: toBase64(nonce),
