@@ -2833,18 +2833,28 @@
                 continue;
               }
 
-              const decrypted = await decryptConversationEnvelope(session, envelope);
-              nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
-              session = {
-                ...session,
-                ratchet: {
-                  ...(session.ratchet || {}),
-                  sendCounter: Number(session?.ratchet?.sendCounter || 0),
-                  receiveCounter: decrypted.counter,
-                  keyEpoch: decrypted.keyEpoch,
-                  skippedMessageKeys: decrypted.skippedMessageKeys,
-                },
-              };
+              try {
+                const decrypted = await decryptConversationEnvelope(session, envelope);
+                nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
+                session = {
+                  ...session,
+                  ratchet: {
+                    ...(session.ratchet || {}),
+                    sendCounter: Number(session?.ratchet?.sendCounter || 0),
+                    receiveCounter: decrypted.counter,
+                    keyEpoch: decrypted.keyEpoch,
+                    skippedMessageKeys: decrypted.skippedMessageKeys,
+                  },
+                };
+              } catch (error) {
+                const message = error instanceof Error ? error.message : "";
+
+                if (message.includes("Replay rejection: duplicate or stale message counter.")) {
+                  continue;
+                }
+
+                throw error;
+              }
             }
 
             if (nextMessages.length > 0) {
