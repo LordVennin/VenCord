@@ -996,7 +996,7 @@ const server = createServer(async (req, res) => {
       try {
         const body = await parseJsonBody(req);
         const { recipientDeviceId, handshakeId, stage, payload } = validateHandshakeEventPayload(body);
-        const conversationId = (conversationHandshakeMatch[1] ?? "").trim();
+        const conversationId = decodeURIComponent(conversationHandshakeMatch[1] ?? "").trim();
 
         if (!conversationId) {
           throw new BadRequestError("conversation id is required");
@@ -1080,7 +1080,7 @@ const server = createServer(async (req, res) => {
       try {
         const body = await parseJsonBody(req);
         const { receiverDeviceId, envelope, messageId, timestampBucket, ratchet } = validateEncryptedEnvelopePayload(body);
-        const conversationId = (conversationMessageMatch[1] ?? "").trim();
+        const conversationId = decodeURIComponent(conversationMessageMatch[1] ?? "").trim();
 
         if (!conversationId) {
           throw new BadRequestError("conversation id is required");
@@ -1233,7 +1233,7 @@ const server = createServer(async (req, res) => {
         return;
       }
 
-      const conversationId = (conversationHandshakeMatch[1] ?? "").trim();
+      const conversationId = decodeURIComponent(conversationHandshakeMatch[1] ?? "").trim();
       const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
       const stage = requestUrl.searchParams.get("stage")?.trim();
 
@@ -1312,7 +1312,7 @@ const server = createServer(async (req, res) => {
         return;
       }
 
-      const conversationId = (conversationMessageMatch[1] ?? "").trim();
+      const conversationId = decodeURIComponent(conversationMessageMatch[1] ?? "").trim();
       const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
 
       const envelopes = ratchetSessionRepository.listEncryptedEnvelopesForReceiver({
