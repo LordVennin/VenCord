@@ -1067,6 +1067,23 @@
         return crypto.subtle.exportKey("jwk", verifyKey);
       }
 
+
+      function getApiErrorMessage(body, fallback) {
+        if (body && typeof body.message === "string") {
+          const firstDetail = Array.isArray(body.errors)
+            ? body.errors.find((entry) => entry && typeof entry.message === "string")
+            : null;
+
+          if (firstDetail && firstDetail.message && firstDetail.message !== body.message) {
+            return `${body.message}: ${firstDetail.message}`;
+          }
+
+          return body.message;
+        }
+
+        return fallback;
+      }
+
       async function postConversationHandshakeEvent(conversationId, installationId, payload) {
         const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/handshake?installationId=${encodeURIComponent(installationId)}`, {
           method: "POST",
@@ -1077,7 +1094,7 @@
         const body = await response.json().catch(() => ({}));
 
         if (!response.ok) {
-          throw new Error(body && typeof body.message === "string" ? body.message : "Failed to send handshake event.");
+          throw new Error(getApiErrorMessage(body, "Failed to send handshake event."));
         }
 
         return body;
@@ -1100,7 +1117,7 @@
         const body = await response.json().catch(() => ({}));
 
         if (!response.ok) {
-          throw new Error(body && typeof body.message === "string" ? body.message : "Failed to read handshake events.");
+          throw new Error(getApiErrorMessage(body, "Failed to read handshake events."));
         }
 
         return Array.isArray(body.events) ? body.events : [];
@@ -2674,6 +2691,11 @@
             return;
           }
 
+          if (selectedRecipientDeviceId === localDeviceId) {
+            setChatError("Selected recipient device matches this device. Choose another recipient device.");
+            return;
+          }
+
           const recipient = recipientDevices.find((entry) => entry?.deviceId === selectedRecipientDeviceId);
 
           if (!recipient || typeof recipient.publicKey !== "string") {
@@ -2709,7 +2731,7 @@
             }
 
             if (!response.ok) {
-              throw new Error(body && typeof body.message === "string" ? body.message : "Unable to send encrypted message.");
+              throw new Error(getApiErrorMessage(body, "Unable to send encrypted message."));
             }
 
             session = {
