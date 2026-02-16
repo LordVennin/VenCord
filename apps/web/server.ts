@@ -649,12 +649,25 @@ const server = createServer(async (req, res) => {
 
       try {
         const requestBody = req.method === "POST" ? await readRequestBody(req) : undefined;
+        const incomingDeviceIdHeader = req.headers["x-device-id"];
+        const deviceId =
+          typeof incomingDeviceIdHeader === "string"
+            ? incomingDeviceIdHeader.trim()
+            : Array.isArray(incomingDeviceIdHeader)
+              ? (incomingDeviceIdHeader[0] ?? "").trim()
+              : "";
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        };
+
+        if (deviceId) {
+          headers["x-device-id"] = deviceId;
+        }
+
         const response = await fetch(`${apiBase}${req.url}`, {
           method: req.method,
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
+          headers,
           body: requestBody,
         });
 
@@ -682,10 +695,23 @@ const server = createServer(async (req, res) => {
       }
 
       try {
+        const incomingDeviceIdHeader = req.headers["x-device-id"];
+        const deviceId =
+          typeof incomingDeviceIdHeader === "string"
+            ? incomingDeviceIdHeader.trim()
+            : Array.isArray(incomingDeviceIdHeader)
+              ? (incomingDeviceIdHeader[0] ?? "").trim()
+              : "";
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${token}`,
+        };
+
+        if (deviceId) {
+          headers["x-device-id"] = deviceId;
+        }
+
         const response = await fetch(`${apiBase}${req.url}`, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
+          headers,
         });
 
         const body = await response.text();
