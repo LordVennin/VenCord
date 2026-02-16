@@ -85,6 +85,36 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
   }, {});
 }
 
+function getSessionCookieName(): string {
+  return process.env.SESSION_COOKIE_NAME?.trim() || "session_token";
+}
+
+function getSessionToken(req: IncomingMessage): string {
+  const cookies = parseCookies(req.headers.cookie);
+  return cookies[getSessionCookieName()] ?? "";
+}
+
+function respondUnauthorized(res: import("node:http").ServerResponse): void {
+  res.writeHead(401, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ error: "UNAUTHORIZED" }));
+}
+
+async function readRequestBody(req: IncomingMessage): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    let body = "";
+
+    req.on("data", (chunk) => {
+      body += chunk;
+      if (body.length > 1_000_000) {
+        reject(new Error("request body too large"));
+      }
+    });
+
+    req.on("end", () => resolve(body));
+    req.on("error", reject);
+  });
+}
+
 function safeEqualStrings(a: string, b: string): boolean {
   const aBuffer = Buffer.from(a);
   const bBuffer = Buffer.from(b);
@@ -597,6 +627,73 @@ const server = createServer(async (req, res) => {
       } catch {
         res.writeHead(502, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "upstream_error", message: "failed to save device key" }));
+      }
+
+      return;
+    }
+  }
+
+
+  if ((req.method === "GET" || req.method === "POST") && req.url) {
+    const conversationActionMatch = new URL(req.url, `http://localhost:${port}`).pathname.match(
+      /^\/conversations\/([^/]+)\/(handshake|messages)$/
+    );
+
+    if (conversationActionMatch) {
+      const token = getSessionToken(req);
+
+      if (!token) {
+        respondUnauthorized(res);
+        return;
+      }
+
+      try {
+        const requestBody = req.method === "POST" ? await readRequestBody(req) : undefined;
+        const response = await fetch(`${apiBase}${req.url}`, {
+          method: req.method,
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: requestBody,
+        });
+
+        const body = await response.text();
+        res.writeHead(response.status, { "Content-Type": "application/json" });
+        res.end(body);
+      } catch {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "upstream_error", message: "failed to proxy conversation request" }));
+      }
+
+      return;
+    }
+  }
+
+  if (req.method === "GET" && req.url) {
+    const deviceInboxMatch = new URL(req.url, `http://localhost:${port}`).pathname.match(/^\/devices\/([^/]+)\/inbox$/);
+
+    if (deviceInboxMatch) {
+      const token = getSessionToken(req);
+
+      if (!token) {
+        respondUnauthorized(res);
+        return;
+      }
+
+      try {
+        const response = await fetch(`${apiBase}${req.url}`, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+
+        const body = await response.text();
+        res.writeHead(response.status, { "Content-Type": "application/json" });
+        res.end(body);
+      } catch {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "upstream_error", message: "failed to load device inbox" }));
       }
 
       return;
