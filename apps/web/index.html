@@ -3684,6 +3684,42 @@
           [getHandshakeProcessKey, hasProcessedHandshake, markHandshakeProcessed, resolveRemotePublicJwkForHandshake]
         );
 
+        const collectPendingHandshakeInitEvents = React.useCallback(async (installationId, localDeviceId) => {
+          const summaries = await listConversationSummaries(installationId);
+
+          if (Array.isArray(summaries) && summaries.length > 0) {
+            setConversationSummaries(summaries);
+          }
+
+          const pendingEvents = [];
+
+          for (const summary of summaries) {
+            const summaryConversationId = typeof summary?.conversationId === "string" ? summary.conversationId.trim() : "";
+
+            if (!summaryConversationId) {
+              continue;
+            }
+
+            const initEvents = await listConversationHandshakeEvents(summaryConversationId, installationId, localDeviceId, "init");
+
+            for (const initEvent of initEvents) {
+              const senderDeviceId = typeof initEvent?.senderDeviceId === "string" ? initEvent.senderDeviceId.trim() : "";
+
+              if (!senderDeviceId || senderDeviceId === localDeviceId) {
+                continue;
+              }
+
+              pendingEvents.push({
+                conversationId: summaryConversationId,
+                senderDeviceId,
+                initEvent,
+              });
+            }
+          }
+
+          return pendingEvents;
+        }, []);
+
         const runGlobalHandshakeInitResponder = React.useCallback(async () => {
           const installationId = getOrCreateInstallationId();
           const localDeviceId = readStoredDeviceId();
@@ -3692,46 +3728,40 @@
             return;
           }
 
-          let summaries = conversationSummaries;
+          let pendingEvents = [];
 
-          if (!Array.isArray(summaries) || summaries.length === 0) {
-            try {
-              summaries = await listConversationSummaries(installationId);
-              setConversationSummaries((current) => (current.length === 0 ? summaries : current));
-            } catch {
+          try {
+            pendingEvents = await collectPendingHandshakeInitEvents(installationId, localDeviceId);
+          } catch {
+            // Fallback: keep existing selected-conversation scoped behavior when global collection fails.
+            if (!conversationId || !selectedRecipientDeviceId) {
               return;
             }
+
+            const initEvents = await listConversationHandshakeEvents(conversationId, installationId, localDeviceId, "init");
+            pendingEvents = initEvents
+              .map((initEvent) => ({
+                conversationId,
+                senderDeviceId: typeof initEvent?.senderDeviceId === "string" ? initEvent.senderDeviceId.trim() : "",
+                initEvent,
+              }))
+              .filter((entry) => entry.senderDeviceId && entry.senderDeviceId !== localDeviceId && entry.senderDeviceId === selectedRecipientDeviceId);
           }
 
-          for (const summary of summaries) {
-            const summaryConversationId = typeof summary?.conversationId === "string" ? summary.conversationId : "";
-            if (!summaryConversationId) {
+          for (const entry of pendingEvents) {
+            try {
+              await processPendingHandshakeInitEvent({
+                conversationId: entry.conversationId,
+                senderDeviceId: entry.senderDeviceId,
+                initEvent: entry.initEvent,
+                installationId,
+                localDeviceId,
+              });
+            } catch {
               continue;
             }
-
-            const initEvents = await listConversationHandshakeEvents(summaryConversationId, installationId, localDeviceId, "init");
-
-            for (const initEvent of initEvents) {
-              const senderDeviceId = typeof initEvent?.senderDeviceId === "string" ? initEvent.senderDeviceId : "";
-
-              if (!senderDeviceId || senderDeviceId === localDeviceId) {
-                continue;
-              }
-
-              try {
-                await processPendingHandshakeInitEvent({
-                  conversationId: summaryConversationId,
-                  senderDeviceId,
-                  initEvent,
-                  installationId,
-                  localDeviceId,
-                });
-              } catch {
-                continue;
-              }
-            }
           }
-        }, [conversationSummaries, processPendingHandshakeInitEvent]);
+        }, [collectPendingHandshakeInitEvents, conversationId, processPendingHandshakeInitEvent, selectedRecipientDeviceId]);
 
         React.useEffect(() => {
           globalHandshakeResponderRef.current = runGlobalHandshakeInitResponder;
