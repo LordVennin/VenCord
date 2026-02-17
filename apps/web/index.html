@@ -355,6 +355,24 @@
         justify-content: space-between;
         gap: 0.45rem;
       }
+
+      .presence-row {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+      }
+
+      .presence-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: #9ca3af;
+        display: inline-block;
+      }
+
+      .presence-dot.online {
+        background: #16a34a;
+      }
       .conversation-panel {
         border: 1px solid #e5e7eb;
         border-radius: 10px;
@@ -2108,6 +2126,24 @@
         return date.toLocaleString();
       }
 
+      function getPresenceLabel(presence) {
+        if (presence && presence.status === "online") {
+          return "Online";
+        }
+
+        const lastSeenAt = presence && typeof presence.lastSeenAt === "string" ? presence.lastSeenAt : "";
+
+        if (lastSeenAt) {
+          return `Last seen ${formatTimestamp(lastSeenAt)}`;
+        }
+
+        return "Last seen unavailable";
+      }
+
+      function isPresenceOnline(presence) {
+        return Boolean(presence && presence.status === "online");
+      }
+
       function buildAlgorithmMetadataRows(algorithm) {
         if (!algorithm || typeof algorithm !== "object") {
           return [];
@@ -2959,6 +2995,7 @@
             userId: typeof entry.userId === "string" ? entry.userId : "",
             username: entry.username.trim().toLowerCase(),
             displayName: typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName.trim() : entry.username,
+            presence: entry && typeof entry === "object" ? entry.presence || null : null,
             updatedAt: nowIso,
             createdAt: nowIso,
           };
@@ -3478,6 +3515,13 @@
                     "div",
                     { className: "conversation-panel" },
                     React.createElement("h2", null, "1:1 conversation"),
+                    activeConversation &&
+                      React.createElement(
+                        "div",
+                        { className: "muted presence-row" },
+                        React.createElement("span", { className: `presence-dot ${isPresenceOnline(activeConversation?.presence) ? "online" : ""}` }),
+                        React.createElement("span", null, getPresenceLabel(activeConversation?.presence))
+                      ),
                     React.createElement(
                       "label",
                       null,
@@ -3502,7 +3546,13 @@
                               "div",
                               null,
                               React.createElement("strong", null, entry.displayName || entry.username),
-                              React.createElement("div", { className: "muted" }, `@${entry.username}`)
+                              React.createElement("div", { className: "muted" }, `@${entry.username}`),
+                              React.createElement(
+                                "div",
+                                { className: "muted presence-row" },
+                                React.createElement("span", { className: `presence-dot ${isPresenceOnline(entry?.presence) ? "online" : ""}` }),
+                                React.createElement("span", null, getPresenceLabel(entry?.presence))
+                              )
                             ),
                             React.createElement(
                               "button",

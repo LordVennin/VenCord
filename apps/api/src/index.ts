@@ -9,6 +9,7 @@ import type { MessageEnvelope, RatchetMetadata } from "./models/messageEnvelope.
 import { MessageEnvelopeValidationError } from "./models/messageEnvelope.ts";
 import { RatchetSessionRepository } from "./models/ratchetSession.ts";
 import { DuplicateUsernameError, UserInputValidationError, UserRepository } from "./models/user.ts";
+import { calculateUserPresenceFromDevices } from "./presence.ts";
 
 const rawHost = (process.env.API_HOST ?? process.env.HOST ?? "0.0.0.0").trim();
 const host = rawHost || "0.0.0.0";
@@ -275,6 +276,10 @@ function resolveDeviceContext(req: IncomingMessage, sessionUserId: string, insta
   }
 
   return { deviceId: device.id };
+}
+
+function touchDeviceLastSeen(deviceId: string): void {
+  deviceRepository.touchLastSeen(deviceId);
 }
 
 function sendValidationError(res: ServerResponse, details: ValidationErrorDetail[], defaultMessage = "Validation failed"): void {
@@ -698,20 +703,23 @@ const server = createServer(async (req, res) => {
       excludeUserId: session.userId,
     });
 
+    const usersWithPresence = result.users.map((entry) => {
+      const presence = calculateUserPresenceFromDevices(deviceRepository.listActiveByUserId(entry.id));
+
+      return {
+        userId: entry.id,
+        username: entry.username,
+        displayName: entry.displayName,
+        presence,
+      };
+    });
+
     sendJson(res, 200, {
       query,
       limit,
       cursor,
       nextCursor: result.nextCursor,
-      users: result.users.map((entry) => ({
-        userId: entry.id,
-        username: entry.username,
-        displayName: entry.displayName,
-        presence: {
-          status: "unknown",
-          lastSeenAt: null,
-        },
-      })),
+      users: usersWithPresence,
     });
     return;
   }
@@ -971,6 +979,7 @@ const server = createServer(async (req, res) => {
     }
 
     const activeDevices = deviceRepository.listActiveByUserId(session.userId);
+    touchDeviceLastSeen(deviceContext.deviceId);
 
     const deviceKeysById = deviceKeyRepository.listByDeviceIdsAndUserId(activeDevices.map((device) => device.id), session.userId);
 
@@ -1034,6 +1043,8 @@ const server = createServer(async (req, res) => {
         });
         return;
       }
+
+      touchDeviceLastSeen(deviceContext.deviceId);
 
       try {
         const body = await parseJsonBody(req);
@@ -1118,6 +1129,8 @@ const server = createServer(async (req, res) => {
         });
         return;
       }
+
+      touchDeviceLastSeen(deviceContext.deviceId);
 
       try {
         const body = await parseJsonBody(req);
@@ -1275,6 +1288,8 @@ const server = createServer(async (req, res) => {
         return;
       }
 
+      touchDeviceLastSeen(deviceContext.deviceId);
+
       const conversationId = decodeURIComponent(conversationHandshakeMatch[1] ?? "").trim();
       const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
       const stage = requestUrl.searchParams.get("stage")?.trim();
@@ -1354,6 +1369,8 @@ const server = createServer(async (req, res) => {
         return;
       }
 
+      touchDeviceLastSeen(deviceContext.deviceId);
+
       const conversationId = decodeURIComponent(conversationMessageMatch[1] ?? "").trim();
       const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
 
@@ -1397,6 +1414,8 @@ const server = createServer(async (req, res) => {
         });
         return;
       }
+
+      touchDeviceLastSeen(deviceContext.deviceId);
 
       const requestedDeviceId = (inboxMatch[1] ?? "").trim();
 

@@ -481,6 +481,37 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+
+  if (req.method === "GET" && req.url) {
+    const pathname = new URL(req.url, `http://localhost:${port}`).pathname;
+
+    if (pathname === "/users" || pathname === "/users/search") {
+      const token = getSessionToken(req);
+
+      if (!token) {
+        respondUnauthorized(res);
+        return;
+      }
+
+      try {
+        const response = await fetch(`${apiBase}${req.url}`, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+
+        const body = await response.text();
+        res.writeHead(response.status, { "Content-Type": "application/json" });
+        res.end(body);
+      } catch {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "upstream_error", message: "failed to search users" }));
+      }
+
+      return;
+    }
+  }
+
   if (req.method === "GET" && req.url) {
     const userDeviceKeysMatch = new URL(req.url, `http://localhost:${port}`).pathname.match(/^\/users\/([^/]+)\/devices\/keys$/);
 
