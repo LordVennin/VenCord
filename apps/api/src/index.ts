@@ -391,6 +391,7 @@ function validateHandshakeEventPayload(body: unknown): {
 
 type ConversationMessagePostBody = {
   receiverDeviceId?: unknown;
+  recipientDeviceId?: unknown;
   envelope?: unknown;
   plaintext?: unknown;
   message?: unknown;
@@ -434,7 +435,10 @@ function validateEncryptedEnvelopePayload(body: unknown): {
     throw new BadRequestError("plaintext fields are not allowed for encrypted message envelopes");
   }
 
-  const receiverDeviceId = assertString(payload.receiverDeviceId, "receiverDeviceId");
+  const receiverDeviceId = assertString(
+    payload.receiverDeviceId !== undefined ? payload.receiverDeviceId : payload.recipientDeviceId,
+    "receiverDeviceId"
+  );
   const envelopeObj = assertObject(payload.envelope, "envelope");
 
   const aad = assertObject(envelopeObj.aad, "envelope.aad");
