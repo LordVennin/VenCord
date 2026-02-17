@@ -37,3 +37,15 @@ test("response event post is blocked when responsePayload.handshakeId is missing
   assert.match(html, /const responsePayloadHandshakeId = typeof payload\?\.payload\?\.handshakeId === "string" \? payload\.payload\.handshakeId\.trim\(\) : "";/);
   assert.match(html, /if \(!responseHandshakeId \|\| !responsePayloadHandshakeId\) \{/);
 });
+
+
+test("bootstrap + responder orchestration enforces idempotency, single-flight, and persisted diagnostics", () => {
+  assert.match(html, /const bootstrapSingleFlightRef = React\.useRef\(new Map\(\)\);/);
+  assert.match(html, /const HANDSHAKE_RESPONSE_MAX_RETRY_ATTEMPTS = 8;/);
+  assert.match(html, /if \(elapsedFromCreatedAt > HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS \|\| timeoutAttempt >= HANDSHAKE_RESPONSE_MAX_RETRY_ATTEMPTS\) \{/);
+  assert.match(html, /while \(isCurrentRun\(\) && elapsedMs <= HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS && attempt < HANDSHAKE_RESPONSE_MAX_RETRY_ATTEMPTS\) \{/);
+  assert.match(html, /markHandshakeProcessed\(conversationId, senderDeviceId, handshakeId\);/);
+  assert.match(html, /processedHandshakeIdsRef\.current\.delete\(getHandshakeProcessKey\(conversationId, senderDeviceId, handshakeId\)\);/);
+  assert.match(html, /diagnostics: \{\s*handshakeId: pendingRecord\.handshakeId,\s*attempts: timeoutAttempt,\s*lastInitEventAt,\s*lastResponseEventAt,\s*lastFallbackResponseEventAt,\s*\},/);
+  assert.match(html, /stage: "failed"/);
+});
