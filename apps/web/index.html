@@ -24,7 +24,7 @@
 
       .card {
         width: 100%;
-        max-width: 420px;
+        max-width: 960px;
         border-radius: 12px;
         background: #fff;
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
@@ -302,6 +302,59 @@
         width: fit-content;
       }
 
+
+      .chat-layout {
+        display: grid;
+        grid-template-columns: 260px 1fr;
+        gap: 0.8rem;
+      }
+
+      .conversation-list {
+        border: 1px solid #e5e7eb;
+        border-radius: 10px;
+        background: #fff;
+        padding: 0.6rem;
+        display: grid;
+        gap: 0.45rem;
+        align-content: start;
+        max-height: 560px;
+        overflow: auto;
+      }
+
+      .conversation-list button {
+        text-align: left;
+      }
+
+      .conversation-list-item {
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        background: #f9fafb;
+        color: #111827;
+      }
+
+      .conversation-list-item.active {
+        border-color: #93c5fd;
+        background: #eff6ff;
+      }
+
+      .search-result-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: grid;
+        gap: 0.4rem;
+      }
+
+      .search-result-item {
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        padding: 0.55rem;
+        background: #fff;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.45rem;
+      }
       .conversation-panel {
         border: 1px solid #e5e7eb;
         border-radius: 10px;
@@ -1688,6 +1741,72 @@
         }
       }
 
+      function buildConversationListStorageKey(localUsername) {
+        return `conversation_list_v1:${(localUsername || "").trim().toLowerCase()}`;
+      }
+
+      function deriveConversationIdFromUsernames(localUsername, remoteUsername) {
+        const normalizedLocal = (localUsername || "").trim().toLowerCase();
+        const normalizedRemote = (remoteUsername || "").trim().toLowerCase();
+
+        if (!normalizedLocal || !normalizedRemote) {
+          return "";
+        }
+
+        return `dm:${[normalizedLocal, normalizedRemote].sort().join(":")}`;
+      }
+
+      function readStoredConversations(localUsername) {
+        if (typeof window === "undefined") {
+          return [];
+        }
+
+        const key = buildConversationListStorageKey(localUsername);
+
+        if (!key.endsWith(":")) {
+          try {
+            const raw = window.localStorage.getItem(key);
+            const parsed = raw ? JSON.parse(raw) : [];
+
+            if (!Array.isArray(parsed)) {
+              return [];
+            }
+
+            return parsed.filter((entry) => entry && typeof entry === "object" && typeof entry.conversationId === "string");
+          } catch {
+            return [];
+          }
+        }
+
+        return [];
+      }
+
+      function saveStoredConversations(localUsername, conversations) {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        const key = buildConversationListStorageKey(localUsername);
+
+        if (key.endsWith(":")) {
+          return;
+        }
+
+        try {
+          window.localStorage.setItem(key, JSON.stringify(conversations));
+        } catch {
+          // noop
+        }
+      }
+
+      function upsertStoredConversation(localUsername, record) {
+        const existing = readStoredConversations(localUsername);
+        const deduped = existing.filter((entry) => entry.conversationId !== record.conversationId);
+        const next = [record, ...deduped].sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+        saveStoredConversations(localUsername, next);
+        return next;
+      }
+
       function clearStoredDeviceId() {
         if (typeof window === "undefined") {
           return;
@@ -2499,7 +2618,12 @@
         const [showPrivateKeyDebug, setShowPrivateKeyDebug] = useState(false);
         const [privateKeyDebugStatus, setPrivateKeyDebugStatus] = useState("");
         const [deviceConsistencyWarning, setDeviceConsistencyWarning] = useState(null);
-        const [recipientUsername, setRecipientUsername] = useState("");
+        const [recipientSearchQuery, setRecipientSearchQuery] = useState("");
+        const [recipientSearchResults, setRecipientSearchResults] = useState([]);
+        const [recipientSearchError, setRecipientSearchError] = useState("");
+        const [isSearchingRecipients, setIsSearchingRecipients] = useState(false);
+        const [conversationList, setConversationList] = useState([]);
+        const [selectedConversationId, setSelectedConversationId] = useState("");
         const [recipientDevices, setRecipientDevices] = useState([]);
         const [recipientError, setRecipientError] = useState("");
         const [selectedRecipientDeviceId, setSelectedRecipientDeviceId] = useState("");
@@ -2678,11 +2802,9 @@
         const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
         const canShowPrivateKeyDebug = true;
         const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
-        const normalizedRecipientUsername = recipientUsername.trim().toLowerCase();
-        const conversationId =
-          localUsername && normalizedRecipientUsername
-            ? `dm:${[localUsername, normalizedRecipientUsername].sort().join(":")}`
-            : "";
+        const activeConversation = conversationList.find((entry) => entry.conversationId === selectedConversationId) || null;
+        const normalizedRecipientUsername = activeConversation?.username ? activeConversation.username.trim().toLowerCase() : "";
+        const conversationId = activeConversation?.conversationId || "";
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -2739,6 +2861,123 @@
             setDeviceActionBusyId("");
           }
         }
+
+        React.useEffect(() => {
+          if (!localUsername) {
+            setConversationList([]);
+            setSelectedConversationId("");
+            return;
+          }
+
+          let isActive = true;
+
+          async function loadConversations() {
+            const localOnly = readStoredConversations(localUsername);
+            const byId = new Map(localOnly.map((entry) => [entry.conversationId, entry]));
+
+            try {
+              const response = await fetch("/conversations/summaries");
+              const body = await response.json().catch(() => ({}));
+              const summaries = Array.isArray(body?.conversations) ? body.conversations : [];
+
+              for (const summary of summaries) {
+                if (!summary || typeof summary !== "object" || typeof summary.conversationId !== "string") {
+                  continue;
+                }
+
+                const existing = byId.get(summary.conversationId) || {};
+                byId.set(summary.conversationId, {
+                  ...existing,
+                  ...summary,
+                  updatedAt: typeof summary.updatedAt === "string" ? summary.updatedAt : existing.updatedAt || new Date().toISOString(),
+                });
+              }
+            } catch {
+              // offline or endpoint unavailable: keep local-only entries
+            }
+
+            const merged = Array.from(byId.values()).sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+            saveStoredConversations(localUsername, merged);
+
+            if (!isActive) {
+              return;
+            }
+
+            setConversationList(merged);
+            setSelectedConversationId((current) => (current && merged.some((entry) => entry.conversationId === current) ? current : merged[0]?.conversationId || ""));
+          }
+
+          loadConversations();
+
+          return () => {
+            isActive = false;
+          };
+        }, [localUsername]);
+
+        async function searchRecipients() {
+          const query = recipientSearchQuery.trim();
+
+          if (!query) {
+            setRecipientSearchResults([]);
+            setRecipientSearchError("");
+            return;
+          }
+
+          try {
+            setIsSearchingRecipients(true);
+            setRecipientSearchError("");
+            const response = await fetch(`/users/search?q=${encodeURIComponent(query)}&limit=8`);
+            const body = await response.json().catch(() => ({}));
+
+            if (!response.ok) {
+              throw new Error(body && typeof body.message === "string" ? body.message : "Unable to search users.");
+            }
+
+            setRecipientSearchResults(Array.isArray(body?.users) ? body.users : []);
+          } catch (error) {
+            setRecipientSearchResults([]);
+            setRecipientSearchError(error instanceof Error ? error.message : "Unable to search users.");
+          } finally {
+            setIsSearchingRecipients(false);
+          }
+        }
+
+        function startConversationFromUser(entry) {
+          if (!entry || typeof entry.username !== "string" || !localUsername) {
+            return;
+          }
+
+          const conversationId = deriveConversationIdFromUsernames(localUsername, entry.username);
+
+          if (!conversationId) {
+            return;
+          }
+
+          const nowIso = new Date().toISOString();
+          const record = {
+            conversationId,
+            userId: typeof entry.userId === "string" ? entry.userId : "",
+            username: entry.username.trim().toLowerCase(),
+            displayName: typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName.trim() : entry.username,
+            updatedAt: nowIso,
+            createdAt: nowIso,
+          };
+
+          const next = upsertStoredConversation(localUsername, record);
+          setConversationList(next);
+          setSelectedConversationId(conversationId);
+          setMessages([]);
+          setChatError("");
+          setChatStatus("Conversation ready. You can send a message when recipient keys are available.");
+        }
+
+        React.useEffect(() => {
+          const timeout = setTimeout(() => {
+            searchRecipients();
+          }, 250);
+
+          return () => clearTimeout(timeout);
+        }, [recipientSearchQuery]);
 
         async function loadRecipientDevices() {
           if (!normalizedRecipientUsername) {
@@ -3210,91 +3449,139 @@
                 ),
                 React.createElement(
                   "div",
-                  { className: "conversation-panel" },
-                  React.createElement("h2", null, "1:1 conversation"),
+                  { className: "chat-layout" },
                   React.createElement(
-                    "label",
-                    null,
-                    "Recipient username",
-                    React.createElement("input", {
-                      value: recipientUsername,
-                      onChange: (event) => {
-                        setRecipientUsername(event.target.value);
-                        setChatError("");
-                        setMessages([]);
-                      },
-                      placeholder: "alice",
-                    })
-                  ),
-                  recipientError && React.createElement("div", { className: "error-box" }, recipientError),
-                  React.createElement(
-                    "label",
-                    null,
-                    "Recipient device",
-                    React.createElement(
-                      "select",
-                      {
-                        value: selectedRecipientDeviceId,
-                        onChange: (event) => {
-                          setSelectedRecipientDeviceId(event.target.value);
-                          setMessages([]);
-                          setChatStatus("");
+                    "div",
+                    { className: "conversation-list" },
+                    React.createElement("strong", null, "Conversations"),
+                    conversationList.length === 0 && React.createElement("div", { className: "muted" }, "No conversations yet."),
+                    conversationList.map((entry) =>
+                      React.createElement(
+                        "button",
+                        {
+                          key: entry.conversationId,
+                          type: "button",
+                          className: `conversation-list-item ${selectedConversationId === entry.conversationId ? "active" : ""}`,
+                          onClick: () => {
+                            setSelectedConversationId(entry.conversationId);
+                            setMessages([]);
+                            setChatStatus("");
+                            setChatError("");
+                          },
                         },
-                      },
-                      React.createElement("option", { value: "" }, recipientDevices.length > 0 ? "Select device" : "No devices"),
-                      recipientDevices.map((entry) =>
-                        React.createElement("option", { key: entry.deviceId, value: entry.deviceId }, `${entry.deviceId} · ${entry.fingerprint || "no fingerprint"}`)
+                        React.createElement("strong", null, entry.displayName || entry.username),
+                        React.createElement("div", { className: "muted" }, `@${entry.username || "unknown"}`)
                       )
                     )
                   ),
-                  React.createElement("div", { className: "timestamp" }, `Conversation ID: ${conversationId || "Unavailable"}`),
-                  deliveryBadges.length > 0 &&
-                    React.createElement(
-                      "div",
-                      { className: "status-badge-row" },
-                      deliveryBadges.map((badge) =>
-                        React.createElement("span", { key: badge.key, className: `status-badge ${badge.className}` }, badge.label)
-                      )
-                    ),
-                  chatStatus && React.createElement("div", { className: "success-box" }, chatStatus),
-                  chatError && React.createElement("div", { className: "error-box" }, chatError),
                   React.createElement(
                     "div",
-                    { className: "message-list" },
-                    messages.length === 0 && React.createElement("div", { className: "muted" }, "No messages yet."),
-                    messages.map((entry) =>
+                    { className: "conversation-panel" },
+                    React.createElement("h2", null, "1:1 conversation"),
+                    React.createElement(
+                      "label",
+                      null,
+                      "Search users",
+                      React.createElement("input", {
+                        value: recipientSearchQuery,
+                        onChange: (event) => setRecipientSearchQuery(event.target.value),
+                        placeholder: "Search by username or display name",
+                      })
+                    ),
+                    isSearchingRecipients && React.createElement("div", { className: "muted" }, "Searching..."),
+                    recipientSearchError && React.createElement("div", { className: "error-box" }, recipientSearchError),
+                    recipientSearchResults.length > 0 &&
+                      React.createElement(
+                        "ul",
+                        { className: "search-result-list" },
+                        recipientSearchResults.map((entry) =>
+                          React.createElement(
+                            "li",
+                            { key: entry.userId || entry.username, className: "search-result-item" },
+                            React.createElement(
+                              "div",
+                              null,
+                              React.createElement("strong", null, entry.displayName || entry.username),
+                              React.createElement("div", { className: "muted" }, `@${entry.username}`)
+                            ),
+                            React.createElement(
+                              "button",
+                              { type: "button", onClick: () => startConversationFromUser(entry) },
+                              "Start conversation"
+                            )
+                          )
+                        )
+                      ),
+                    recipientError && React.createElement("div", { className: "error-box" }, recipientError),
+                    React.createElement("div", { className: "timestamp" }, `Conversation ID: ${conversationId || "Unavailable"}`),
+                    React.createElement(
+                      "label",
+                      null,
+                      "Recipient device",
+                      React.createElement(
+                        "select",
+                        {
+                          value: selectedRecipientDeviceId,
+                          onChange: (event) => {
+                            setSelectedRecipientDeviceId(event.target.value);
+                            setMessages([]);
+                            setChatStatus("");
+                          },
+                        },
+                        React.createElement("option", { value: "" }, recipientDevices.length > 0 ? "Select device" : "No devices"),
+                        recipientDevices.map((entry) =>
+                          React.createElement("option", { key: entry.deviceId, value: entry.deviceId }, `${entry.deviceId} · ${entry.fingerprint || "no fingerprint"}`)
+                        )
+                      )
+                    ),
+                    deliveryBadges.length > 0 &&
                       React.createElement(
                         "div",
-                        { key: entry.id, className: `message-item ${entry.sender === "me" ? "me" : ""}` },
-                        React.createElement("strong", null, entry.sender === "me" ? "You" : "Peer"),
-                        React.createElement("div", null, entry.text),
-                        React.createElement("div", { className: "timestamp" }, `counter=${entry.counter}`)
-                      )
-                    )
-                  ),
-                  React.createElement(
-                    "label",
-                    null,
-                    "Message",
-                    React.createElement("textarea", {
-                      rows: 3,
-                      value: composerText,
-                      onChange: (event) => setComposerText(event.target.value),
-                      placeholder: "Write encrypted message",
-                    })
-                  ),
-                  React.createElement(
-                    "div",
-                    { className: "button-row" },
+                        { className: "status-badge-row" },
+                        deliveryBadges.map((badge) =>
+                          React.createElement("span", { key: badge.key, className: `status-badge ${badge.className}` }, badge.label)
+                        )
+                      ),
+                    chatStatus && React.createElement("div", { className: "success-box" }, chatStatus),
+                    chatError && React.createElement("div", { className: "error-box" }, chatError),
                     React.createElement(
-                      "button",
-                      { type: "button", onClick: handleSendMessage, disabled: isSendingMessage || !selectedRecipientDeviceId || !composerText.trim() },
-                      isSendingMessage ? "Sending..." : "Send encrypted"
+                      "div",
+                      { className: "message-list" },
+                      messages.length === 0 && React.createElement("div", { className: "muted" }, "No messages yet."),
+                      messages.map((entry) =>
+                        React.createElement(
+                          "div",
+                          { key: entry.id, className: `message-item ${entry.sender === "me" ? "me" : ""}` },
+                          React.createElement("strong", null, entry.sender === "me" ? "You" : "Peer"),
+                          React.createElement("div", null, entry.text),
+                          React.createElement("div", { className: "timestamp" }, `counter=${entry.counter}`)
+                        )
+                      )
                     ),
                     React.createElement(
-                      "button",
-                      { type: "button", className: "secondary-button", onClick: pollConversationMessages, disabled: !selectedRecipientDeviceId },
-                      "Sync inbound"
+                      "label",
+                      null,
+                      "Message",
+                      React.createElement("textarea", {
+                        rows: 3,
+                        value: composerText,
+                        onChange: (event) => setComposerText(event.target.value),
+                        placeholder: "Write encrypted message",
+                      })
+                    ),
+                    React.createElement(
+                      "div",
+                      { className: "button-row" },
+                      React.createElement(
+                        "button",
+                        { type: "button", onClick: handleSendMessage, disabled: isSendingMessage || !selectedRecipientDeviceId || !composerText.trim() || !conversationId },
+                        isSendingMessage ? "Sending..." : "Send encrypted"
+                      ),
+                      React.createElement(
+                        "button",
+                        { type: "button", className: "secondary-button", onClick: pollConversationMessages, disabled: !selectedRecipientDeviceId || !conversationId },
+                        "Sync inbound"
+                      )
                     )
                   )
                 ),
