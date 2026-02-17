@@ -2721,6 +2721,8 @@
         const previousConversationIdRef = React.useRef("");
         const pollConversationMessagesRef = React.useRef(async () => {});
         const globalHandshakeResponderRef = React.useRef(async () => {});
+        const handshakeResponderInFlightRef = React.useRef(false);
+        const pendingHandshakeResponderRunRef = React.useRef(false);
         const processedHandshakeIdsRef = React.useRef(new Set());
         const recipientDeviceKeyCacheRef = React.useRef(new Map());
         const bootstrapRunIdRef = React.useRef(0);
@@ -2732,7 +2734,7 @@
         }, [recipientDevices, selectedRecipientDeviceId]);
 
         const getHandshakeProcessKey = React.useCallback((conversationId, senderDeviceId, handshakeId) => {
-          return `${conversationId}:${senderDeviceId}:${handshakeId}`;
+          return handshakeId || `${conversationId}:${senderDeviceId}:${handshakeId}`;
         }, []);
 
         const hasProcessedHandshake = React.useCallback(
@@ -3194,11 +3196,22 @@
           const installationId = getOrCreateInstallationId();
           const localDeviceId = readStoredDeviceId();
 
-          if (!installationId || !localDeviceId || conversationSummaries.length === 0) {
+          if (!installationId || !localDeviceId) {
             return;
           }
 
-          for (const summary of conversationSummaries) {
+          let summaries = conversationSummaries;
+
+          if (!Array.isArray(summaries) || summaries.length === 0) {
+            try {
+              summaries = await listConversationSummaries(installationId);
+              setConversationSummaries((current) => (current.length === 0 ? summaries : current));
+            } catch {
+              return;
+            }
+          }
+
+          for (const summary of summaries) {
             const summaryConversationId = typeof summary?.conversationId === "string" ? summary.conversationId : "";
             const peerUsername = typeof summary?.peer?.username === "string" ? summary.peer.username.trim().toLowerCase() : "";
 
@@ -4198,20 +4211,38 @@
         }, [selectedRecipientDeviceId, conversationId, recipientDevices, connectionStatus]);
 
         React.useEffect(() => {
+          const installationId = getOrCreateInstallationId();
+          const localDeviceId = readStoredDeviceId();
+
+          if (!installationId || !localDeviceId) {
+            return;
+          }
+
           let cancelled = false;
-          let inFlight = false;
 
           const runBackgroundHandshakeSync = async () => {
-            if (cancelled || inFlight) {
+            if (cancelled) {
               return;
             }
 
-            inFlight = true;
+            if (handshakeResponderInFlightRef.current) {
+              pendingHandshakeResponderRunRef.current = true;
+              return;
+            }
+
+            handshakeResponderInFlightRef.current = true;
 
             try {
               await runGlobalHandshakeInitResponder();
             } finally {
-              inFlight = false;
+              handshakeResponderInFlightRef.current = false;
+
+              if (!cancelled && pendingHandshakeResponderRunRef.current) {
+                pendingHandshakeResponderRunRef.current = false;
+                window.setTimeout(() => {
+                  runBackgroundHandshakeSync();
+                }, 0);
+              }
             }
           };
 
