@@ -1255,15 +1255,81 @@
         };
       }
 
-      async function completeHandshakeWithResponse(responsePayload, localDeviceId, remoteIdentityPublicJwk) {
+      function buildHandshakeResponseApplyMismatchError(message, details = {}) {
+        const error = new Error(message);
+        error.code = "HANDSHAKE_RESPONSE_PAYLOAD_MISMATCH";
+        error.details = details;
+        return error;
+      }
+
+      function isHandshakeResponseApplyMismatchError(error) {
+        return Boolean(error && typeof error === "object" && error.code === "HANDSHAKE_RESPONSE_PAYLOAD_MISMATCH");
+      }
+
+      async function fetchPeerDeviceKeyEntry(username, peerDeviceId) {
+        if (!username || !peerDeviceId) {
+          return null;
+        }
+
+        const response = await fetch(`/users/${encodeURIComponent(username)}/devices/keys`);
+        const body = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error(getApiErrorMessage(body, "Unable to load recipient devices."));
+        }
+
+        const keys = Array.isArray(body?.keys) ? body.keys : [];
+        return keys.find((entry) => entry?.deviceId === peerDeviceId) || null;
+      }
+
+      async function completeHandshakeWithResponse(responsePayload, localDeviceId, peerUsername, expectedRemoteDeviceId) {
         if (!responsePayload || responsePayload.version !== HANDSHAKE_PAYLOAD_VERSION) {
           throw new Error("Unsupported handshake payload version.");
+        }
+
+        const expectedSenderDeviceId = typeof expectedRemoteDeviceId === "string" ? expectedRemoteDeviceId.trim() : "";
+        const senderDeviceId = typeof responsePayload?.senderDeviceId === "string" ? responsePayload.senderDeviceId.trim() : "";
+
+        if (!expectedSenderDeviceId || senderDeviceId !== expectedSenderDeviceId) {
+          throw buildHandshakeResponseApplyMismatchError("Handshake response sender device mismatch. Refresh recipient devices and restart secure chat setup.", {
+            expectedRemoteDeviceId: expectedSenderDeviceId,
+            actualSenderDeviceId: senderDeviceId || "unknown",
+            handshakeId: responsePayload?.handshakeId || "",
+          });
+        }
+
+        const senderDeviceKeyEntry = await fetchPeerDeviceKeyEntry(peerUsername, senderDeviceId);
+
+        if (!senderDeviceKeyEntry || typeof senderDeviceKeyEntry.publicKey !== "string") {
+          throw buildHandshakeResponseApplyMismatchError(
+            `Handshake response references unknown recipient device key (${senderDeviceId}). Refresh recipient devices and restart secure chat setup.`,
+            {
+              expectedRemoteDeviceId: expectedSenderDeviceId,
+              actualSenderDeviceId: senderDeviceId,
+              handshakeId: responsePayload?.handshakeId || "",
+            }
+          );
+        }
+
+        const expectedFingerprint = typeof senderDeviceKeyEntry.fingerprint === "string" ? senderDeviceKeyEntry.fingerprint : "";
+
+        if (expectedFingerprint && responsePayload?.identity?.fingerprint !== expectedFingerprint) {
+          throw buildHandshakeResponseApplyMismatchError(
+            `Handshake identity fingerprint mismatch for device ${senderDeviceId}. Refresh recipient devices and restart secure chat setup.`,
+            {
+              expectedRemoteDeviceId: expectedSenderDeviceId,
+              actualSenderDeviceId: senderDeviceId,
+              expectedFingerprint,
+              payloadFingerprint: responsePayload?.identity?.fingerprint || "",
+              handshakeId: responsePayload?.handshakeId || "",
+            }
+          );
         }
 
         const session = await readStoredHandshakeSession(
           responsePayload.conversationId,
           localDeviceId,
-          responsePayload.senderDeviceId,
+          senderDeviceId,
           {
             role: "initiator",
             handshakeId: responsePayload.handshakeId,
@@ -1283,6 +1349,7 @@
         };
         delete verificationPayload.identity.signature;
 
+        const remoteIdentityPublicJwk = await importRemoteIdentityPublicJwkFromSpki(senderDeviceKeyEntry.publicKey);
         const remoteVerifyKey = await importDeviceIdentityPublicKey(remoteIdentityPublicJwk);
         const signatureValid = await crypto.subtle.verify(
           { name: "RSA-PSS", saltLength: 32 },
@@ -1342,7 +1409,7 @@
         await saveStoredHandshakeSession(
           responsePayload.conversationId,
           localDeviceId,
-          responsePayload.senderDeviceId,
+          senderDeviceId,
           canonicalSession,
           {
             role: "canonical",
@@ -2210,15 +2277,7 @@
         }
 
         try {
-          const response = await fetch(`/users/${encodeURIComponent(username)}/devices/keys`);
-          const body = await response.json().catch(() => ({}));
-
-          if (!response.ok) {
-            return "";
-          }
-
-          const keys = Array.isArray(body?.keys) ? body.keys : [];
-          const peerEntry = keys.find((entry) => entry?.deviceId === peerDeviceId);
+          const peerEntry = await fetchPeerDeviceKeyEntry(username, peerDeviceId);
           return typeof peerEntry?.fingerprint === "string" ? peerEntry.fingerprint : "";
         } catch {
           return "";
@@ -3548,7 +3607,7 @@
             );
 
             if (pendingMatch) {
-              await completeHandshakeWithResponse(pendingMatch.payload, localDeviceId, remotePublicJwk);
+              await completeHandshakeWithResponse(pendingMatch.payload, localDeviceId, normalizedRecipientUsername, remoteDeviceId);
               const establishedFromPending = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
               if (!establishedFromPending || establishedFromPending.stage !== "established") {
@@ -3669,7 +3728,7 @@
             });
           }
 
-          await completeHandshakeWithResponse(matched.payload, localDeviceId, remotePublicJwk);
+          await completeHandshakeWithResponse(matched.payload, localDeviceId, normalizedRecipientUsername, remoteDeviceId);
           const established = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
           if (!established || established.stage !== "established") {
@@ -4260,6 +4319,21 @@
               await establishBootstrap();
             } catch (error) {
               if (!isCurrentRun()) {
+                return;
+              }
+
+              if (isHandshakeResponseApplyMismatchError(error)) {
+                await clearStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
+                await loadRecipientDevices();
+                const mismatchMessage =
+                  error instanceof Error && error.message
+                    ? `${error.message} Auto-apply was blocked; select a refreshed recipient device and restart secure chat setup.`
+                    : "Handshake response mismatch detected. Auto-apply was blocked; refresh recipient devices and restart secure chat setup.";
+                failBootstrap(mismatchMessage, {
+                  ...(bootstrapDiagnosticsRef.current || {}),
+                  ...(error?.details || {}),
+                  reason: "handshake-response-payload-mismatch",
+                });
                 return;
               }
 
