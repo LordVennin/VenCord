@@ -1599,7 +1599,46 @@
           throw new Error(getApiErrorMessage(body, "Failed to read handshake events."));
         }
 
-        return Array.isArray(body.events) ? body.events : [];
+        const events = Array.isArray(body.events) ? body.events : [];
+
+        if (NODE_ENV !== "production") {
+          const malformedLegacyEvents = events.filter((entry) => {
+            if (!entry || typeof entry !== "object") {
+              return false;
+            }
+
+            const payload = entry.payload && typeof entry.payload === "object" ? entry.payload : null;
+            if (!payload) {
+              return false;
+            }
+
+            const payloadVersion = typeof payload.version === "string" ? payload.version.trim() : "";
+            return !payloadVersion;
+          });
+
+          if (malformedLegacyEvents.length > 0) {
+            console.debug("[secure-session:handshake-legacy-malformed-detected]", {
+              conversationId,
+              senderDeviceId: senderDeviceId || "",
+              stage: stage || "",
+              malformedCount: malformedLegacyEvents.length,
+              eventIds: malformedLegacyEvents.map((entry) => (typeof entry?.id === "string" ? entry.id : "")).filter(Boolean),
+            });
+          }
+        }
+
+        return events;
+      }
+
+      function isLegacyMalformedHandshakeEvent(entry) {
+        const payload = entry?.payload && typeof entry.payload === "object" ? entry.payload : null;
+
+        if (!payload) {
+          return false;
+        }
+
+        const payloadVersion = typeof payload.version === "string" ? payload.version.trim() : "";
+        return !payloadVersion;
       }
 
       function isHandshakePendingError(error) {
@@ -1620,6 +1659,7 @@
 
         let matchingEvent = null;
         let handshakeIdViolation = null;
+        let legacyMalformedCandidateCount = 0;
 
         for (const entry of normalizedEvents) {
           const payload = entry.payload && typeof entry.payload === "object" ? entry.payload : null;
@@ -1639,6 +1679,30 @@
 
           if (!payload) {
             mismatchReasons.push("missing payload");
+          }
+
+          if (isLegacyMalformedHandshakeEvent(entry)) {
+            const responseHandshakeId = typeof entry?.handshakeId === "string" ? entry.handshakeId.trim() : "";
+            const isCandidateEvent =
+              entry.stage === "response" &&
+              entry.senderDeviceId === remoteDeviceId &&
+              payload?.recipientDeviceId === localDeviceId &&
+              responseHandshakeId === handshakeId;
+
+            if (isCandidateEvent) {
+              legacyMalformedCandidateCount += 1;
+
+              if (NODE_ENV !== "production") {
+                console.debug("[secure-session:handshake-response-legacy-malformed-ignored]", {
+                  handshakeId,
+                  remoteDeviceId,
+                  localDeviceId,
+                  responseEvent: entry,
+                });
+              }
+
+              continue;
+            }
           }
 
           const responseHandshakeId = typeof entry?.handshakeId === "string" ? entry.handshakeId.trim() : "";
@@ -1682,12 +1746,13 @@
         return {
           matchingEvent,
           handshakeIdViolation,
+          legacyMalformedCandidateCount,
         };
       }
 
       async function findHandshakeResponseEvent(conversationId, installationId, localDeviceId, remoteDeviceId, handshakeId) {
         const responseEvents = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "response");
-        const { matchingEvent, handshakeIdViolation } = findMatchingHandshakeResponseEvent(responseEvents, {
+        const { matchingEvent, handshakeIdViolation, legacyMalformedCandidateCount } = findMatchingHandshakeResponseEvent(responseEvents, {
           handshakeId,
           remoteDeviceId,
           localDeviceId,
@@ -1697,6 +1762,7 @@
           matchingEvent,
           responseEvents,
           handshakeIdViolation,
+          legacyMalformedCandidateCount,
         };
       }
 
@@ -1722,6 +1788,8 @@
           responseEvents: targeted.responseEvents,
           fallbackResponseEvents,
           handshakeIdViolation: targeted.handshakeIdViolation || fallbackMatchResult.handshakeIdViolation,
+          legacyMalformedCandidateCount:
+            Number(targeted.legacyMalformedCandidateCount || 0) + Number(fallbackMatchResult.legacyMalformedCandidateCount || 0),
           usedFallbackPoll: true,
         };
       }
@@ -3726,6 +3794,7 @@
                 responseEvents,
                 fallbackResponseEvents,
                 handshakeIdViolation,
+                legacyMalformedCandidateCount,
                 usedFallbackPoll,
               } = useFallbackPoll
                 ? await findHandshakeResponseEventWithFallback(conversationId, installationId, localDeviceId, remoteDeviceId, handshakeId)
@@ -3734,6 +3803,7 @@
               matched = matchingEvent;
               latestResponseEvents = Array.isArray(responseEvents) ? responseEvents : [];
               latestFallbackResponseEvents = Array.isArray(fallbackResponseEvents) ? fallbackResponseEvents : [];
+              const onlyMalformedLegacyResponsesFound = !matchingEvent && Number(legacyMalformedCandidateCount || 0) > 0;
 
               if (handshakeIdViolation) {
                 const idMismatchError = buildHandshakeProtocolError(
@@ -3753,6 +3823,21 @@
 
               if (matched) {
                 break;
+              }
+
+              if (onlyMalformedLegacyResponsesFound) {
+                return {
+                  matched: null,
+                  elapsedMs: Number.isFinite(createdAtMs) ? Math.max(0, Date.now() - createdAtMs) : Date.now() - startedAt,
+                  timeoutAttempt,
+                  initCountFromLatestPoll: countHandshakeStageEvents(attemptContext?.latestInitEvents, handshakeId),
+                  responseCountFromLatestPoll: countHandshakeStageEvents(latestResponseEvents, handshakeId),
+                  responseCountFromFallbackPoll: countHandshakeStageEvents(latestFallbackResponseEvents, handshakeId),
+                  lastInitEventAt: toIsoOrEmpty(latestEventTimestamp(attemptContext?.latestInitEvents)),
+                  lastResponseEventAt: toIsoOrEmpty(latestEventTimestamp(latestResponseEvents)),
+                  lastFallbackResponseEventAt: toIsoOrEmpty(latestEventTimestamp(latestFallbackResponseEvents)),
+                  onlyMalformedLegacyResponsesFound: true,
+                };
               }
 
               timeoutAttempt += 1;
@@ -3791,6 +3876,7 @@
               lastInitEventAt: toIsoOrEmpty(latestEventTimestamp(attemptContext?.latestInitEvents)),
               lastResponseEventAt: toIsoOrEmpty(latestEventTimestamp(latestResponseEvents)),
               lastFallbackResponseEventAt: toIsoOrEmpty(latestEventTimestamp(latestFallbackResponseEvents)),
+              onlyMalformedLegacyResponsesFound: false,
             };
           };
 
@@ -3837,6 +3923,7 @@
               lastInitEventAt,
               lastResponseEventAt,
               lastFallbackResponseEventAt,
+              onlyMalformedLegacyResponsesFound,
             } = await pollForResponseWithFallback(
               pendingAttemptContext,
               Number.isFinite(existing?.pendingHandshake?.attemptCount) ? existing.pendingHandshake.attemptCount : 0
@@ -3873,43 +3960,78 @@
               return establishedFromPending;
             }
 
-            const waitDiagnostics = await collectHandshakeWaitDiagnostics(conversationId, installationId, remoteDeviceId);
-            await saveStoredHandshakeSession(
-              conversationId,
-              localDeviceId,
-              remoteDeviceId,
-              {
-                ...existing,
-                pendingHandshake: {
-                  ...pendingRecord,
-                  attemptCount: timeoutAttempt,
-                  diagnostics: {
-                    handshakeId: pendingRecord.handshakeId,
-                    attempts: timeoutAttempt,
-                    lastInitEventAt,
-                    lastResponseEventAt,
-                    lastFallbackResponseEventAt,
+            if (onlyMalformedLegacyResponsesFound) {
+              if (NODE_ENV !== "production") {
+                console.debug("[secure-session:handshake-response-legacy-malformed-reset]", {
+                  conversationId,
+                  remoteDeviceId,
+                  localDeviceId,
+                  staleHandshakeId: pendingRecord.handshakeId,
+                });
+              }
+
+              await saveStoredHandshakeSession(
+                conversationId,
+                localDeviceId,
+                remoteDeviceId,
+                {
+                  ...existing,
+                  stage: "failed",
+                  pendingHandshake: {
+                    ...pendingRecord,
+                    finalState: "failed",
+                    failedAt: new Date().toISOString(),
+                    reason: "legacy-malformed-response",
                   },
                 },
-              },
-              {
-                role: "initiator",
-                handshakeId: pendingRecord.handshakeId,
-              }
-            );
+                {
+                  role: "initiator",
+                  handshakeId: pendingRecord.handshakeId,
+                }
+              );
 
-            throw buildHandshakePendingError("Still waiting on peer device handshake…", {
-              handshakeId: pendingRecord.handshakeId,
-              createdAt: pendingRecord.createdAt,
-              elapsedMs: pendingElapsedMs,
-              selectedRecipientDeviceId: remoteDeviceId,
-              timeoutAttempt,
-              reason: resolveHandshakeFailureReason(initCountFromLatestPoll, responseCountFromLatestPoll + responseCountFromFallbackPoll),
-              initCountFromLatestPoll,
-              responseCountFromLatestPoll,
-              responseCountFromFallbackPoll,
-              ...waitDiagnostics,
-            });
+              existing = null;
+            }
+
+            if (!onlyMalformedLegacyResponsesFound) {
+              const waitDiagnostics = await collectHandshakeWaitDiagnostics(conversationId, installationId, remoteDeviceId);
+              await saveStoredHandshakeSession(
+                conversationId,
+                localDeviceId,
+                remoteDeviceId,
+                {
+                  ...existing,
+                  pendingHandshake: {
+                    ...pendingRecord,
+                    attemptCount: timeoutAttempt,
+                    diagnostics: {
+                      handshakeId: pendingRecord.handshakeId,
+                      attempts: timeoutAttempt,
+                      lastInitEventAt,
+                      lastResponseEventAt,
+                      lastFallbackResponseEventAt,
+                    },
+                  },
+                },
+                {
+                  role: "initiator",
+                  handshakeId: pendingRecord.handshakeId,
+                }
+              );
+
+              throw buildHandshakePendingError("Still waiting on peer device handshake…", {
+                handshakeId: pendingRecord.handshakeId,
+                createdAt: pendingRecord.createdAt,
+                elapsedMs: pendingElapsedMs,
+                selectedRecipientDeviceId: remoteDeviceId,
+                timeoutAttempt,
+                reason: resolveHandshakeFailureReason(initCountFromLatestPoll, responseCountFromLatestPoll + responseCountFromFallbackPoll),
+                initCountFromLatestPoll,
+                responseCountFromLatestPoll,
+                responseCountFromFallbackPoll,
+                ...waitDiagnostics,
+              });
+            }
           }
 
           const initPayload = await createHandshakeInitPayload(conversationId, localDeviceId, remoteDeviceId, remotePublicJwk);
