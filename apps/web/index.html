@@ -2725,13 +2725,23 @@
         const pendingHandshakeResponderRunRef = React.useRef(false);
         const processedHandshakeIdsRef = React.useRef(new Set());
         const recipientDeviceKeyCacheRef = React.useRef(new Map());
-        const bootstrapRunIdRef = React.useRef(0);
+        const recipientPublicKeyByDeviceIdRef = React.useRef(new Map());
+        const bootstrapRunTokenRef = React.useRef(0);
+        const bootstrapInFlightRef = React.useRef({ token: 0, contextKey: "" });
+        const bootstrapDiagnosticsRef = React.useRef({});
         const preparingTimeoutRef = React.useRef(null);
 
-        const selectedRecipientPublicKey = React.useMemo(() => {
-          const recipient = recipientDevices.find((entry) => entry?.deviceId === selectedRecipientDeviceId);
-          return typeof recipient?.publicKey === "string" ? recipient.publicKey : "";
-        }, [recipientDevices, selectedRecipientDeviceId]);
+        React.useEffect(() => {
+          const next = new Map();
+
+          for (const entry of recipientDevices) {
+            if (entry?.deviceId && typeof entry?.publicKey === "string") {
+              next.set(entry.deviceId, entry.publicKey);
+            }
+          }
+
+          recipientPublicKeyByDeviceIdRef.current = next;
+        }, [recipientDevices]);
 
         const getHandshakeProcessKey = React.useCallback((conversationId, senderDeviceId, handshakeId) => {
           return handshakeId || `${conversationId}:${senderDeviceId}:${handshakeId}`;
@@ -3885,20 +3895,45 @@
         pollConversationMessagesRef.current = pollConversationMessages;
 
         React.useEffect(() => {
+          const contextKey = `${conversationId}:${selectedRecipientDeviceId}`;
+
           if (!selectedRecipientDeviceId || !conversationId) {
+            if (bootstrapInFlightRef.current.contextKey !== contextKey) {
+              bootstrapInFlightRef.current = { token: 0, contextKey: "" };
+            }
             setSessionStatus("idle");
             return;
           }
 
-          bootstrapRunIdRef.current += 1;
-          const runId = bootstrapRunIdRef.current;
-          const isCurrentRun = () => bootstrapRunIdRef.current === runId;
-          const bootstrapTimeoutMessage =
-            "Secure chat setup timed out after 15 seconds. Verify the peer device is online, then use \"Retry secure chat setup\".";
+          const runToken = bootstrapRunTokenRef.current + 1;
+          bootstrapRunTokenRef.current = runToken;
+          bootstrapInFlightRef.current = { token: runToken, contextKey };
+          bootstrapDiagnosticsRef.current = {
+            conversationId,
+            remoteDeviceId: selectedRecipientDeviceId,
+            handshakeId: "",
+            timeoutAttempt: 0,
+            bootstrapAttempt: sessionBootstrapAttempt + 1,
+          };
 
-          const failBootstrap = (message) => {
+          const isCurrentRun = () => {
+            const active = bootstrapInFlightRef.current;
+            return active.token === runToken && active.contextKey === contextKey;
+          };
+
+          const failBootstrap = (message, diagnostics = {}) => {
             if (!isCurrentRun()) {
               return;
+            }
+
+            bootstrapDiagnosticsRef.current = {
+              ...bootstrapDiagnosticsRef.current,
+              ...diagnostics,
+            };
+
+            if (preparingTimeoutRef.current !== null) {
+              window.clearTimeout(preparingTimeoutRef.current);
+              preparingTimeoutRef.current = null;
             }
 
             setSessionStatus("failed");
@@ -3911,15 +3946,48 @@
               return;
             }
 
+            if (preparingTimeoutRef.current !== null) {
+              window.clearTimeout(preparingTimeoutRef.current);
+              preparingTimeoutRef.current = null;
+            }
+
             setSessionStatus("established");
             setChatError("");
             setChatStatus("Secure chat ready.");
             await pollConversationMessages();
           };
 
+          const transitionToPreparing = () => {
+            if (!isCurrentRun()) {
+              return;
+            }
+
+            if (preparingTimeoutRef.current !== null) {
+              window.clearTimeout(preparingTimeoutRef.current);
+              preparingTimeoutRef.current = null;
+            }
+
+            setSessionStatus("preparing");
+            setChatError("");
+            setChatStatus("");
+
+            preparingTimeoutRef.current = window.setTimeout(() => {
+              if (!isCurrentRun()) {
+                return;
+              }
+
+              const diagnostics = bootstrapDiagnosticsRef.current || {};
+              failBootstrap(
+                `Secure chat setup timed out after ${Math.round(PREPARING_UI_TIMEOUT_MS / 1000)} seconds. Confirm the peer device is online and retry secure chat setup. (handshakeId: ${diagnostics.handshakeId || "unknown"}, remoteDeviceId: ${diagnostics.remoteDeviceId || selectedRecipientDeviceId}, attempts: ${Number(diagnostics.timeoutAttempt || 0) + 1})`,
+                diagnostics
+              );
+            }, PREPARING_UI_TIMEOUT_MS);
+          };
+
           async function bootstrapSecureConversation() {
             const localDeviceId = readStoredDeviceId();
             const installationId = getOrCreateInstallationId();
+            const selectedRecipientPublicKey = recipientPublicKeyByDeviceIdRef.current.get(selectedRecipientDeviceId) || "";
 
             if (!localDeviceId) {
               failBootstrap("Missing local device id. Re-run device setup.");
@@ -3936,30 +4004,17 @@
               return;
             }
 
-            if (!isCurrentRun()) {
-              return;
-            }
-
-            setSessionStatus("preparing");
-            setChatError("");
-            setChatStatus("");
+            transitionToPreparing();
 
             try {
               const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(selectedRecipientPublicKey);
-              await Promise.race([
-                (async () => {
-                  await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId);
+              await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId);
 
-                  if (!isCurrentRun()) {
-                    return;
-                  }
+              if (!isCurrentRun()) {
+                return;
+              }
 
-                  await establishBootstrap();
-                })(),
-                new Promise((_, reject) => {
-                  window.setTimeout(() => reject(new Error(bootstrapTimeoutMessage)), BOOTSTRAP_HARD_TIMEOUT_MS);
-                }),
-              ]);
+              await establishBootstrap();
             } catch (error) {
               if (!isCurrentRun()) {
                 return;
@@ -3970,7 +4025,15 @@
                 let elapsedMs = Number.isFinite(pendingCreatedAt) ? Math.max(0, Date.now() - pendingCreatedAt) : 0;
                 let attempt = 0;
 
-                setSessionStatus("waiting");
+                bootstrapDiagnosticsRef.current = {
+                  ...bootstrapDiagnosticsRef.current,
+                  ...error?.details,
+                  handshakeId: error?.details?.handshakeId || bootstrapDiagnosticsRef.current.handshakeId || "",
+                  remoteDeviceId: error?.details?.selectedRecipientDeviceId || selectedRecipientDeviceId,
+                  timeoutAttempt: Number(error?.details?.timeoutAttempt || 0),
+                };
+
+                setSessionStatus("preparing");
                 setChatError("");
                 setChatStatus("Still waiting on peer device…");
 
@@ -4006,56 +4069,49 @@
                       ? Math.max(0, Date.now() - retryCreatedAt)
                       : elapsedMs + backoffMs;
                     attempt += 1;
+                    bootstrapDiagnosticsRef.current = {
+                      ...bootstrapDiagnosticsRef.current,
+                      ...retryError?.details,
+                      handshakeId: retryError?.details?.handshakeId || bootstrapDiagnosticsRef.current.handshakeId || "",
+                      remoteDeviceId: retryError?.details?.selectedRecipientDeviceId || selectedRecipientDeviceId,
+                      timeoutAttempt: Number(retryError?.details?.timeoutAttempt || 0),
+                    };
                   }
                 }
 
-                failBootstrap("Handshake is still pending. Confirm the peer device is active, then use \"Retry secure chat setup\".");
+                const diagnostics = bootstrapDiagnosticsRef.current || {};
+                failBootstrap(
+                  `Handshake is still pending. Confirm the peer device is active, then retry secure chat setup. (handshakeId: ${diagnostics.handshakeId || "unknown"}, remoteDeviceId: ${diagnostics.remoteDeviceId || selectedRecipientDeviceId}, attempts: ${Number(diagnostics.timeoutAttempt || 0) + 1})`,
+                  diagnostics
+                );
                 return;
               }
 
               const fallbackMessage = error instanceof Error ? error.message : "Unable to prepare secure chat.";
               const timeoutMessage = "Handshake response did not arrive in time. Retry secure chat setup.";
-              const finalMessage = fallbackMessage === timeoutMessage ? bootstrapTimeoutMessage : fallbackMessage;
+              const diagnostics = bootstrapDiagnosticsRef.current || {};
+              const finalMessage =
+                fallbackMessage === timeoutMessage
+                  ? `Secure chat setup timed out. Confirm the peer device is online and retry secure chat setup. (handshakeId: ${diagnostics.handshakeId || "unknown"}, remoteDeviceId: ${diagnostics.remoteDeviceId || selectedRecipientDeviceId}, attempts: ${Number(diagnostics.timeoutAttempt || 0) + 1})`
+                  : fallbackMessage;
 
-              failBootstrap(finalMessage);
+              failBootstrap(finalMessage, diagnostics);
             }
           }
 
           bootstrapSecureConversation();
 
           return () => {
-            if (bootstrapRunIdRef.current === runId) {
-              bootstrapRunIdRef.current += 1;
-            }
-          };
-        }, [selectedRecipientDeviceId, selectedRecipientPublicKey, conversationId, sessionBootstrapAttempt]);
-
-        React.useEffect(() => {
-          if (preparingTimeoutRef.current !== null) {
-            window.clearTimeout(preparingTimeoutRef.current);
-            preparingTimeoutRef.current = null;
-          }
-
-          if (sessionStatus !== "preparing") {
-            return;
-          }
-
-          preparingTimeoutRef.current = window.setTimeout(() => {
-            bootstrapRunIdRef.current += 1;
-            setSessionStatus("failed");
-            setChatStatus("");
-            setChatError(
-              "Handshake is taking too long; peer device may be inactive. Retry secure chat setup."
-            );
-          }, PREPARING_UI_TIMEOUT_MS);
-
-          return () => {
             if (preparingTimeoutRef.current !== null) {
               window.clearTimeout(preparingTimeoutRef.current);
               preparingTimeoutRef.current = null;
             }
+
+            if (bootstrapInFlightRef.current.token === runToken && bootstrapInFlightRef.current.contextKey === contextKey) {
+              bootstrapInFlightRef.current = { token: 0, contextKey: "" };
+            }
           };
-        }, [sessionStatus]);
+        }, [conversationId, selectedRecipientDeviceId, sessionBootstrapAttempt]);
 
         React.useEffect(() => {
           const installationId = getOrCreateInstallationId();
@@ -4198,7 +4254,7 @@
         }, [deviceId]);
 
         React.useEffect(() => {
-          if (!selectedRecipientDeviceId || !conversationId || recipientDevices.length === 0) {
+          if (!selectedRecipientDeviceId || !conversationId) {
             return;
           }
 
@@ -4208,7 +4264,7 @@
           }, pollIntervalMs);
 
           return () => clearInterval(interval);
-        }, [selectedRecipientDeviceId, conversationId, recipientDevices, connectionStatus]);
+        }, [selectedRecipientDeviceId, conversationId, connectionStatus]);
 
         React.useEffect(() => {
           const installationId = getOrCreateInstallationId();
