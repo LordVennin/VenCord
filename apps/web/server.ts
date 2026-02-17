@@ -56,7 +56,9 @@ function getSessionCookieConfig(isHttpsRequest: boolean): SessionCookieConfig {
   };
 }
 
-const appRoutes = new Set(["/", "/register", "/login", "/app", "/device-setup"]);
+const publicAppRoutes = new Set(["/", "/register", "/login"]);
+const guardedAppRoutes = new Set(["/app", "/device-setup"]);
+const appRoutes = new Set([...publicAppRoutes, ...guardedAppRoutes]);
 
 type SessionPayload = {
   sub: string;
@@ -198,6 +200,20 @@ function isHttpsRequest(req: IncomingMessage): boolean {
 
 const server = createServer(async (req, res) => {
   if (req.method === "GET" && req.url && appRoutes.has(new URL(req.url, `http://localhost:${port}`).pathname)) {
+    const pathname = new URL(req.url, `http://localhost:${port}`).pathname;
+
+    if (guardedAppRoutes.has(pathname)) {
+      const cookies = parseCookies(req.headers.cookie);
+      const token = cookies[getSessionCookieName()] ?? "";
+      const session = token ? readSessionFromToken(token) : null;
+
+      if (!session) {
+        res.writeHead(302, { Location: `/login?next=${encodeURIComponent(pathname)}` });
+        res.end();
+        return;
+      }
+    }
+
     const htmlTemplate = await readFile(new URL("./index.html", import.meta.url), "utf-8");
     const html = htmlTemplate
       .replace("__NODE_ENV__", String(process.env.NODE_ENV ?? "production"))
