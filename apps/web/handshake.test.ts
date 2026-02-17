@@ -41,6 +41,8 @@ test("response event post is blocked when responsePayload.handshakeId is missing
 
 test("bootstrap + responder orchestration enforces idempotency, single-flight, and persisted diagnostics", () => {
   assert.match(html, /const bootstrapSingleFlightRef = React\.useRef\(new Map\(\)\);/);
+  assert.match(html, /const processedHandshakeIdsRef = React\.useRef\(readProcessedHandshakeIds\(\)\);/);
+  assert.match(html, /persistProcessedHandshakeIds\(processedHandshakeIdsRef\.current\);/);
   assert.match(html, /const HANDSHAKE_RESPONSE_MAX_RETRY_ATTEMPTS = 8;/);
   assert.match(html, /if \(elapsedFromCreatedAt > HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS \|\| timeoutAttempt >= HANDSHAKE_RESPONSE_MAX_RETRY_ATTEMPTS\) \{/);
   assert.match(html, /while \(isCurrentRun\(\) && elapsedMs <= HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS && attempt < HANDSHAKE_RESPONSE_MAX_RETRY_ATTEMPTS\) \{/);
@@ -48,4 +50,9 @@ test("bootstrap + responder orchestration enforces idempotency, single-flight, a
   assert.match(html, /processedHandshakeIdsRef\.current\.delete\(getHandshakeProcessKey\(conversationId, senderDeviceId, handshakeId\)\);/);
   assert.match(html, /diagnostics: \{\s*handshakeId: pendingRecord\.handshakeId,\s*attempts: timeoutAttempt,\s*lastInitEventAt,\s*lastResponseEventAt,\s*lastFallbackResponseEventAt,\s*\},/);
   assert.match(html, /stage: "failed"/);
+});
+
+test("timeout reason text distinguishes missing responder acknowledgment", () => {
+  assert.match(html, /return "Init was posted, but peer response worker never acknowledged";/);
+  assert.match(html, /return "Init event not yet observed by peer device responder";/);
 });

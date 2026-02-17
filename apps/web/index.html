@@ -425,6 +425,7 @@
       const HANDSHAKE_SESSION_DB_NAME = "auth_app_handshake_sessions";
       const HANDSHAKE_SESSION_DB_VERSION = 1;
       const HANDSHAKE_SESSION_STORE_NAME = "sessions";
+      const HANDSHAKE_PROCESSED_IDS_STORAGE_KEY = "handshake_processed_ids_v1";
       const REALTIME_FALLBACK_POLL_MS = 6000;
       const REALTIME_ACTIVE_POLL_MS = 20000;
       const REALTIME_MAX_BACKOFF_MS = 30000;
@@ -655,6 +656,42 @@
       function clearConversationCursorForPeer(conversationId, localDeviceId, peerDeviceId) {
         saveStoredConversationCursor(conversationId, localDeviceId, peerDeviceId, "");
         saveStoredConversationCursor(conversationId, localDeviceId, "", "");
+      }
+
+      function readProcessedHandshakeIds() {
+        if (typeof window === "undefined" || !window.sessionStorage) {
+          return new Set();
+        }
+
+        try {
+          const raw = window.sessionStorage.getItem(HANDSHAKE_PROCESSED_IDS_STORAGE_KEY);
+
+          if (!raw) {
+            return new Set();
+          }
+
+          const parsed = JSON.parse(raw);
+
+          if (!Array.isArray(parsed)) {
+            return new Set();
+          }
+
+          return new Set(parsed.filter((entry) => typeof entry === "string" && entry));
+        } catch {
+          return new Set();
+        }
+      }
+
+      function persistProcessedHandshakeIds(processedIds) {
+        if (typeof window === "undefined" || !window.sessionStorage) {
+          return;
+        }
+
+        try {
+          window.sessionStorage.setItem(HANDSHAKE_PROCESSED_IDS_STORAGE_KEY, JSON.stringify(Array.from(processedIds)));
+        } catch {
+          // ignore quota/storage availability issues
+        }
       }
 
       function openHandshakeSessionDatabase() {
@@ -1814,11 +1851,11 @@
 
       function resolveHandshakeFailureReason(initCount, responseCount) {
         if (initCount <= 0) {
-          return "No init acknowledged by peer";
+          return "Init event not yet observed by peer device responder";
         }
 
         if (responseCount <= 0) {
-          return "Init seen, response missing";
+          return "Init was posted, but peer response worker never acknowledged";
         }
 
         return "Response received but failed to apply";
@@ -3134,7 +3171,7 @@
         const globalHandshakeResponderRef = React.useRef(async () => {});
         const handshakeResponderInFlightRef = React.useRef(false);
         const pendingHandshakeResponderRunRef = React.useRef(false);
-        const processedHandshakeIdsRef = React.useRef(new Set());
+        const processedHandshakeIdsRef = React.useRef(readProcessedHandshakeIds());
         const recipientDeviceKeyCacheRef = React.useRef(new Map());
         const recipientPublicKeyByDeviceIdRef = React.useRef(new Map());
         const bootstrapRunTokenRef = React.useRef(0);
@@ -3168,19 +3205,23 @@
         const markHandshakeProcessed = React.useCallback(
           (conversationId, senderDeviceId, handshakeId) => {
             processedHandshakeIdsRef.current.add(getHandshakeProcessKey(conversationId, senderDeviceId, handshakeId));
+            persistProcessedHandshakeIds(processedHandshakeIdsRef.current);
           },
           [getHandshakeProcessKey]
         );
 
         const resolveRemotePublicJwkForHandshake = React.useCallback(
-          async (peerUsername, senderDeviceId) => {
-            const selectedRecipientMatch = recipientDevices.find(
-              (entry) => entry?.deviceId === senderDeviceId && typeof entry?.publicKey === "string"
-            );
+          async (senderDeviceId) => {
+            const knownPublicKey = recipientPublicKeyByDeviceIdRef.current.get(senderDeviceId);
 
-            if (selectedRecipientMatch?.publicKey) {
-              return importRemoteIdentityPublicJwkFromSpki(selectedRecipientMatch.publicKey);
+            if (knownPublicKey) {
+              return importRemoteIdentityPublicJwkFromSpki(knownPublicKey);
             }
+
+            const summaryUsername = conversationSummaries
+              .find((entry) => entry?.peer?.deviceId === senderDeviceId && typeof entry?.peer?.username === "string")
+              ?.peer?.username;
+            const peerUsername = typeof summaryUsername === "string" ? summaryUsername.trim().toLowerCase() : "";
 
             if (!peerUsername) {
               return null;
@@ -3213,7 +3254,7 @@
 
             return importRemoteIdentityPublicJwkFromSpki(senderPublicKey);
           },
-          [recipientDevices]
+          [conversationSummaries]
         );
 
         React.useEffect(() => {
@@ -3565,7 +3606,7 @@
         }, [normalizedRecipientUsername]);
 
         const processPendingHandshakeInitEvent = React.useCallback(
-          async ({ conversationId, peerUsername, senderDeviceId, initEvent, installationId, localDeviceId }) => {
+          async ({ conversationId, senderDeviceId, initEvent, installationId, localDeviceId }) => {
             if (!initEvent?.payload || typeof initEvent.payload !== "object") {
               return false;
             }
@@ -3591,7 +3632,7 @@
               return false;
             }
 
-            const remotePublicJwk = await resolveRemotePublicJwkForHandshake(peerUsername, senderDeviceId);
+            const remotePublicJwk = await resolveRemotePublicJwkForHandshake(senderDeviceId);
 
             if (!remotePublicJwk) {
               return false;
@@ -3625,6 +3666,7 @@
               setIncomingHandshakeNotice("Incoming secure session request accepted");
             } catch (error) {
               processedHandshakeIdsRef.current.delete(getHandshakeProcessKey(conversationId, senderDeviceId, handshakeId));
+              persistProcessedHandshakeIds(processedHandshakeIdsRef.current);
               throw error;
             }
 
@@ -3663,9 +3705,7 @@
 
           for (const summary of summaries) {
             const summaryConversationId = typeof summary?.conversationId === "string" ? summary.conversationId : "";
-            const peerUsername = typeof summary?.peer?.username === "string" ? summary.peer.username.trim().toLowerCase() : "";
-
-            if (!summaryConversationId || !peerUsername) {
+            if (!summaryConversationId) {
               continue;
             }
 
@@ -3681,7 +3721,6 @@
               try {
                 await processPendingHandshakeInitEvent({
                   conversationId: summaryConversationId,
-                  peerUsername,
                   senderDeviceId,
                   initEvent,
                   installationId,
