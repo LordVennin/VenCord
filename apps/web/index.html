@@ -1386,6 +1386,39 @@
         };
       }
 
+      async function findHandshakeResponseEventWithFallback(conversationId, installationId, remoteDeviceId, handshakeId) {
+        const targeted = await findHandshakeResponseEvent(conversationId, installationId, remoteDeviceId, handshakeId);
+
+        if (targeted.matchingEvent) {
+          return {
+            ...targeted,
+            usedFallbackPoll: false,
+          };
+        }
+
+        const fallbackResponseEvents = await listConversationHandshakeEvents(conversationId, installationId, "", "response");
+        const fallbackMatch = fallbackResponseEvents
+          .map((entry) => (entry && typeof entry === "object" ? entry : null))
+          .find((entry) => entry && entry.handshakeId === handshakeId && entry.payload && typeof entry.payload === "object");
+
+        return {
+          matchingEvent: fallbackMatch,
+          responseEvents: targeted.responseEvents,
+          fallbackResponseEvents,
+          usedFallbackPoll: true,
+        };
+      }
+
+      function logHandshakeTimeoutAttemptDiagnostic({ attempt, elapsedMs, remoteDeviceId, handshakeId, usedFallbackPoll }) {
+        console.warn("[secure-session:handshake-timeout-attempt]", {
+          attempt,
+          elapsedMs,
+          remoteDeviceId,
+          handshakeId,
+          usedFallbackPoll,
+        });
+      }
+
       async function listConversationSummaries(installationId) {
         const response = await fetch(`/conversations/summaries?installationId=${encodeURIComponent(installationId)}`, {
           headers: { "x-device-id": readStoredDeviceId() },
@@ -3200,6 +3233,61 @@
             }
           }
 
+          const pollForResponseWithFallback = async (handshakeId, createdAt, initialAttempt) => {
+            let matched = null;
+            let latestResponseEvents = [];
+            let latestFallbackResponseEvents = [];
+            let timeoutAttempt = initialAttempt;
+            const createdAtMs = Date.parse(createdAt || "");
+            const startedAt = Date.now();
+
+            while (!matched) {
+              const elapsedFromStart = Date.now() - startedAt;
+              const elapsedFromCreatedAt = Number.isFinite(createdAtMs) ? Math.max(0, Date.now() - createdAtMs) : elapsedFromStart;
+
+              if (elapsedFromCreatedAt > HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS) {
+                break;
+              }
+
+              const useFallbackPoll = elapsedFromStart >= HANDSHAKE_RESPONSE_INITIAL_WAIT_MS;
+              const {
+                matchingEvent,
+                responseEvents,
+                fallbackResponseEvents,
+                usedFallbackPoll,
+              } = useFallbackPoll
+                ? await findHandshakeResponseEventWithFallback(conversationId, installationId, remoteDeviceId, handshakeId)
+                : await findHandshakeResponseEvent(conversationId, installationId, remoteDeviceId, handshakeId);
+
+              matched = matchingEvent;
+              latestResponseEvents = Array.isArray(responseEvents) ? responseEvents : [];
+              latestFallbackResponseEvents = Array.isArray(fallbackResponseEvents) ? fallbackResponseEvents : [];
+
+              if (matched) {
+                break;
+              }
+
+              timeoutAttempt += 1;
+              logHandshakeTimeoutAttemptDiagnostic({
+                attempt: timeoutAttempt,
+                elapsedMs: elapsedFromCreatedAt,
+                remoteDeviceId,
+                handshakeId,
+                usedFallbackPoll: Boolean(usedFallbackPoll),
+              });
+
+              await new Promise((resolve) => setTimeout(resolve, HANDSHAKE_RESPONSE_POLL_INTERVAL_MS));
+            }
+
+            return {
+              matched,
+              latestResponseEvents,
+              latestFallbackResponseEvents,
+              elapsedMs: Number.isFinite(createdAtMs) ? Math.max(0, Date.now() - createdAtMs) : Date.now() - startedAt,
+              timeoutAttempt,
+            };
+          };
+
           if (existing?.stage === "awaiting-response" && existing?.pendingHandshake?.handshakeId) {
             const pendingRecord = existing.pendingHandshake;
             const createdAtMs = Date.parse(pendingRecord.createdAt || "");
@@ -3210,11 +3298,16 @@
               throw new Error("Handshake response did not arrive in time. Retry secure chat setup.");
             }
 
-            const { matchingEvent: pendingMatch } = await findHandshakeResponseEvent(
-              conversationId,
-              installationId,
-              remoteDeviceId,
-              pendingRecord.handshakeId
+            const {
+              matched: pendingMatch,
+              latestResponseEvents,
+              latestFallbackResponseEvents,
+              elapsedMs: pendingElapsedMs,
+              timeoutAttempt,
+            } = await pollForResponseWithFallback(
+              pendingRecord.handshakeId,
+              pendingRecord.createdAt,
+              Number.isFinite(existing?.pendingHandshake?.attemptCount) ? existing.pendingHandshake.attemptCount : 0
             );
 
             if (pendingMatch) {
@@ -3229,12 +3322,22 @@
             }
 
             const waitDiagnostics = await collectHandshakeWaitDiagnostics(conversationId, installationId, remoteDeviceId);
+            await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
+              ...existing,
+              pendingHandshake: {
+                ...pendingRecord,
+                attemptCount: timeoutAttempt,
+              },
+            });
 
-            throw buildHandshakePendingError("Waiting for peer device handshake…", {
+            throw buildHandshakePendingError("Still waiting on peer device handshake…", {
               handshakeId: pendingRecord.handshakeId,
               createdAt: pendingRecord.createdAt,
-              elapsedMs,
+              elapsedMs: pendingElapsedMs,
               selectedRecipientDeviceId: remoteDeviceId,
+              timeoutAttempt,
+              responseCountFromLatestPoll: latestResponseEvents.length,
+              responseCountFromFallbackPoll: latestFallbackResponseEvents.length,
               ...waitDiagnostics,
             });
           }
@@ -3247,26 +3350,12 @@
             payload: initPayload,
           });
 
-          let matched = null;
-          let latestResponseEvents = [];
-          const startedAt = Date.now();
-
-          while (!matched && Date.now() - startedAt < HANDSHAKE_RESPONSE_INITIAL_WAIT_MS) {
-            const { matchingEvent, responseEvents } = await findHandshakeResponseEvent(
-              conversationId,
-              installationId,
-              remoteDeviceId,
-              initPayload.handshakeId
-            );
-            matched = matchingEvent;
-            latestResponseEvents = Array.isArray(responseEvents) ? responseEvents : [];
-
-            if (matched) {
-              break;
-            }
-
-            await new Promise((resolve) => setTimeout(resolve, HANDSHAKE_RESPONSE_POLL_INTERVAL_MS));
-          }
+          const {
+            matched,
+            latestResponseEvents,
+            latestFallbackResponseEvents,
+            timeoutAttempt,
+          } = await pollForResponseWithFallback(initPayload.handshakeId, new Date().toISOString(), 0);
 
           if (!matched) {
             const pendingRecord = {
@@ -3274,6 +3363,7 @@
               remoteDeviceId,
               handshakeId: initPayload.handshakeId,
               createdAt: new Date().toISOString(),
+              attemptCount: timeoutAttempt,
             };
             const pendingSession = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
@@ -3287,12 +3377,14 @@
 
             const waitDiagnostics = await collectHandshakeWaitDiagnostics(conversationId, installationId, remoteDeviceId);
 
-            throw buildHandshakePendingError("Waiting for peer device handshake…", {
+            throw buildHandshakePendingError("Still waiting on peer device handshake…", {
               handshakeId: initPayload.handshakeId,
               createdAt: pendingRecord.createdAt,
               elapsedMs: 0,
               selectedRecipientDeviceId: remoteDeviceId,
+              timeoutAttempt,
               responseCountFromLatestPoll: latestResponseEvents.length,
+              responseCountFromFallbackPoll: latestFallbackResponseEvents.length,
               ...waitDiagnostics,
             });
           }
@@ -3852,18 +3944,21 @@
 
                 setSessionStatus("waiting");
                 setChatError("");
-                setChatStatus("Waiting for peer device handshake…");
+                setChatStatus("Still waiting on peer device…");
 
                 while (isActive && elapsedMs <= HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS) {
                   const backoffMs = Math.min(
                     HANDSHAKE_RESPONSE_BACKOFF_BASE_MS * 2 ** attempt,
                     HANDSHAKE_RESPONSE_BACKOFF_MAX_MS
                   );
+                  setChatStatus(`Still waiting on peer device… retrying secure handshake (${attempt + 1})`);
                   await new Promise((resolve) => setTimeout(resolve, backoffMs));
 
                   if (!isActive) {
                     return;
                   }
+
+                  await clearStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
 
                   try {
                     await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId);
@@ -3891,7 +3986,7 @@
 
                 setSessionStatus("failed");
                 setChatStatus("");
-                setChatError(buildHandshakeTimeoutHint(recipientDevices.length));
+                setChatError(`${buildHandshakeTimeoutHint(recipientDevices.length)} Use "Retry secure chat setup" to try again.`);
                 return;
               }
 
@@ -4320,7 +4415,7 @@
                         React.createElement(
                           "div",
                           { className: "muted" },
-                          sessionStatus === "waiting" ? "Waiting for peer device handshake…" : "Preparing secure chat…"
+                          sessionStatus === "waiting" ? chatStatus || "Still waiting on peer device…" : "Preparing secure chat…"
                         ),
                       React.createElement(
                         "button",
