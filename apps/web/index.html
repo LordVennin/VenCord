@@ -1154,6 +1154,13 @@
           throw new Error("Handshake init payload must include a non-empty handshakeId.");
         }
 
+        const conversationId = typeof payload?.conversationId === "string" ? payload.conversationId.trim() : "";
+        const initSenderDeviceId = typeof payload?.senderDeviceId === "string" ? payload.senderDeviceId.trim() : "";
+
+        if (!conversationId || !initSenderDeviceId) {
+          throw new Error("Handshake init payload missing required conversation/device metadata.");
+        }
+
         const localDeviceRecord = await readStoredDeviceKeyRecord(localDeviceId);
 
         if (!localDeviceRecord) {
@@ -1203,9 +1210,9 @@
         const material = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "responder");
 
         await saveStoredHandshakeSession(
-          payload.conversationId,
+          conversationId,
           localDeviceId,
-          payload.senderDeviceId,
+          initSenderDeviceId,
           {
             stage: "established",
             handshakeId: incomingHandshakeId,
@@ -1226,10 +1233,10 @@
         const responseUnsignedPayload = {
           version: HANDSHAKE_PAYLOAD_VERSION,
           handshakeId: incomingHandshakeId,
-          conversationId: payload.conversationId,
+          conversationId,
           stage: "response",
           senderDeviceId: localDeviceId,
-          recipientDeviceId: payload.senderDeviceId,
+          recipientDeviceId: initSenderDeviceId,
           keyAgreement: {
             algorithm: "ECDH-P256",
             publicKey: toBase64(localAgreementPublicRaw),
@@ -1459,6 +1466,14 @@
       }
 
       async function postConversationHandshakeEvent(conversationId, installationId, payload) {
+        if (payload?.stage === "response") {
+          const responseHandshakeId = typeof payload?.handshakeId === "string" ? payload.handshakeId.trim() : "";
+
+          if (!responseHandshakeId) {
+            throw new Error("Handshake response event requires a non-empty handshakeId.");
+          }
+        }
+
         const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/handshake?installationId=${encodeURIComponent(installationId)}`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "x-device-id": readStoredDeviceId() },
@@ -3400,9 +3415,20 @@
               return false;
             }
 
-            const handshakeId = typeof initEvent.handshakeId === "string" ? initEvent.handshakeId : initEvent.payload.handshakeId;
+            const handshakeId = typeof initEvent.handshakeId === "string" ? initEvent.handshakeId.trim() : "";
 
-            if (!handshakeId || hasProcessedHandshake(conversationId, senderDeviceId, handshakeId)) {
+            if (!handshakeId || initEvent.payload.handshakeId !== handshakeId) {
+              console.warn("[handshake:init-malformed]", {
+                conversationId,
+                senderDeviceId,
+                eventHandshakeId: handshakeId || "",
+                payloadHandshakeId:
+                  typeof initEvent?.payload?.handshakeId === "string" ? initEvent.payload.handshakeId.trim() : "",
+              });
+              return false;
+            }
+
+            if (hasProcessedHandshake(conversationId, senderDeviceId, handshakeId)) {
               return false;
             }
 
@@ -3694,6 +3720,21 @@
             );
 
             if (pendingMatch) {
+              const eventHandshakeId = typeof pendingMatch?.handshakeId === "string" ? pendingMatch.handshakeId.trim() : "";
+              const payloadHandshakeId = typeof pendingMatch?.payload?.handshakeId === "string" ? pendingMatch.payload.handshakeId.trim() : "";
+
+              if (eventHandshakeId !== payloadHandshakeId) {
+                console.warn("[secure-session:handshake-response-malformed]", {
+                  reason: "handshakeId mismatch between event and payload",
+                  eventHandshakeId,
+                  payloadHandshakeId,
+                  responseEvent: pendingMatch,
+                });
+                throw new Error(
+                  `Malformed handshake response event: handshakeId mismatch (event=${eventHandshakeId || "missing"}, payload=${payloadHandshakeId || "missing"}).`
+                );
+              }
+
               await completeHandshakeWithResponse(pendingMatch.payload, localDeviceId, normalizedRecipientUsername, remoteDeviceId);
               const establishedFromPending = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
@@ -3813,6 +3854,21 @@
               responseCountFromFallbackPoll,
               ...waitDiagnostics,
             });
+          }
+
+          const eventHandshakeId = typeof matched?.handshakeId === "string" ? matched.handshakeId.trim() : "";
+          const payloadHandshakeId = typeof matched?.payload?.handshakeId === "string" ? matched.payload.handshakeId.trim() : "";
+
+          if (eventHandshakeId !== payloadHandshakeId) {
+            console.warn("[secure-session:handshake-response-malformed]", {
+              reason: "handshakeId mismatch between event and payload",
+              eventHandshakeId,
+              payloadHandshakeId,
+              responseEvent: matched,
+            });
+            throw new Error(
+              `Malformed handshake response event: handshakeId mismatch (event=${eventHandshakeId || "missing"}, payload=${payloadHandshakeId || "missing"}).`
+            );
           }
 
           await completeHandshakeWithResponse(matched.payload, localDeviceId, normalizedRecipientUsername, remoteDeviceId);
