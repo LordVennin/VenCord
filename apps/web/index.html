@@ -367,6 +367,7 @@
       const DEVICE_KEYPAIR_DB_VERSION = 1;
       const DEVICE_KEYPAIR_STORE_NAME = "device_identity_keys";
       const HANDSHAKE_SESSION_STORAGE_PREFIX = "handshake_session_v1";
+      const CONVERSATION_CURSOR_STORAGE_PREFIX = "conversation_cursor_v1";
       const HANDSHAKE_PAYLOAD_VERSION = 1;
       const HANDSHAKE_SESSION_DB_NAME = "auth_app_handshake_sessions";
       const HANDSHAKE_SESSION_DB_VERSION = 1;
@@ -461,6 +462,44 @@
 
       function getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId) {
         return `${HANDSHAKE_SESSION_STORAGE_PREFIX}:${conversationId}:${localDeviceId}:${remoteDeviceId}`;
+      }
+
+
+      function getConversationCursorStorageKey(conversationId, localDeviceId, remoteDeviceId) {
+        return `${CONVERSATION_CURSOR_STORAGE_PREFIX}:${conversationId}:${localDeviceId}:${remoteDeviceId}`;
+      }
+
+      function readStoredConversationCursor(conversationId, localDeviceId, remoteDeviceId) {
+        if (typeof window === "undefined" || !window.localStorage) {
+          return "";
+        }
+
+        const key = getConversationCursorStorageKey(conversationId, localDeviceId, remoteDeviceId);
+
+        try {
+          const value = window.localStorage.getItem(key);
+          return typeof value === "string" ? value.trim() : "";
+        } catch {
+          return "";
+        }
+      }
+
+      function saveStoredConversationCursor(conversationId, localDeviceId, remoteDeviceId, cursor) {
+        if (typeof window === "undefined" || !window.localStorage) {
+          return;
+        }
+
+        const key = getConversationCursorStorageKey(conversationId, localDeviceId, remoteDeviceId);
+
+        try {
+          if (typeof cursor === "string" && cursor.trim()) {
+            window.localStorage.setItem(key, cursor.trim());
+          } else {
+            window.localStorage.removeItem(key);
+          }
+        } catch {
+          return;
+        }
       }
 
       function openHandshakeSessionDatabase() {
@@ -2861,18 +2900,39 @@
               return;
             }
 
-            const response = await fetch(
-              `/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(installationId)}&senderDeviceId=${encodeURIComponent(selectedRecipientDeviceId)}`,
-              { headers: { "x-device-id": localDeviceId } }
-            );
-            const body = await response.json().catch(() => ({}));
+            const fetchPage = async (cursorValue, pageLimit) => {
+              const search = new URLSearchParams({
+                installationId,
+                senderDeviceId: selectedRecipientDeviceId,
+                limit: String(pageLimit),
+              });
 
-            if (!response.ok) {
-              throw new Error(body && typeof body.message === "string" ? body.message : "Unable to fetch encrypted messages.");
+              if (cursorValue) {
+                search.set("cursor", cursorValue);
+              }
+
+              const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/messages?${search.toString()}`, {
+                headers: { "x-device-id": localDeviceId },
+              });
+              const body = await response.json().catch(() => ({}));
+
+              if (!response.ok) {
+                throw new Error(body && typeof body.message === "string" ? body.message : "Unable to fetch encrypted messages.");
+              }
+
+              return body && typeof body === "object" ? body : {};
+            };
+
+            const storedCursor = readStoredConversationCursor(conversationId, localDeviceId, selectedRecipientDeviceId);
+            let body = await fetchPage(storedCursor || "", 50);
+
+            if (body?.cursorMismatch) {
+              body = await fetchPage("", 20);
             }
 
             const envelopes = Array.isArray(body.envelopes) ? body.envelopes : [];
             const nextMessages = [];
+            let decryptFailed = false;
 
             for (const entry of envelopes) {
               const envelope = entry?.envelope;
@@ -2901,8 +2961,45 @@
                   continue;
                 }
 
-                throw error;
+                decryptFailed = true;
+                break;
               }
+            }
+
+            if (decryptFailed) {
+              const recoveryBody = await fetchPage("", 20);
+              const recoveryEnvelopes = Array.isArray(recoveryBody.envelopes) ? recoveryBody.envelopes : [];
+
+              for (const entry of recoveryEnvelopes) {
+                const envelope = entry?.envelope;
+
+                if (!envelope || !envelope.aad || messages.some((item) => item.id === envelope.aad.messageId)) {
+                  continue;
+                }
+
+                try {
+                  const decrypted = await decryptConversationEnvelope(session, envelope);
+                  nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
+                  session = {
+                    ...session,
+                    ratchet: {
+                      ...(session.ratchet || {}),
+                      sendCounter: Number(session?.ratchet?.sendCounter || 0),
+                      receiveCounter: decrypted.counter,
+                      keyEpoch: decrypted.keyEpoch,
+                      skippedMessageKeys: decrypted.skippedMessageKeys,
+                    },
+                  };
+                } catch {
+                  continue;
+                }
+              }
+
+              if (typeof recoveryBody.nextCursor === "string") {
+                saveStoredConversationCursor(conversationId, localDeviceId, selectedRecipientDeviceId, recoveryBody.nextCursor);
+              }
+            } else if (typeof body.nextCursor === "string") {
+              saveStoredConversationCursor(conversationId, localDeviceId, selectedRecipientDeviceId, body.nextCursor);
             }
 
             if (nextMessages.length > 0) {

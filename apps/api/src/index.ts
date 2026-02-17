@@ -1438,18 +1438,58 @@ const server = createServer(async (req, res) => {
 
       const conversationId = decodeURIComponent(conversationMessageMatch[1] ?? "").trim();
       const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
+      const cursor = requestUrl.searchParams.get("cursor")?.trim();
+      const afterMessageId = requestUrl.searchParams.get("afterMessageId")?.trim() || cursor;
+      const rawLimit = requestUrl.searchParams.get("limit")?.trim();
+      const limit = rawLimit ? Number.parseInt(rawLimit, 10) : 100;
 
-      const envelopes = ratchetSessionRepository.listEncryptedEnvelopesForReceiver({
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+        sendValidationError(res, [{ field: "limit", message: "limit must be an integer between 1 and 200" }]);
+        return;
+      }
+
+      const senderScope = senderDeviceId || undefined;
+      const cursorScope = afterMessageId || undefined;
+
+      let envelopes = ratchetSessionRepository.listEncryptedEnvelopesForReceiver({
         receiverDeviceId: deviceContext.deviceId,
         conversationId,
-        senderDeviceId: senderDeviceId || undefined,
+        senderDeviceId: senderScope,
+        afterMessageId: cursorScope,
+        limit,
       });
+
+      let cursorMismatch = false;
+
+      if (cursorScope && envelopes.length === 0) {
+        const anchor = ratchetSessionRepository.findEncryptedEnvelopeForReceiverByMessage({
+          receiverDeviceId: deviceContext.deviceId,
+          conversationId,
+          senderDeviceId: senderScope,
+          messageId: cursorScope,
+        });
+
+        if (!anchor) {
+          cursorMismatch = true;
+          envelopes = ratchetSessionRepository.listRecentEncryptedEnvelopesForReceiver({
+            receiverDeviceId: deviceContext.deviceId,
+            conversationId,
+            senderDeviceId: senderScope,
+            limit: Math.min(limit, 50),
+          });
+        }
+      }
+
+      const nextCursor = envelopes.length > 0 ? envelopes[envelopes.length - 1]?.messageId ?? null : cursorScope ?? null;
 
       sendJson(res, 200, {
         conversationId,
         receiverDeviceId: deviceContext.deviceId,
         count: envelopes.length,
         envelopes: envelopes.map((envelope) => serializeEnvelopeRecord(envelope)),
+        cursor: cursorScope ?? null,
+        nextCursor,
+        cursorMismatch,
       });
       return;
     }

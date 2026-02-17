@@ -239,3 +239,93 @@ test("listEncryptedEnvelopesForReceiver filters by optional sender and conversat
   db.close();
   rmSync(tempDir, { recursive: true, force: true });
 });
+
+test("listEncryptedEnvelopesForReceiver supports cursor and limit with stable ordering", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-ratchet-session-cursor-list-"));
+  const dbPath = join(tempDir, "api.sqlite");
+  const db = createDatabase(dbPath);
+
+  db.exec(`
+    INSERT INTO users (id, username, display_name, password_hash, created_at)
+    VALUES ('u1', 'user1', 'User One', 'hash', '2024-01-01T00:00:00.000Z');
+  `);
+
+  db.exec(`
+    INSERT INTO devices (id, user_id, installation_id, device_name, created_at, last_seen_at, revoked_at)
+    VALUES
+      ('d1', 'u1', 'inst-1', 'Laptop', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', NULL),
+      ('d2', 'u1', 'inst-2', 'Phone', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', NULL);
+  `);
+
+  const repository = new RatchetSessionRepository(db);
+
+  repository.storeEncryptedEnvelope({
+    conversationId: "c1",
+    messageId: "m1",
+    senderDeviceId: "d1",
+    receiverDeviceId: "d2",
+    keySessionRef: "session-1:epoch:0",
+    keyEpoch: 0,
+    messageCounter: 1,
+    receiveCounterHint: 0,
+    envelopeVersion: "v1",
+    algorithmVersion: "aead-aes-256-gcm-v1",
+    nonce: "nonce-1",
+    ciphertext: "cipher-1",
+    authTag: "tag-1",
+    aadJson: '{"conversationId":"c1"}',
+    ratchetJson: null,
+  });
+
+  repository.storeEncryptedEnvelope({
+    conversationId: "c1",
+    messageId: "m2",
+    senderDeviceId: "d1",
+    receiverDeviceId: "d2",
+    keySessionRef: "session-1:epoch:0",
+    keyEpoch: 0,
+    messageCounter: 2,
+    receiveCounterHint: 1,
+    envelopeVersion: "v1",
+    algorithmVersion: "aead-aes-256-gcm-v1",
+    nonce: "nonce-2",
+    ciphertext: "cipher-2",
+    authTag: "tag-2",
+    aadJson: '{"conversationId":"c1"}',
+    ratchetJson: null,
+  });
+
+  const nextPage = repository.listEncryptedEnvelopesForReceiver({
+    receiverDeviceId: "d2",
+    senderDeviceId: "d1",
+    conversationId: "c1",
+    afterMessageId: "m1",
+    limit: 1,
+  });
+
+  assert.equal(nextPage.length, 1);
+  assert.equal(nextPage[0]?.messageId, "m2");
+
+  const cursorMiss = repository.listEncryptedEnvelopesForReceiver({
+    receiverDeviceId: "d2",
+    senderDeviceId: "d1",
+    conversationId: "c1",
+    afterMessageId: "missing",
+    limit: 1,
+  });
+
+  assert.equal(cursorMiss.length, 0);
+
+  const recent = repository.listRecentEncryptedEnvelopesForReceiver({
+    receiverDeviceId: "d2",
+    senderDeviceId: "d1",
+    conversationId: "c1",
+    limit: 1,
+  });
+
+  assert.equal(recent.length, 1);
+  assert.equal(recent[0]?.messageId, "m2");
+
+  db.close();
+  rmSync(tempDir, { recursive: true, force: true });
+});

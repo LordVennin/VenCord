@@ -337,9 +337,11 @@ export class RatchetSessionRepository {
     receiverDeviceId: string;
     senderDeviceId?: string;
     conversationId?: string;
+    afterMessageId?: string;
+    limit?: number;
   }): MessageEnvelopeRecord[] {
     const clauses = ["receiver_device_id = ?"];
-    const values: Array<string> = [input.receiverDeviceId];
+    const values: Array<string | number> = [input.receiverDeviceId];
 
     if (input.senderDeviceId) {
       clauses.push("sender_device_id = ?");
@@ -350,6 +352,24 @@ export class RatchetSessionRepository {
       clauses.push("conversation_id = ?");
       values.push(input.conversationId);
     }
+
+    if (input.afterMessageId) {
+      const anchor = this.findEncryptedEnvelopeForReceiverByMessage({
+        receiverDeviceId: input.receiverDeviceId,
+        senderDeviceId: input.senderDeviceId,
+        conversationId: input.conversationId,
+        messageId: input.afterMessageId,
+      });
+
+      if (!anchor) {
+        return [];
+      }
+
+      clauses.push("(created_at > ? OR (created_at = ? AND id > ?))");
+      values.push(anchor.createdAt, anchor.createdAt, anchor.id);
+    }
+
+    const limit = Number.isSafeInteger(input.limit) && input.limit && input.limit > 0 ? input.limit : null;
 
     return this.db
       .prepare(
@@ -374,10 +394,112 @@ export class RatchetSessionRepository {
         created_at as createdAt
       FROM message_envelopes
       WHERE ${clauses.join(" AND ")}
-      ORDER BY created_at ASC
+      ORDER BY created_at ASC, id ASC
+      ${limit ? "LIMIT ?" : ""}
       `,
       )
-      .all(...values) as MessageEnvelopeRecord[];
+      .all(...(limit ? [...values, limit] : values)) as MessageEnvelopeRecord[];
+  }
+
+  listRecentEncryptedEnvelopesForReceiver(input: {
+    receiverDeviceId: string;
+    senderDeviceId?: string;
+    conversationId?: string;
+    limit: number;
+  }): MessageEnvelopeRecord[] {
+    const clauses = ["receiver_device_id = ?"];
+    const values: Array<string | number> = [input.receiverDeviceId];
+
+    if (input.senderDeviceId) {
+      clauses.push("sender_device_id = ?");
+      values.push(input.senderDeviceId);
+    }
+
+    if (input.conversationId) {
+      clauses.push("conversation_id = ?");
+      values.push(input.conversationId);
+    }
+
+    const rows = this.db
+      .prepare(
+        `
+      SELECT
+        id,
+        conversation_id as conversationId,
+        message_id as messageId,
+        sender_device_id as senderDeviceId,
+        receiver_device_id as receiverDeviceId,
+        key_session_ref as keySessionRef,
+        key_epoch as keyEpoch,
+        message_counter as messageCounter,
+        receive_counter_hint as receiveCounterHint,
+        envelope_version as envelopeVersion,
+        algorithm_version as algorithmVersion,
+        nonce,
+        ciphertext,
+        auth_tag as authTag,
+        aad_json as aadJson,
+        ratchet_json as ratchetJson,
+        created_at as createdAt
+      FROM message_envelopes
+      WHERE ${clauses.join(" AND ")}
+      ORDER BY created_at DESC, id DESC
+      LIMIT ?
+      `,
+      )
+      .all(...values, input.limit) as MessageEnvelopeRecord[];
+
+    return rows.reverse();
+  }
+
+  findEncryptedEnvelopeForReceiverByMessage(input: {
+    receiverDeviceId: string;
+    senderDeviceId?: string;
+    conversationId?: string;
+    messageId: string;
+  }): MessageEnvelopeRecord | null {
+    const clauses = ["receiver_device_id = ?", "message_id = ?"];
+    const values: Array<string | number> = [input.receiverDeviceId, input.messageId];
+
+    if (input.senderDeviceId) {
+      clauses.push("sender_device_id = ?");
+      values.push(input.senderDeviceId);
+    }
+
+    if (input.conversationId) {
+      clauses.push("conversation_id = ?");
+      values.push(input.conversationId);
+    }
+
+    const row = this.db
+      .prepare(
+        `
+      SELECT
+        id,
+        conversation_id as conversationId,
+        message_id as messageId,
+        sender_device_id as senderDeviceId,
+        receiver_device_id as receiverDeviceId,
+        key_session_ref as keySessionRef,
+        key_epoch as keyEpoch,
+        message_counter as messageCounter,
+        receive_counter_hint as receiveCounterHint,
+        envelope_version as envelopeVersion,
+        algorithm_version as algorithmVersion,
+        nonce,
+        ciphertext,
+        auth_tag as authTag,
+        aad_json as aadJson,
+        ratchet_json as ratchetJson,
+        created_at as createdAt
+      FROM message_envelopes
+      WHERE ${clauses.join(" AND ")}
+      LIMIT 1
+      `,
+      )
+      .get(...values) as MessageEnvelopeRecord | undefined;
+
+    return row ?? null;
   }
 
   findEncryptedEnvelopeByMessage(input: {
