@@ -274,6 +274,59 @@
         width: fit-content;
       }
 
+      .chat-layout {
+        display: grid;
+        grid-template-columns: 240px 1fr;
+        gap: 0.75rem;
+      }
+
+      .conversation-sidebar {
+        border: 1px solid #e5e7eb;
+        border-radius: 10px;
+        background: #fff;
+        max-height: 520px;
+        overflow: auto;
+      }
+
+      .conversation-summary-item {
+        width: 100%;
+        border: none;
+        background: #fff;
+        border-bottom: 1px solid #f3f4f6;
+        text-align: left;
+        padding: 0.6rem;
+        color: inherit;
+      }
+
+      .conversation-summary-item.active {
+        background: #eff6ff;
+      }
+
+      .conversation-summary-item:last-child {
+        border-bottom: none;
+      }
+
+      .summary-top-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 0.4rem;
+      }
+
+      .unread-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 1.2rem;
+        height: 1.2rem;
+        border-radius: 999px;
+        background: #2563eb;
+        color: #fff;
+        font-size: 0.72rem;
+        font-weight: 600;
+        padding: 0 0.35rem;
+      }
+
       .conversation-panel {
         border: 1px solid #e5e7eb;
         border-radius: 10px;
@@ -1202,6 +1255,19 @@
         }
 
         return Array.isArray(body.events) ? body.events : [];
+      }
+
+      async function listConversationSummaries(installationId) {
+        const response = await fetch(`/conversations/summaries?installationId=${encodeURIComponent(installationId)}`, {
+          headers: { "x-device-id": readStoredDeviceId() },
+        });
+        const body = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error(getApiErrorMessage(body, "Failed to load conversations."));
+        }
+
+        return Array.isArray(body.summaries) ? body.summaries : [];
       }
 
       async function importAesGcmKey(base64Key, usage) {
@@ -2450,6 +2516,10 @@
         const [recipientDevices, setRecipientDevices] = useState([]);
         const [recipientError, setRecipientError] = useState("");
         const [selectedRecipientDeviceId, setSelectedRecipientDeviceId] = useState("");
+        const [conversationSummaries, setConversationSummaries] = useState([]);
+        const [selectedConversationId, setSelectedConversationId] = useState("");
+        const [summariesLoading, setSummariesLoading] = useState(true);
+        const [summariesError, setSummariesError] = useState("");
         const [composerText, setComposerText] = useState("");
         const [messages, setMessages] = useState([]);
         const [chatStatus, setChatStatus] = useState("");
@@ -2631,10 +2701,12 @@
         const canShowPrivateKeyDebug = true;
         const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
         const normalizedRecipientUsername = recipientUsername.trim().toLowerCase();
-        const conversationId =
+        const manualConversationId =
           localUsername && normalizedRecipientUsername
             ? `dm:${[localUsername, normalizedRecipientUsername].sort().join(":")}`
             : "";
+        const selectedConversationSummary = conversationSummaries.find((entry) => entry?.conversationId === selectedConversationId) ?? null;
+        const conversationId = selectedConversationSummary?.conversationId || manualConversationId;
 
         React.useEffect(() => {
           activeConversationRef.current = conversationId;
@@ -2726,6 +2798,74 @@
         React.useEffect(() => {
           loadRecipientDevices();
         }, [normalizedRecipientUsername]);
+
+        React.useEffect(() => {
+          let isActive = true;
+
+          async function loadSummaries() {
+            setSummariesLoading(true);
+            setSummariesError("");
+
+            try {
+              const installationId = getOrCreateInstallationId();
+              const summaries = await listConversationSummaries(installationId);
+
+              if (!isActive) {
+                return;
+              }
+
+              setConversationSummaries(summaries);
+              setSelectedConversationId((current) => {
+                if (current && summaries.some((entry) => entry?.conversationId === current)) {
+                  return current;
+                }
+
+                return summaries[0]?.conversationId || "";
+              });
+            } catch (error) {
+              if (isActive) {
+                setConversationSummaries([]);
+                setSelectedConversationId("");
+                setSummariesError(error instanceof Error ? error.message : "Unable to load conversations.");
+              }
+            } finally {
+              if (isActive) {
+                setSummariesLoading(false);
+              }
+            }
+          }
+
+          loadSummaries();
+
+          return () => {
+            isActive = false;
+          };
+        }, [route.pathname, deviceId]);
+
+        React.useEffect(() => {
+          if (!selectedConversationSummary) {
+            return;
+          }
+
+          const summaryUsername = typeof selectedConversationSummary?.peer?.username === "string" ? selectedConversationSummary.peer.username : "";
+          const summaryDeviceId = typeof selectedConversationSummary?.peer?.deviceId === "string" ? selectedConversationSummary.peer.deviceId : "";
+
+          if (summaryUsername && summaryUsername !== normalizedRecipientUsername) {
+            setRecipientUsername(summaryUsername);
+            setMessages([]);
+          }
+
+          if (summaryDeviceId && summaryDeviceId !== selectedRecipientDeviceId) {
+            setSelectedRecipientDeviceId(summaryDeviceId);
+            setMessages([]);
+          }
+
+          setConversationSummaries((current) =>
+            current.map((entry) =>
+              entry?.conversationId === selectedConversationSummary.conversationId ? { ...entry, unreadCount: 0 } : entry
+            )
+          );
+        }, [selectedConversationSummary?.conversationId]);
 
         async function ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId) {
           const HANDSHAKE_RESPONSE_WAIT_MS = 10000;
@@ -3156,22 +3296,44 @@
                 return;
               }
 
-              const currentConversationId = activeConversationRef.current;
-              const currentRecipient = activeRecipientRef.current;
+              listConversationSummaries(installationId)
+                .then((summaries) => {
+                  setConversationSummaries(summaries);
+                  setSelectedConversationId((current) => current || summaries[0]?.conversationId || "");
+                })
+                .catch(() => {});
 
-              if (!currentConversationId || !currentRecipient) {
-                return;
+              setConversationSummaries((current) => {
+                const isInbound = payload?.type === "message.created" && payload?.peerDeviceId && payload?.peerDeviceId !== localDeviceId;
+                const next = current.map((entry) => {
+                  if (entry?.conversationId !== payload?.conversationId) {
+                    return entry;
+                  }
+
+                  const unreadCount = isInbound && payload?.conversationId !== activeConversationRef.current ? Number(entry.unreadCount || 0) + 1 : 0;
+
+                  return {
+                    ...entry,
+                    unreadCount,
+                    lastMessage: {
+                      ...(entry.lastMessage || {}),
+                      createdAt: payload?.createdAt || entry?.lastMessage?.createdAt,
+                      preview: "Encrypted message",
+                    },
+                  };
+                });
+
+                next.sort(
+                  (a, b) =>
+                    new Date(b?.lastMessage?.createdAt || 0).getTime() - new Date(a?.lastMessage?.createdAt || 0).getTime()
+                );
+
+                return next;
+              });
+
+              if (payload?.conversationId === activeConversationRef.current && payload?.peerDeviceId === activeRecipientRef.current) {
+                pollConversationMessagesRef.current();
               }
-
-              if (payload?.conversationId !== currentConversationId) {
-                return;
-              }
-
-              if (payload?.peerDeviceId !== currentRecipient) {
-                return;
-              }
-
-              pollConversationMessagesRef.current();
             });
 
             source.onerror = () => {
@@ -3339,103 +3501,141 @@
                 ),
                 React.createElement(
                   "div",
-                  { className: "conversation-panel" },
-                  React.createElement("h2", null, "1:1 conversation"),
+                  { className: "chat-layout" },
                   React.createElement(
                     "div",
-                    { className: `connection-status ${connectionStatus}` },
-                    React.createElement("span", { className: "connection-dot", "aria-hidden": true }),
-                    React.createElement("span", null, `Realtime: ${connectionStatusLabel}`)
-                  ),
-                  React.createElement(
-                    "label",
-                    null,
-                    "Recipient username",
-                    React.createElement("input", {
-                      value: recipientUsername,
-                      onChange: (event) => {
-                        setRecipientUsername(event.target.value);
-                        setChatError("");
-                        setMessages([]);
-                      },
-                      placeholder: "alice",
-                    })
-                  ),
-                  recipientError && React.createElement("div", { className: "error-box" }, recipientError),
-                  React.createElement(
-                    "label",
-                    null,
-                    "Recipient device",
-                    React.createElement(
-                      "select",
-                      {
-                        value: selectedRecipientDeviceId,
-                        onChange: (event) => {
-                          setSelectedRecipientDeviceId(event.target.value);
-                          setMessages([]);
-                          setChatStatus("");
-                        },
-                      },
-                      React.createElement("option", { value: "" }, recipientDevices.length > 0 ? "Select device" : "No devices"),
-                      recipientDevices.map((entry) =>
-                        React.createElement("option", { key: entry.deviceId, value: entry.deviceId }, `${entry.deviceId} · ${entry.fingerprint || "no fingerprint"}`)
-                      )
-                    )
-                  ),
-                  React.createElement("div", { className: "timestamp" }, `Conversation ID: ${conversationId || "Unavailable"}`),
-                  chatStatus && React.createElement("div", { className: "success-box" }, chatStatus),
-                  chatError && React.createElement("div", { className: "error-box" }, chatError),
-                  React.createElement(
-                    "div",
-                    { className: "message-list" },
-                    messages.length === 0 && React.createElement("div", { className: "muted" }, "No messages yet."),
-                    messages.map((entry) =>
+                    { className: "conversation-sidebar" },
+                    summariesLoading && React.createElement("div", { className: "muted", style: { padding: "0.6rem" } }, "Loading conversations…"),
+                    summariesError && React.createElement("div", { className: "error-box", style: { margin: "0.6rem" } }, summariesError),
+                    !summariesLoading &&
+                      conversationSummaries.length === 0 &&
+                      React.createElement("div", { className: "muted", style: { padding: "0.6rem" } }, "No active 1:1 conversations yet."),
+                    conversationSummaries.map((entry) =>
                       React.createElement(
-                        "div",
-                        { key: entry.id, className: `message-item ${entry.sender === "me" ? "me" : ""}` },
-                        React.createElement("strong", null, entry.sender === "me" ? "You" : "Peer"),
-                        React.createElement("div", null, entry.text),
-                        React.createElement("div", { className: "timestamp" }, `counter=${entry.counter}`)
+                        "button",
+                        {
+                          key: entry.conversationId,
+                          type: "button",
+                          className: `conversation-summary-item ${selectedConversationId === entry.conversationId ? "active" : ""}`,
+                          onClick: () => {
+                            setSelectedConversationId(entry.conversationId);
+                            setChatError("");
+                            setMessages([]);
+                          },
+                        },
+                        React.createElement(
+                          "div",
+                          { className: "summary-top-row" },
+                          React.createElement("strong", null, entry?.peer?.displayName || entry?.peer?.username || "Unknown peer"),
+                          Number(entry?.unreadCount || 0) > 0 && React.createElement("span", { className: "unread-badge" }, String(entry.unreadCount))
+                        ),
+                        React.createElement("div", { className: "muted" }, entry?.lastMessage?.preview || "Encrypted message"),
+                        React.createElement("div", { className: "timestamp" }, entry?.lastMessage?.createdAt || "")
                       )
                     )
                   ),
                   React.createElement(
-                    "label",
-                    null,
-                    "Message",
-                    React.createElement("textarea", {
-                      rows: 3,
-                      value: composerText,
-                      onChange: (event) => setComposerText(event.target.value),
-                      placeholder: "Write encrypted message",
-                    })
-                  ),
-                  React.createElement(
                     "div",
-                    { className: "button-row" },
-                    sessionStatus === "preparing" && React.createElement("div", { className: "muted" }, "Preparing secure chat…"),
+                    { className: "conversation-panel" },
+                    React.createElement("h2", null, "1:1 conversation"),
                     React.createElement(
-                      "button",
-                      {
-                        type: "button",
-                        onClick: handleSendMessage,
-                        disabled: isSendingMessage || !selectedRecipientDeviceId || !composerText.trim() || sessionStatus !== "established",
-                      },
-                      isSendingMessage ? "Sending..." : "Send encrypted"
+                      "div",
+                      { className: `connection-status ${connectionStatus}` },
+                      React.createElement("span", { className: "connection-dot", "aria-hidden": true }),
+                      React.createElement("span", null, `Realtime: ${connectionStatusLabel}`)
                     ),
-                    sessionStatus === "failed" &&
+                    React.createElement("div", { className: "muted" }, "Manual recipient fields remain available for fallback/debug."),
+                    React.createElement(
+                      "label",
+                      null,
+                      "Recipient username",
+                      React.createElement("input", {
+                        value: recipientUsername,
+                        onChange: (event) => {
+                          setSelectedConversationId("");
+                          setRecipientUsername(event.target.value);
+                          setChatError("");
+                          setMessages([]);
+                        },
+                        placeholder: "alice",
+                      })
+                    ),
+                    recipientError && React.createElement("div", { className: "error-box" }, recipientError),
+                    React.createElement(
+                      "label",
+                      null,
+                      "Recipient device",
+                      React.createElement(
+                        "select",
+                        {
+                          value: selectedRecipientDeviceId,
+                          onChange: (event) => {
+                            setSelectedRecipientDeviceId(event.target.value);
+                            setMessages([]);
+                            setChatStatus("");
+                          },
+                        },
+                        React.createElement("option", { value: "" }, recipientDevices.length > 0 ? "Select device" : "No devices"),
+                        recipientDevices.map((entry) =>
+                          React.createElement("option", { key: entry.deviceId, value: entry.deviceId }, `${entry.deviceId} · ${entry.fingerprint || "no fingerprint"}`)
+                        )
+                      )
+                    ),
+                    React.createElement("div", { className: "timestamp" }, `Conversation ID: ${conversationId || "Unavailable"}`),
+                    chatStatus && React.createElement("div", { className: "success-box" }, chatStatus),
+                    chatError && React.createElement("div", { className: "error-box" }, chatError),
+                    React.createElement(
+                      "div",
+                      { className: "message-list" },
+                      messages.length === 0 && React.createElement("div", { className: "muted" }, "No messages yet."),
+                      messages.map((entry) =>
+                        React.createElement(
+                          "div",
+                          { key: entry.id, className: `message-item ${entry.sender === "me" ? "me" : ""}` },
+                          React.createElement("strong", null, entry.sender === "me" ? "You" : "Peer"),
+                          React.createElement("div", null, entry.text),
+                          React.createElement("div", { className: "timestamp" }, `counter=${entry.counter}`)
+                        )
+                      )
+                    ),
+                    React.createElement(
+                      "label",
+                      null,
+                      "Message",
+                      React.createElement("textarea", {
+                        rows: 3,
+                        value: composerText,
+                        onChange: (event) => setComposerText(event.target.value),
+                        placeholder: "Write encrypted message",
+                      })
+                    ),
+                    React.createElement(
+                      "div",
+                      { className: "button-row" },
+                      sessionStatus === "preparing" && React.createElement("div", { className: "muted" }, "Preparing secure chat…"),
                       React.createElement(
                         "button",
                         {
                           type: "button",
-                          className: "secondary-button",
-                          onClick: () => {
-                            setSessionStatus("idle");
-                            setSessionBootstrapAttempt((current) => current + 1);
-                          },
+                          onClick: handleSendMessage,
+                          disabled: isSendingMessage || !selectedRecipientDeviceId || !composerText.trim() || sessionStatus !== "established",
                         },
-                        "Retry secure chat setup"
-                      )
+                        isSendingMessage ? "Sending..." : "Send encrypted"
+                      ),
+                      sessionStatus === "failed" &&
+                        React.createElement(
+                          "button",
+                          {
+                            type: "button",
+                            className: "secondary-button",
+                            onClick: () => {
+                              setSessionStatus("idle");
+                              setSessionBootstrapAttempt((current) => current + 1);
+                            },
+                          },
+                          "Retry secure chat setup"
+                        )
+                    )
                   )
                 ),
                 React.createElement(

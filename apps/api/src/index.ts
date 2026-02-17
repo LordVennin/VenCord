@@ -1546,6 +1546,133 @@ const server = createServer(async (req, res) => {
       });
       return;
     }
+
+    if (requestUrl.pathname === "/conversations/summaries") {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId, requestUrl);
+
+      if ("error" in deviceContext) {
+        sendJson(res, deviceContext.error.status, {
+          code: deviceContext.error.code,
+          message: deviceContext.error.message,
+        });
+        return;
+      }
+
+      const summaries = db
+        .prepare(
+          `
+            WITH scoped_messages AS (
+              SELECT
+                conversation_id,
+                message_id,
+                sender_device_id,
+                receiver_device_id,
+                created_at,
+                CASE
+                  WHEN sender_device_id = ? THEN receiver_device_id
+                  ELSE sender_device_id
+                END AS peer_device_id,
+                CASE
+                  WHEN receiver_device_id = ? AND sender_device_id != ? THEN 1
+                  ELSE 0
+                END AS is_unread
+              FROM message_envelopes
+              WHERE sender_device_id = ? OR receiver_device_id = ?
+            ),
+            ranked_messages AS (
+              SELECT
+                conversation_id,
+                message_id,
+                sender_device_id,
+                created_at,
+                peer_device_id,
+                ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY created_at DESC, message_id DESC) AS rank
+              FROM scoped_messages
+            ),
+            unread_totals AS (
+              SELECT
+                conversation_id,
+                SUM(is_unread) AS unread_count
+              FROM scoped_messages
+              GROUP BY conversation_id
+            )
+            SELECT
+              ranked_messages.conversation_id as conversationId,
+              ranked_messages.peer_device_id as peerDeviceId,
+              ranked_messages.message_id as lastMessageId,
+              ranked_messages.sender_device_id as lastSenderDeviceId,
+              ranked_messages.created_at as lastMessageCreatedAt,
+              COALESCE(unread_totals.unread_count, 0) as unreadCount,
+              peer_users.id as peerUserId,
+              peer_users.username as peerUsername,
+              peer_users.display_name as peerDisplayName,
+              peer_devices.device_name as peerDeviceName
+            FROM ranked_messages
+            LEFT JOIN unread_totals
+              ON unread_totals.conversation_id = ranked_messages.conversation_id
+            LEFT JOIN devices peer_devices
+              ON peer_devices.id = ranked_messages.peer_device_id
+            LEFT JOIN users peer_users
+              ON peer_users.id = peer_devices.user_id
+            WHERE ranked_messages.rank = 1
+            ORDER BY ranked_messages.created_at DESC
+          `,
+        )
+        .all(
+          deviceContext.deviceId,
+          deviceContext.deviceId,
+          deviceContext.deviceId,
+          deviceContext.deviceId,
+          deviceContext.deviceId,
+        ) as Array<{
+        conversationId: string;
+        peerDeviceId: string;
+        lastMessageId: string;
+        lastSenderDeviceId: string;
+        lastMessageCreatedAt: string;
+        unreadCount: number;
+        peerUserId: string | null;
+        peerUsername: string | null;
+        peerDisplayName: string | null;
+        peerDeviceName: string | null;
+      }>;
+
+      sendJson(res, 200, {
+        deviceId: deviceContext.deviceId,
+        count: summaries.length,
+        summaries: summaries.map((summary) => ({
+          conversationId: summary.conversationId,
+          unreadCount: Number(summary.unreadCount) || 0,
+          peer: {
+            userId: summary.peerUserId,
+            username: summary.peerUsername,
+            displayName: summary.peerDisplayName,
+            deviceId: summary.peerDeviceId,
+            deviceName: summary.peerDeviceName,
+          },
+          lastMessage: {
+            id: summary.lastMessageId,
+            senderDeviceId: summary.lastSenderDeviceId,
+            preview: `Encrypted message · ${summary.lastMessageId}`,
+            createdAt: summary.lastMessageCreatedAt,
+          },
+        })),
+      });
+      return;
+    }
   }
 
   if (req.method === "PATCH") {
