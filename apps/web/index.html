@@ -2947,6 +2947,7 @@
         const [sessionStatus, setSessionStatus] = useState("idle");
         const [sessionBootstrapAttempt, setSessionBootstrapAttempt] = useState(0);
         const [connectionStatus, setConnectionStatus] = useState("disconnected");
+        const [incomingHandshakeNotice, setIncomingHandshakeNotice] = useState("");
         const inboundSyncInFlightRef = React.useRef(false);
         const activeConversationRef = React.useRef("");
         const activeRecipientRef = React.useRef("");
@@ -2976,7 +2977,7 @@
         }, [recipientDevices]);
 
         const getHandshakeProcessKey = React.useCallback((conversationId, senderDeviceId, handshakeId) => {
-          return handshakeId || `${conversationId}:${senderDeviceId}:${handshakeId}`;
+          return `${conversationId}:${senderDeviceId}:${handshakeId || "missing"}`;
         }, []);
 
         const hasProcessedHandshake = React.useCallback(
@@ -3426,6 +3427,7 @@
               payload: response.responsePayload,
             });
             markHandshakeProcessed(conversationId, senderDeviceId, handshakeId);
+            setIncomingHandshakeNotice("Incoming secure session request accepted");
 
             if (NODE_ENV !== "production") {
               console.debug("[handshake:response-sent]", {
@@ -3468,7 +3470,7 @@
               continue;
             }
 
-            const initEvents = await listConversationHandshakeEvents(summaryConversationId, installationId, "", "init");
+            const initEvents = await listConversationHandshakeEvents(summaryConversationId, installationId, localDeviceId, "init");
 
             for (const initEvent of initEvents) {
               const senderDeviceId = typeof initEvent?.senderDeviceId === "string" ? initEvent.senderDeviceId : "";
@@ -3496,6 +3498,20 @@
         React.useEffect(() => {
           globalHandshakeResponderRef.current = runGlobalHandshakeInitResponder;
         }, [runGlobalHandshakeInitResponder]);
+
+        React.useEffect(() => {
+          if (!incomingHandshakeNotice) {
+            return;
+          }
+
+          const timer = window.setTimeout(() => {
+            setIncomingHandshakeNotice("");
+          }, 4000);
+
+          return () => {
+            window.clearTimeout(timer);
+          };
+        }, [incomingHandshakeNotice]);
 
         async function ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId) {
           const latestPeerFingerprint = await fetchLatestPeerDeviceFingerprint(normalizedRecipientUsername, remoteDeviceId);
@@ -4855,6 +4871,7 @@
                       React.createElement("span", { className: "connection-dot", "aria-hidden": true }),
                       React.createElement("span", null, `Realtime: ${connectionStatusLabel}`)
                     ),
+                    incomingHandshakeNotice && React.createElement("div", { className: "muted" }, incomingHandshakeNotice),
                     React.createElement("div", { className: "muted" }, "Manual recipient fields remain available for fallback/debug."),
                     React.createElement(
                       "label",
