@@ -1421,6 +1421,34 @@
         });
       }
 
+      function countHandshakeStageEvents(events, handshakeId) {
+        if (!Array.isArray(events) || !handshakeId) {
+          return 0;
+        }
+
+        return events.reduce((total, entry) => (entry?.handshakeId === handshakeId ? total + 1 : total), 0);
+      }
+
+      function resolveHandshakeFailureReason(initCount, responseCount) {
+        if (initCount <= 0) {
+          return "No init acknowledged by peer";
+        }
+
+        if (responseCount <= 0) {
+          return "Init seen, response missing";
+        }
+
+        return "Response received but failed to apply";
+      }
+
+      function formatHandshakeTimeoutMessage(baseMessage, diagnostics, fallbackRemoteDeviceId) {
+        const reason = diagnostics.reason || "Response received but failed to apply";
+        const handshakeId = diagnostics.handshakeId || "unavailable";
+        const remoteDeviceId = diagnostics.remoteDeviceId || fallbackRemoteDeviceId;
+        const attempts = Number(diagnostics.timeoutAttempt || 0) + 1;
+        return `${baseMessage} (${reason}; handshakeId: ${handshakeId}, remoteDeviceId: ${remoteDeviceId}, attempts: ${attempts})`;
+      }
+
       async function listConversationSummaries(installationId) {
         const response = await fetch(`/conversations/summaries?installationId=${encodeURIComponent(installationId)}`, {
           headers: { "x-device-id": readStoredDeviceId() },
@@ -3275,7 +3303,9 @@
             }
           }
 
-          const pollForResponseWithFallback = async (handshakeId, createdAt, initialAttempt) => {
+          const pollForResponseWithFallback = async (attemptContext, initialAttempt) => {
+            const handshakeId = attemptContext?.handshakeId || "";
+            const createdAt = attemptContext?.createdAt || "";
             let matched = null;
             let latestResponseEvents = [];
             let latestFallbackResponseEvents = [];
@@ -3321,12 +3351,27 @@
               await new Promise((resolve) => setTimeout(resolve, HANDSHAKE_RESPONSE_POLL_INTERVAL_MS));
             }
 
+            const initCountFromLatestPoll = countHandshakeStageEvents(attemptContext?.latestInitEvents, handshakeId);
+            const responseCountFromLatestPoll = countHandshakeStageEvents(latestResponseEvents, handshakeId);
+            const responseCountFromFallbackPoll = countHandshakeStageEvents(latestFallbackResponseEvents, handshakeId);
+
+            if (NODE_ENV !== "production") {
+              console.debug("[secure-session:handshake-event-counts]", {
+                handshakeId,
+                remoteDeviceId,
+                initCountFromLatestPoll,
+                responseCountFromLatestPoll,
+                responseCountFromFallbackPoll,
+              });
+            }
+
             return {
               matched,
-              latestResponseEvents,
-              latestFallbackResponseEvents,
               elapsedMs: Number.isFinite(createdAtMs) ? Math.max(0, Date.now() - createdAtMs) : Date.now() - startedAt,
               timeoutAttempt,
+              initCountFromLatestPoll,
+              responseCountFromLatestPoll,
+              responseCountFromFallbackPoll,
             };
           };
 
@@ -3340,15 +3385,20 @@
               throw new Error("Handshake response did not arrive in time. Retry secure chat setup.");
             }
 
+            const pendingAttemptContext = {
+              handshakeId: pendingRecord.handshakeId,
+              createdAt: pendingRecord.createdAt,
+              latestInitEvents: await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "init"),
+            };
             const {
               matched: pendingMatch,
-              latestResponseEvents,
-              latestFallbackResponseEvents,
               elapsedMs: pendingElapsedMs,
               timeoutAttempt,
+              initCountFromLatestPoll,
+              responseCountFromLatestPoll,
+              responseCountFromFallbackPoll,
             } = await pollForResponseWithFallback(
-              pendingRecord.handshakeId,
-              pendingRecord.createdAt,
+              pendingAttemptContext,
               Number.isFinite(existing?.pendingHandshake?.attemptCount) ? existing.pendingHandshake.attemptCount : 0
             );
 
@@ -3378,13 +3428,20 @@
               elapsedMs: pendingElapsedMs,
               selectedRecipientDeviceId: remoteDeviceId,
               timeoutAttempt,
-              responseCountFromLatestPoll: latestResponseEvents.length,
-              responseCountFromFallbackPoll: latestFallbackResponseEvents.length,
+              reason: resolveHandshakeFailureReason(initCountFromLatestPoll, responseCountFromLatestPoll + responseCountFromFallbackPoll),
+              initCountFromLatestPoll,
+              responseCountFromLatestPoll,
+              responseCountFromFallbackPoll,
               ...waitDiagnostics,
             });
           }
 
           const initPayload = await createHandshakeInitPayload(conversationId, localDeviceId, remoteDeviceId, remotePublicJwk);
+          const attemptContext = {
+            handshakeId: initPayload.handshakeId,
+            createdAt: new Date().toISOString(),
+            latestInitEvents: [],
+          };
           await postConversationHandshakeEvent(conversationId, installationId, {
             recipientDeviceId: remoteDeviceId,
             handshakeId: initPayload.handshakeId,
@@ -3392,19 +3449,27 @@
             payload: initPayload,
           });
 
+          attemptContext.latestInitEvents = await listConversationHandshakeEvents(
+            conversationId,
+            installationId,
+            remoteDeviceId,
+            "init"
+          );
+
           const {
             matched,
-            latestResponseEvents,
-            latestFallbackResponseEvents,
             timeoutAttempt,
-          } = await pollForResponseWithFallback(initPayload.handshakeId, new Date().toISOString(), 0);
+            initCountFromLatestPoll,
+            responseCountFromLatestPoll,
+            responseCountFromFallbackPoll,
+          } = await pollForResponseWithFallback(attemptContext, 0);
 
           if (!matched) {
             const pendingRecord = {
               conversationId,
               remoteDeviceId,
-              handshakeId: initPayload.handshakeId,
-              createdAt: new Date().toISOString(),
+              handshakeId: attemptContext.handshakeId,
+              createdAt: attemptContext.createdAt,
               attemptCount: timeoutAttempt,
             };
             const pendingSession = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
@@ -3420,13 +3485,15 @@
             const waitDiagnostics = await collectHandshakeWaitDiagnostics(conversationId, installationId, remoteDeviceId);
 
             throw buildHandshakePendingError("Still waiting on peer device handshake…", {
-              handshakeId: initPayload.handshakeId,
+              handshakeId: attemptContext.handshakeId,
               createdAt: pendingRecord.createdAt,
               elapsedMs: 0,
               selectedRecipientDeviceId: remoteDeviceId,
               timeoutAttempt,
-              responseCountFromLatestPoll: latestResponseEvents.length,
-              responseCountFromFallbackPoll: latestFallbackResponseEvents.length,
+              reason: resolveHandshakeFailureReason(initCountFromLatestPoll, responseCountFromLatestPoll + responseCountFromFallbackPoll),
+              initCountFromLatestPoll,
+              responseCountFromLatestPoll,
+              responseCountFromFallbackPoll,
               ...waitDiagnostics,
             });
           }
@@ -3913,6 +3980,7 @@
             remoteDeviceId: selectedRecipientDeviceId,
             handshakeId: "",
             timeoutAttempt: 0,
+            reason: "",
             bootstrapAttempt: sessionBootstrapAttempt + 1,
           };
 
@@ -3978,7 +4046,11 @@
 
               const diagnostics = bootstrapDiagnosticsRef.current || {};
               failBootstrap(
-                `Secure chat setup timed out after ${Math.round(PREPARING_UI_TIMEOUT_MS / 1000)} seconds. Confirm the peer device is online and retry secure chat setup. (handshakeId: ${diagnostics.handshakeId || "unknown"}, remoteDeviceId: ${diagnostics.remoteDeviceId || selectedRecipientDeviceId}, attempts: ${Number(diagnostics.timeoutAttempt || 0) + 1})`,
+                formatHandshakeTimeoutMessage(
+                  `Secure chat setup timed out after ${Math.round(PREPARING_UI_TIMEOUT_MS / 1000)} seconds. Confirm the peer device is online and retry secure chat setup.`,
+                  diagnostics,
+                  selectedRecipientDeviceId
+                ),
                 diagnostics
               );
             }, PREPARING_UI_TIMEOUT_MS);
@@ -4031,6 +4103,7 @@
                   handshakeId: error?.details?.handshakeId || bootstrapDiagnosticsRef.current.handshakeId || "",
                   remoteDeviceId: error?.details?.selectedRecipientDeviceId || selectedRecipientDeviceId,
                   timeoutAttempt: Number(error?.details?.timeoutAttempt || 0),
+                  reason: error?.details?.reason || bootstrapDiagnosticsRef.current.reason || "",
                 };
 
                 setSessionStatus("preparing");
@@ -4075,13 +4148,18 @@
                       handshakeId: retryError?.details?.handshakeId || bootstrapDiagnosticsRef.current.handshakeId || "",
                       remoteDeviceId: retryError?.details?.selectedRecipientDeviceId || selectedRecipientDeviceId,
                       timeoutAttempt: Number(retryError?.details?.timeoutAttempt || 0),
+                      reason: retryError?.details?.reason || bootstrapDiagnosticsRef.current.reason || "",
                     };
                   }
                 }
 
                 const diagnostics = bootstrapDiagnosticsRef.current || {};
                 failBootstrap(
-                  `Handshake is still pending. Confirm the peer device is active, then retry secure chat setup. (handshakeId: ${diagnostics.handshakeId || "unknown"}, remoteDeviceId: ${diagnostics.remoteDeviceId || selectedRecipientDeviceId}, attempts: ${Number(diagnostics.timeoutAttempt || 0) + 1})`,
+                  formatHandshakeTimeoutMessage(
+                    "Handshake is still pending. Confirm the peer device is active, then retry secure chat setup.",
+                    diagnostics,
+                    selectedRecipientDeviceId
+                  ),
                   diagnostics
                 );
                 return;
@@ -4092,7 +4170,11 @@
               const diagnostics = bootstrapDiagnosticsRef.current || {};
               const finalMessage =
                 fallbackMessage === timeoutMessage
-                  ? `Secure chat setup timed out. Confirm the peer device is online and retry secure chat setup. (handshakeId: ${diagnostics.handshakeId || "unknown"}, remoteDeviceId: ${diagnostics.remoteDeviceId || selectedRecipientDeviceId}, attempts: ${Number(diagnostics.timeoutAttempt || 0) + 1})`
+                  ? formatHandshakeTimeoutMessage(
+                      "Secure chat setup timed out. Confirm the peer device is online and retry secure chat setup.",
+                      diagnostics,
+                      selectedRecipientDeviceId
+                    )
                   : fallbackMessage;
 
               failBootstrap(finalMessage, diagnostics);
