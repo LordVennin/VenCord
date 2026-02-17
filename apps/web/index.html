@@ -3509,12 +3509,15 @@
           }
 
           const localDeviceId = readStoredDeviceId();
-          if (!conversationId || !localDeviceId) {
+          const recipient = recipientDevices.find((entry) => entry?.deviceId === selectedRecipientDeviceId);
+
+          if (!conversationId || !localDeviceId || !selectedRecipientDeviceId || !recipient) {
             if (NODE_ENV !== "production") {
               console.debug("[inbound-sync] skipping poll due to missing prerequisites", {
                 conversationId,
                 selectedRecipientDeviceId,
                 hasLocalDeviceId: Boolean(localDeviceId),
+                hasRecipient: Boolean(recipient),
               });
             }
 
@@ -3523,9 +3526,8 @@
 
           inboundSyncInFlightRef.current = true;
 
-          const installationId = getOrCreateInstallationId();
-
           try {
+            const installationId = getOrCreateInstallationId();
             setChatError("");
 
             const fetchPage = async (cursorValue, pageLimit, senderDeviceId) => {
