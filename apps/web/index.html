@@ -421,7 +421,7 @@
       const DEVICE_KEYPAIR_STORE_NAME = "device_identity_keys";
       const HANDSHAKE_SESSION_STORAGE_PREFIX = "handshake_session_v1";
       const CONVERSATION_CURSOR_STORAGE_PREFIX = "conversation_cursor_v1";
-      const HANDSHAKE_PAYLOAD_VERSION = 1;
+      const HANDSHAKE_PAYLOAD_VERSION = "1";
       const HANDSHAKE_SESSION_DB_NAME = "auth_app_handshake_sessions";
       const HANDSHAKE_SESSION_DB_VERSION = 1;
       const HANDSHAKE_SESSION_STORE_NAME = "sessions";
@@ -1064,13 +1064,13 @@
           throw buildHandshakeProtocolError("Handshake payload must be an object.", { reason: "invalid-payload" });
         }
 
-        const version = payload.version;
+        const version = typeof payload.version === "string" ? payload.version.trim() : "";
         const handshakeId = typeof payload.handshakeId === "string" ? payload.handshakeId.trim() : "";
         const conversationId = typeof payload.conversationId === "string" ? payload.conversationId.trim() : "";
         const senderDeviceId = typeof payload.senderDeviceId === "string" ? payload.senderDeviceId.trim() : "";
         const stage = typeof payload.stage === "string" ? payload.stage.trim() : "";
 
-        if (version === undefined || version === null || (typeof version === "string" && !version.trim())) {
+        if (!version) {
           throw buildHandshakeProtocolError("Handshake payload missing required version.", { reason: "missing-version" });
         }
 
@@ -1099,6 +1099,37 @@
           conversationId,
           senderDeviceId,
           stage,
+        };
+      }
+
+      function assertHandshakePayloadVersion(payload, stage) {
+        const version = typeof payload?.version === "string" ? payload.version.trim() : "";
+
+        if (!version) {
+          throw buildHandshakeProtocolError("Handshake event payload missing required version.", {
+            reason: "missing-version",
+            stage,
+          });
+        }
+      }
+
+      function createConversationHandshakeEvent(stage, recipientDeviceId, payload) {
+        const handshakeId = typeof payload?.handshakeId === "string" ? payload.handshakeId.trim() : "";
+
+        if (!handshakeId) {
+          throw buildHandshakeProtocolError("Handshake event payload missing required handshakeId.", {
+            reason: "missing-handshake-id",
+            stage,
+          });
+        }
+
+        assertHandshakePayloadVersion(payload, stage);
+
+        return {
+          recipientDeviceId,
+          handshakeId,
+          stage,
+          payload,
         };
       }
 
@@ -1517,6 +1548,10 @@
       }
 
       async function postConversationHandshakeEvent(conversationId, installationId, payload) {
+        if (payload?.stage === "init" || payload?.stage === "response") {
+          assertHandshakePayloadVersion(payload?.payload, payload.stage);
+        }
+
         if (payload?.stage === "response") {
           const responseHandshakeId = typeof payload?.handshakeId === "string" ? payload.handshakeId.trim() : "";
           const responsePayloadHandshakeId = typeof payload?.payload?.handshakeId === "string" ? payload.payload.handshakeId.trim() : "";
@@ -3514,12 +3549,11 @@
                 throw new Error("Handshake response payload missing handshakeId.");
               }
 
-              await postConversationHandshakeEvent(conversationId, installationId, {
-                recipientDeviceId: senderDeviceId,
-                handshakeId: validatedResponseHandshakeId,
-                stage: "response",
-                payload: response.responsePayload,
-              });
+              await postConversationHandshakeEvent(
+                conversationId,
+                installationId,
+                createConversationHandshakeEvent("response", senderDeviceId, response.responsePayload)
+              );
               setIncomingHandshakeNotice("Incoming secure session request accepted");
             } catch (error) {
               processedHandshakeIdsRef.current.delete(getHandshakeProcessKey(conversationId, senderDeviceId, handshakeId));
@@ -3884,12 +3918,11 @@
             createdAt: new Date().toISOString(),
             latestInitEvents: [],
           };
-          await postConversationHandshakeEvent(conversationId, installationId, {
-            recipientDeviceId: remoteDeviceId,
-            handshakeId: initPayload.handshakeId,
-            stage: "init",
-            payload: initPayload,
-          });
+          await postConversationHandshakeEvent(
+            conversationId,
+            installationId,
+            createConversationHandshakeEvent("init", remoteDeviceId, initPayload)
+          );
 
           attemptContext.latestInitEvents = await listConversationHandshakeEvents(
             conversationId,
@@ -4193,12 +4226,11 @@
             const enqueueHandshakeInitForSender = async (senderDeviceId, remotePublicJwk) => {
               try {
                 const initPayload = await createHandshakeInitPayload(conversationId, localDeviceId, senderDeviceId, remotePublicJwk);
-                await postConversationHandshakeEvent(conversationId, installationId, {
-                  recipientDeviceId: senderDeviceId,
-                  handshakeId: initPayload.handshakeId,
-                  stage: "init",
-                  payload: initPayload,
-                });
+                await postConversationHandshakeEvent(
+                  conversationId,
+                  installationId,
+                  createConversationHandshakeEvent("init", senderDeviceId, initPayload)
+                );
               } catch (error) {
                 const reason = error instanceof Error && error.message ? error.message : "handshake init failed";
                 decryptWarningByDevice.set(senderDeviceId, `Unable to queue handshake for ${senderDeviceId}: ${reason}`);
