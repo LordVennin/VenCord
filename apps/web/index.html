@@ -3015,13 +3015,17 @@
           const localDeviceId = readStoredDeviceId();
           const recipient = recipientDevices.find((entry) => entry?.deviceId === selectedRecipientDeviceId);
           const hasUnreadForActiveConversation = Number(selectedConversationSummary?.unreadCount || 0) > 0;
+          const hasRecipientSelection = Boolean(selectedRecipientDeviceId);
+          const hasRecipientRecord = Boolean(recipient);
 
-          if (!conversationId || !localDeviceId) {
-            if (NODE_ENV !== "production" && conversationId && !localDeviceId) {
-              console.debug("[inbound-sync] skipping poll due to missing local device", {
+          if (!conversationId || !localDeviceId || (hasRecipientSelection && !hasRecipientRecord)) {
+            if (NODE_ENV !== "production") {
+              console.debug("[inbound-sync] skipping poll due to missing prerequisites", {
                 conversationId,
                 selectedRecipientDeviceId,
                 hasLocalDeviceId: Boolean(localDeviceId),
+                hasRecipientSelection,
+                hasRecipientRecord,
               });
             }
 
