@@ -2524,6 +2524,7 @@
         const [messages, setMessages] = useState([]);
         const [chatStatus, setChatStatus] = useState("");
         const [chatError, setChatError] = useState("");
+        const [inboundDeviceHint, setInboundDeviceHint] = useState("");
         const [isSendingMessage, setIsSendingMessage] = useState(false);
         const [sessionStatus, setSessionStatus] = useState("idle");
         const [sessionBootstrapAttempt, setSessionBootstrapAttempt] = useState(0);
@@ -2853,11 +2854,13 @@
           if (summaryUsername && summaryUsername !== normalizedRecipientUsername) {
             setRecipientUsername(summaryUsername);
             setMessages([]);
+            setInboundDeviceHint("");
           }
 
           if (summaryDeviceId && summaryDeviceId !== selectedRecipientDeviceId) {
             setSelectedRecipientDeviceId(summaryDeviceId);
             setMessages([]);
+            setInboundDeviceHint("");
           }
 
           setConversationSummaries((current) =>
@@ -3006,14 +3009,14 @@
 
           const localDeviceId = readStoredDeviceId();
           const recipient = recipientDevices.find((entry) => entry?.deviceId === selectedRecipientDeviceId);
+          const hasUnreadForActiveConversation = Number(selectedConversationSummary?.unreadCount || 0) > 0;
 
-          if (!selectedRecipientDeviceId || !conversationId || !localDeviceId || !recipient) {
-            if (NODE_ENV !== "production" && selectedRecipientDeviceId && conversationId && (!localDeviceId || !recipient)) {
-              console.debug("[inbound-sync] skipping poll due to missing local or recipient device", {
+          if (!conversationId || !localDeviceId) {
+            if (NODE_ENV !== "production" && conversationId && !localDeviceId) {
+              console.debug("[inbound-sync] skipping poll due to missing local device", {
                 conversationId,
                 selectedRecipientDeviceId,
                 hasLocalDeviceId: Boolean(localDeviceId),
-                hasRecipient: Boolean(recipient),
               });
             }
 
@@ -3026,32 +3029,36 @@
 
           try {
             setChatError("");
-            const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
-            let session = await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
-            const initEvents = await listConversationHandshakeEvents(conversationId, installationId, selectedRecipientDeviceId, "init");
-            const pendingInit = initEvents[initEvents.length - 1];
+            let preferredSession = selectedRecipientDeviceId
+              ? await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId)
+              : null;
 
-            if (pendingInit?.payload && (!session || session.stage !== "established")) {
-              const response = await respondToHandshakePayload(pendingInit.payload, localDeviceId, remotePublicJwk);
-              await postConversationHandshakeEvent(conversationId, installationId, {
-                recipientDeviceId: selectedRecipientDeviceId,
-                handshakeId: response.responsePayload.handshakeId,
-                stage: "response",
-                payload: response.responsePayload,
-              });
-              session = await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
+            if (selectedRecipientDeviceId && recipient && typeof recipient.publicKey === "string") {
+              const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
+              const initEvents = await listConversationHandshakeEvents(conversationId, installationId, selectedRecipientDeviceId, "init");
+              const pendingInit = initEvents[initEvents.length - 1];
+
+              if (pendingInit?.payload && (!preferredSession || preferredSession.stage !== "established")) {
+                const response = await respondToHandshakePayload(pendingInit.payload, localDeviceId, remotePublicJwk);
+                await postConversationHandshakeEvent(conversationId, installationId, {
+                  recipientDeviceId: selectedRecipientDeviceId,
+                  handshakeId: response.responsePayload.handshakeId,
+                  stage: "response",
+                  payload: response.responsePayload,
+                });
+                preferredSession = await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
+              }
             }
 
-            if (!session || session.stage !== "established") {
-              return;
-            }
-
-            const fetchPage = async (cursorValue, pageLimit) => {
+            const fetchPage = async (cursorValue, pageLimit, senderDeviceId) => {
               const search = new URLSearchParams({
                 installationId,
-                senderDeviceId: selectedRecipientDeviceId,
                 limit: String(pageLimit),
               });
+
+              if (senderDeviceId) {
+                search.set("senderDeviceId", senderDeviceId);
+              }
 
               if (cursorValue) {
                 search.set("cursor", cursorValue);
@@ -3070,15 +3077,44 @@
             };
 
             const storedCursor = readStoredConversationCursor(conversationId, localDeviceId, selectedRecipientDeviceId);
-            let body = await fetchPage(storedCursor || "", 50);
+            let body = await fetchPage(storedCursor || "", 50, selectedRecipientDeviceId || "");
 
             if (body?.cursorMismatch) {
-              body = await fetchPage("", 20);
+              body = await fetchPage("", 20, selectedRecipientDeviceId || "");
+            }
+
+            const firstPassEnvelopes = Array.isArray(body.envelopes) ? body.envelopes : [];
+            const shouldRetryUnfiltered = selectedRecipientDeviceId && hasUnreadForActiveConversation && firstPassEnvelopes.length === 0;
+
+            if (shouldRetryUnfiltered) {
+              body = await fetchPage("", 50, "");
             }
 
             const envelopes = Array.isArray(body.envelopes) ? body.envelopes : [];
             const nextMessages = [];
             let decryptFailed = false;
+            const unknownInboundDeviceIds = new Set();
+            const sessionBySenderDevice = new Map();
+
+            if (selectedRecipientDeviceId && preferredSession?.stage === "established") {
+              sessionBySenderDevice.set(selectedRecipientDeviceId, preferredSession);
+            }
+
+            const resolveSenderDeviceId = (entry, envelope) => {
+              if (typeof entry?.senderDeviceId === "string" && entry.senderDeviceId) {
+                return entry.senderDeviceId;
+              }
+
+              if (typeof envelope?.senderDeviceId === "string" && envelope.senderDeviceId) {
+                return envelope.senderDeviceId;
+              }
+
+              if (typeof envelope?.aad?.senderId === "string" && envelope.aad.senderId) {
+                return envelope.aad.senderId;
+              }
+
+              return "";
+            };
 
             for (const entry of envelopes) {
               const envelope = entry?.envelope;
@@ -3087,19 +3123,42 @@
                 continue;
               }
 
+              const senderDeviceId = resolveSenderDeviceId(entry, envelope);
+
+              if (!senderDeviceId) {
+                unknownInboundDeviceIds.add("unknown");
+                continue;
+              }
+
+              let senderSession = sessionBySenderDevice.get(senderDeviceId);
+
+              if (!senderSession) {
+                senderSession = await readStoredHandshakeSession(conversationId, localDeviceId, senderDeviceId);
+
+                if (senderSession?.stage === "established") {
+                  sessionBySenderDevice.set(senderDeviceId, senderSession);
+                }
+              }
+
+              if (!senderSession || senderSession.stage !== "established") {
+                unknownInboundDeviceIds.add(senderDeviceId);
+                continue;
+              }
+
               try {
-                const decrypted = await decryptConversationEnvelope(session, envelope);
+                const decrypted = await decryptConversationEnvelope(senderSession, envelope);
                 nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
-                session = {
-                  ...session,
+                senderSession = {
+                  ...senderSession,
                   ratchet: {
-                    ...(session.ratchet || {}),
-                    sendCounter: Number(session?.ratchet?.sendCounter || 0),
+                    ...(senderSession.ratchet || {}),
+                    sendCounter: Number(senderSession?.ratchet?.sendCounter || 0),
                     receiveCounter: decrypted.counter,
                     keyEpoch: decrypted.keyEpoch,
                     skippedMessageKeys: decrypted.skippedMessageKeys,
                   },
                 };
+                sessionBySenderDevice.set(senderDeviceId, senderSession);
               } catch (error) {
                 const message = error instanceof Error ? error.message : "";
 
@@ -3113,7 +3172,7 @@
             }
 
             if (decryptFailed) {
-              const recoveryBody = await fetchPage("", 20);
+              const recoveryBody = await fetchPage("", 20, "");
               const recoveryEnvelopes = Array.isArray(recoveryBody.envelopes) ? recoveryBody.envelopes : [];
 
               for (const entry of recoveryEnvelopes) {
@@ -3123,19 +3182,42 @@
                   continue;
                 }
 
+                const senderDeviceId = resolveSenderDeviceId(entry, envelope);
+
+                if (!senderDeviceId) {
+                  unknownInboundDeviceIds.add("unknown");
+                  continue;
+                }
+
+                let senderSession = sessionBySenderDevice.get(senderDeviceId);
+
+                if (!senderSession) {
+                  senderSession = await readStoredHandshakeSession(conversationId, localDeviceId, senderDeviceId);
+
+                  if (senderSession?.stage === "established") {
+                    sessionBySenderDevice.set(senderDeviceId, senderSession);
+                  }
+                }
+
+                if (!senderSession || senderSession.stage !== "established") {
+                  unknownInboundDeviceIds.add(senderDeviceId);
+                  continue;
+                }
+
                 try {
-                  const decrypted = await decryptConversationEnvelope(session, envelope);
+                  const decrypted = await decryptConversationEnvelope(senderSession, envelope);
                   nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
-                  session = {
-                    ...session,
+                  senderSession = {
+                    ...senderSession,
                     ratchet: {
-                      ...(session.ratchet || {}),
-                      sendCounter: Number(session?.ratchet?.sendCounter || 0),
+                      ...(senderSession.ratchet || {}),
+                      sendCounter: Number(senderSession?.ratchet?.sendCounter || 0),
                       receiveCounter: decrypted.counter,
                       keyEpoch: decrypted.keyEpoch,
                       skippedMessageKeys: decrypted.skippedMessageKeys,
                     },
                   };
+                  sessionBySenderDevice.set(senderDeviceId, senderSession);
                 } catch {
                   continue;
                 }
@@ -3148,15 +3230,29 @@
               saveStoredConversationCursor(conversationId, localDeviceId, selectedRecipientDeviceId, body.nextCursor);
             }
 
+            if (unknownInboundDeviceIds.size > 0) {
+              const devicesLabel = Array.from(unknownInboundDeviceIds).slice(0, 4).join(", ");
+              setInboundDeviceHint(`Skipped inbound messages from unknown/uninitialized device session(s): ${devicesLabel}. Select the device and complete handshake to read them.`);
+            } else {
+              setInboundDeviceHint("");
+            }
+
+            if (sessionBySenderDevice.size > 0) {
+              await Promise.all(
+                Array.from(sessionBySenderDevice.entries()).map(([remoteDeviceId, remoteSession]) =>
+                  saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, remoteSession)
+                )
+              );
+            }
+
             if (nextMessages.length > 0) {
-              await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, session);
               setMessages((current) => [...current, ...nextMessages]);
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
             }
           } catch (error) {
             const message = error instanceof Error ? error.message : "Unable to sync messages.";
 
-            if (message.includes("Session keys are out of sync")) {
+            if (message.includes("Session keys are out of sync") && selectedRecipientDeviceId) {
               await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
                 stage: "stale",
                 handshakeId: "",
@@ -3589,6 +3685,7 @@
                     ),
                     React.createElement("div", { className: "timestamp" }, `Conversation ID: ${conversationId || "Unavailable"}`),
                     chatStatus && React.createElement("div", { className: "success-box" }, chatStatus),
+                    inboundDeviceHint && React.createElement("div", { className: "warning-box" }, inboundDeviceHint),
                     chatError && React.createElement("div", { className: "error-box" }, chatError),
                     React.createElement(
                       "div",
