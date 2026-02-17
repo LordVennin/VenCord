@@ -1193,6 +1193,15 @@ const server = createServer(async (req, res) => {
           `,
         ).run(randomUUID(), conversationId, deviceContext.deviceId, recipientDeviceId, handshakeId, stage, JSON.stringify(payload), createdAt);
 
+        console.info("[handshake-api:event-stored]", {
+          conversationId,
+          handshakeId,
+          stage,
+          senderDeviceId: deviceContext.deviceId,
+          recipientDeviceId,
+          createdAt,
+        });
+
         emitRealtimeEvent(recipientDeviceId, {
           type: "handshake.created",
           conversationId,
@@ -1445,6 +1454,14 @@ const server = createServer(async (req, res) => {
         payloadJson: string;
         createdAt: string;
       }>;
+
+      console.info("[handshake-api:events-read]", {
+        conversationId,
+        recipientDeviceId: deviceContext.deviceId,
+        count: rows.length,
+        senderDeviceId: senderDeviceId ?? "",
+        stage: stage ?? "",
+      });
 
       sendJson(res, 200, {
         conversationId,

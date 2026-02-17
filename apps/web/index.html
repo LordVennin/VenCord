@@ -1861,6 +1861,22 @@
         return "Response received but failed to apply";
       }
 
+      function resolveHandshakeLastObservedPhase({ initCount = 0, responseCount = 0, responseApplied = false } = {}) {
+        if (responseApplied) {
+          return "response applied";
+        }
+
+        if (responseCount > 0) {
+          return "response seen, not applied";
+        }
+
+        if (initCount > 0) {
+          return "init seen by peer, response not posted";
+        }
+
+        return "init posted, not seen by peer";
+      }
+
       function formatHandshakeTimeoutMessage(baseMessage, diagnostics, fallbackRemoteDeviceId) {
         const reason = diagnostics.reason || "Response received but failed to apply";
         const handshakeId = typeof diagnostics.handshakeId === "string" && diagnostics.handshakeId.trim()
@@ -1868,7 +1884,10 @@
           : "missing-handshake-id";
         const remoteDeviceId = diagnostics.remoteDeviceId || fallbackRemoteDeviceId;
         const attempts = Number(diagnostics.timeoutAttempt || 0) + 1;
-        return `${baseMessage} (${reason}; handshakeId: ${handshakeId}, remoteDeviceId: ${remoteDeviceId}, attempts: ${attempts})`;
+        const lastObservedPhase = typeof diagnostics.lastObservedPhase === "string" && diagnostics.lastObservedPhase.trim()
+          ? diagnostics.lastObservedPhase.trim()
+          : "phase-unknown";
+        return `${baseMessage} (${reason}; phase: ${lastObservedPhase}; handshakeId: ${handshakeId}, remoteDeviceId: ${remoteDeviceId}, attempts: ${attempts})`;
       }
 
       async function listConversationSummaries(installationId) {
@@ -3178,7 +3197,36 @@
         const bootstrapInFlightRef = React.useRef({ token: 0, contextKey: "" });
         const bootstrapSingleFlightRef = React.useRef(new Map());
         const bootstrapDiagnosticsRef = React.useRef({});
+        const handshakeDiagnosticsEventsRef = React.useRef([]);
+        const [handshakeDiagnosticsEvents, setHandshakeDiagnosticsEvents] = useState([]);
         const preparingTimeoutRef = React.useRef(null);
+
+        const recordHandshakeDiagnosticEvent = React.useCallback(
+          ({ phase, conversationId, handshakeId, localDeviceId, remoteDeviceId, role }) => {
+            if (!phase || !conversationId || !handshakeId) {
+              return;
+            }
+
+            const event = {
+              phase,
+              conversationId,
+              handshakeId,
+              localDeviceId: localDeviceId || "",
+              remoteDeviceId: remoteDeviceId || "",
+              role: role || "",
+              createdAt: new Date().toISOString(),
+            };
+
+            const next = [...handshakeDiagnosticsEventsRef.current, event].slice(-50);
+            handshakeDiagnosticsEventsRef.current = next;
+            setHandshakeDiagnosticsEvents(next);
+
+            if (NODE_ENV !== "production") {
+              console.debug("[secure-session:handshake-diagnostic]", event);
+            }
+          },
+          []
+        );
 
         React.useEffect(() => {
           const next = new Map();
@@ -3647,6 +3695,15 @@
               });
             }
 
+            recordHandshakeDiagnosticEvent({
+              phase: "init_seen",
+              conversationId,
+              handshakeId,
+              localDeviceId,
+              remoteDeviceId: senderDeviceId,
+              role: "recipient",
+            });
+
             markHandshakeProcessed(conversationId, senderDeviceId, handshakeId);
 
             try {
@@ -3663,6 +3720,14 @@
                 installationId,
                 createConversationHandshakeEvent("response", senderDeviceId, response.responsePayload)
               );
+              recordHandshakeDiagnosticEvent({
+                phase: "response_posted",
+                conversationId,
+                handshakeId,
+                localDeviceId,
+                remoteDeviceId: senderDeviceId,
+                role: "recipient",
+              });
               setIncomingHandshakeNotice("Incoming secure session request accepted");
             } catch (error) {
               processedHandshakeIdsRef.current.delete(getHandshakeProcessKey(conversationId, senderDeviceId, handshakeId));
@@ -3681,7 +3746,7 @@
 
             return true;
           },
-          [getHandshakeProcessKey, hasProcessedHandshake, markHandshakeProcessed, resolveRemotePublicJwkForHandshake]
+          [getHandshakeProcessKey, hasProcessedHandshake, markHandshakeProcessed, recordHandshakeDiagnosticEvent, resolveRemotePublicJwkForHandshake]
         );
 
         const collectPendingHandshakeInitEvents = React.useCallback(async (installationId, localDeviceId) => {
@@ -4101,6 +4166,14 @@
             );
 
             if (pendingMatch) {
+              recordHandshakeDiagnosticEvent({
+                phase: "response_seen",
+                conversationId,
+                handshakeId: pendingRecord.handshakeId,
+                localDeviceId,
+                remoteDeviceId,
+                role: "sender",
+              });
               const eventHandshakeId = typeof pendingMatch?.handshakeId === "string" ? pendingMatch.handshakeId.trim() : "";
               const payloadHandshakeId = typeof pendingMatch?.payload?.handshakeId === "string" ? pendingMatch.payload.handshakeId.trim() : "";
 
@@ -4122,6 +4195,14 @@
               }
 
               await completeHandshakeWithResponse(pendingMatch.payload, localDeviceId, normalizedRecipientUsername, remoteDeviceId);
+              recordHandshakeDiagnosticEvent({
+                phase: "response_applied",
+                conversationId,
+                handshakeId: pendingRecord.handshakeId,
+                localDeviceId,
+                remoteDeviceId,
+                role: "sender",
+              });
               const establishedFromPending = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
               if (!establishedFromPending || establishedFromPending.stage !== "established") {
@@ -4181,6 +4262,10 @@
                       lastInitEventAt,
                       lastResponseEventAt,
                       lastFallbackResponseEventAt,
+                      lastObservedPhase: resolveHandshakeLastObservedPhase({
+                        initCount: initCountFromLatestPoll,
+                        responseCount: responseCountFromLatestPoll + responseCountFromFallbackPoll,
+                      }),
                     },
                   },
                 },
@@ -4197,6 +4282,10 @@
                 selectedRecipientDeviceId: remoteDeviceId,
                 timeoutAttempt,
                 reason: resolveHandshakeFailureReason(initCountFromLatestPoll, responseCountFromLatestPoll + responseCountFromFallbackPoll),
+                lastObservedPhase: resolveHandshakeLastObservedPhase({
+                  initCount: initCountFromLatestPoll,
+                  responseCount: responseCountFromLatestPoll + responseCountFromFallbackPoll,
+                }),
                 initCountFromLatestPoll,
                 responseCountFromLatestPoll,
                 responseCountFromFallbackPoll,
@@ -4216,6 +4305,14 @@
             installationId,
             createConversationHandshakeEvent("init", remoteDeviceId, initPayload)
           );
+          recordHandshakeDiagnosticEvent({
+            phase: "init_posted",
+            conversationId,
+            handshakeId: initPayload.handshakeId,
+            localDeviceId,
+            remoteDeviceId,
+            role: "sender",
+          });
 
           attemptContext.latestInitEvents = await listConversationHandshakeEvents(
             conversationId,
@@ -4248,6 +4345,10 @@
                 lastInitEventAt,
                 lastResponseEventAt,
                 lastFallbackResponseEventAt,
+                lastObservedPhase: resolveHandshakeLastObservedPhase({
+                  initCount: initCountFromLatestPoll,
+                  responseCount: responseCountFromLatestPoll + responseCountFromFallbackPoll,
+                }),
               },
             };
             const pendingSession = await readStoredHandshakeSession(
@@ -4286,6 +4387,10 @@
               selectedRecipientDeviceId: remoteDeviceId,
               timeoutAttempt,
               reason: resolveHandshakeFailureReason(initCountFromLatestPoll, responseCountFromLatestPoll + responseCountFromFallbackPoll),
+              lastObservedPhase: resolveHandshakeLastObservedPhase({
+                initCount: initCountFromLatestPoll,
+                responseCount: responseCountFromLatestPoll + responseCountFromFallbackPoll,
+              }),
               initCountFromLatestPoll,
               responseCountFromLatestPoll,
               responseCountFromFallbackPoll,
@@ -4293,6 +4398,14 @@
             });
           }
 
+          recordHandshakeDiagnosticEvent({
+            phase: "response_seen",
+            conversationId,
+            handshakeId: attemptContext.handshakeId,
+            localDeviceId,
+            remoteDeviceId,
+            role: "sender",
+          });
           const eventHandshakeId = typeof matched?.handshakeId === "string" ? matched.handshakeId.trim() : "";
           const payloadHandshakeId = typeof matched?.payload?.handshakeId === "string" ? matched.payload.handshakeId.trim() : "";
 
@@ -4314,6 +4427,14 @@
           }
 
           await completeHandshakeWithResponse(matched.payload, localDeviceId, normalizedRecipientUsername, remoteDeviceId);
+          recordHandshakeDiagnosticEvent({
+            phase: "response_applied",
+            conversationId,
+            handshakeId: attemptContext.handshakeId,
+            localDeviceId,
+            remoteDeviceId,
+            role: "sender",
+          });
           const established = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
           if (!established || established.stage !== "established") {
@@ -5466,6 +5587,28 @@
                       )
                     ),
                     React.createElement("div", { className: "timestamp" }, `Conversation ID: ${conversationId || "Unavailable"}`),
+                    NODE_ENV !== "production" &&
+                      conversationId &&
+                      React.createElement(
+                        "details",
+                        { className: "debug-panel", style: { marginTop: "0.5rem" } },
+                        React.createElement("summary", null, "Handshake diagnostics (debug)"),
+                        React.createElement(
+                          "div",
+                          { className: "muted", style: { margin: "0.4rem 0" } },
+                          "Last 5 events for active conversation"
+                        ),
+                        handshakeDiagnosticsEvents
+                          .filter((entry) => entry?.conversationId === conversationId)
+                          .slice(-5)
+                          .map((entry) =>
+                            React.createElement(
+                              "div",
+                              { key: `${entry.createdAt}:${entry.phase}:${entry.handshakeId}`, className: "timestamp" },
+                              `${entry.createdAt} • ${entry.role || "unknown"} • ${entry.phase} • handshakeId=${entry.handshakeId} • local=${entry.localDeviceId || "n/a"} • remote=${entry.remoteDeviceId || "n/a"}`
+                            )
+                          )
+                      ),
                     chatStatus && React.createElement("div", { className: "success-box" }, chatStatus),
                     inboundDeviceHint && React.createElement("div", { className: "warning-box" }, inboundDeviceHint),
                     chatError && React.createElement("div", { className: "error-box" }, chatError),
