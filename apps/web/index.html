@@ -434,6 +434,7 @@
       const HANDSHAKE_RESPONSE_BACKOFF_BASE_MS = 1500;
       const HANDSHAKE_RESPONSE_BACKOFF_MAX_MS = 12000;
       const HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS = 90000;
+      const HANDSHAKE_RESPONSE_MAX_RETRY_ATTEMPTS = 8;
       const BOOTSTRAP_HARD_TIMEOUT_MS = 15000;
       const PREPARING_UI_TIMEOUT_MS = BOOTSTRAP_HARD_TIMEOUT_MS;
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
@@ -3035,6 +3036,7 @@
         const recipientPublicKeyByDeviceIdRef = React.useRef(new Map());
         const bootstrapRunTokenRef = React.useRef(0);
         const bootstrapInFlightRef = React.useRef({ token: 0, contextKey: "" });
+        const bootstrapSingleFlightRef = React.useRef(new Map());
         const bootstrapDiagnosticsRef = React.useRef({});
         const preparingTimeoutRef = React.useRef(null);
 
@@ -3501,22 +3503,28 @@
               });
             }
 
-            const response = await respondToHandshakePayload(initEvent.payload, localDeviceId, remotePublicJwk);
-            const validatedResponseHandshakeId =
-              typeof response?.responsePayload?.handshakeId === "string" ? response.responsePayload.handshakeId.trim() : "";
-
-            if (!validatedResponseHandshakeId) {
-              throw new Error("Handshake response payload missing handshakeId.");
-            }
-
-            await postConversationHandshakeEvent(conversationId, installationId, {
-              recipientDeviceId: senderDeviceId,
-              handshakeId: validatedResponseHandshakeId,
-              stage: "response",
-              payload: response.responsePayload,
-            });
             markHandshakeProcessed(conversationId, senderDeviceId, handshakeId);
-            setIncomingHandshakeNotice("Incoming secure session request accepted");
+
+            try {
+              const response = await respondToHandshakePayload(initEvent.payload, localDeviceId, remotePublicJwk);
+              const validatedResponseHandshakeId =
+                typeof response?.responsePayload?.handshakeId === "string" ? response.responsePayload.handshakeId.trim() : "";
+
+              if (!validatedResponseHandshakeId) {
+                throw new Error("Handshake response payload missing handshakeId.");
+              }
+
+              await postConversationHandshakeEvent(conversationId, installationId, {
+                recipientDeviceId: senderDeviceId,
+                handshakeId: validatedResponseHandshakeId,
+                stage: "response",
+                payload: response.responsePayload,
+              });
+              setIncomingHandshakeNotice("Incoming secure session request accepted");
+            } catch (error) {
+              processedHandshakeIdsRef.current.delete(getHandshakeProcessKey(conversationId, senderDeviceId, handshakeId));
+              throw error;
+            }
 
             if (NODE_ENV !== "production") {
               console.debug("[handshake:response-sent]", {
@@ -3529,7 +3537,7 @@
 
             return true;
           },
-          [hasProcessedHandshake, markHandshakeProcessed, resolveRemotePublicJwkForHandshake]
+          [getHandshakeProcessKey, hasProcessedHandshake, markHandshakeProcessed, resolveRemotePublicJwkForHandshake]
         );
 
         const runGlobalHandshakeInitResponder = React.useCallback(async () => {
@@ -3603,8 +3611,16 @@
         }, [incomingHandshakeNotice]);
 
         async function ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId) {
-          const latestPeerFingerprint = await fetchLatestPeerDeviceFingerprint(normalizedRecipientUsername, remoteDeviceId);
-          let existing = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+          const bootstrapKey = `${conversationId}:${localDeviceId}:${remoteDeviceId}`;
+          const existingInFlight = bootstrapSingleFlightRef.current.get(bootstrapKey);
+
+          if (existingInFlight) {
+            return existingInFlight;
+          }
+
+          const bootstrapPromise = (async () => {
+            const latestPeerFingerprint = await fetchLatestPeerDeviceFingerprint(normalizedRecipientUsername, remoteDeviceId);
+            let existing = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
           if ((!existing || existing.stage !== "established") && installationId) {
             const initEventsForRecipient = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "init");
@@ -3666,7 +3682,7 @@
               const elapsedFromStart = Date.now() - startedAt;
               const elapsedFromCreatedAt = Number.isFinite(createdAtMs) ? Math.max(0, Date.now() - createdAtMs) : elapsedFromStart;
 
-              if (elapsedFromCreatedAt > HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS) {
+              if (elapsedFromCreatedAt > HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS || timeoutAttempt >= HANDSHAKE_RESPONSE_MAX_RETRY_ATTEMPTS) {
                 break;
               }
 
@@ -3738,6 +3754,9 @@
               initCountFromLatestPoll,
               responseCountFromLatestPoll,
               responseCountFromFallbackPoll,
+              lastInitEventAt: toIsoOrEmpty(latestEventTimestamp(attemptContext?.latestInitEvents)),
+              lastResponseEventAt: toIsoOrEmpty(latestEventTimestamp(latestResponseEvents)),
+              lastFallbackResponseEventAt: toIsoOrEmpty(latestEventTimestamp(latestFallbackResponseEvents)),
             };
           };
 
@@ -3747,10 +3766,25 @@
             const elapsedMs = Number.isFinite(createdAtMs) ? Date.now() - createdAtMs : HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS + 1;
 
             if (elapsedMs > HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS) {
-              await clearStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
-                role: "initiator",
-                handshakeId: pendingRecord.handshakeId,
-              });
+              await saveStoredHandshakeSession(
+                conversationId,
+                localDeviceId,
+                remoteDeviceId,
+                {
+                  ...existing,
+                  stage: "failed",
+                  pendingHandshake: {
+                    ...pendingRecord,
+                    finalState: "failed",
+                    failedAt: new Date().toISOString(),
+                    reason: "response-timeout",
+                  },
+                },
+                {
+                  role: "initiator",
+                  handshakeId: pendingRecord.handshakeId,
+                }
+              );
               throw new Error(`Handshake response did not arrive in time. Retry secure chat setup. (handshakeId: ${pendingRecord.handshakeId})`);
             }
 
@@ -3766,6 +3800,9 @@
               initCountFromLatestPoll,
               responseCountFromLatestPoll,
               responseCountFromFallbackPoll,
+              lastInitEventAt,
+              lastResponseEventAt,
+              lastFallbackResponseEventAt,
             } = await pollForResponseWithFallback(
               pendingAttemptContext,
               Number.isFinite(existing?.pendingHandshake?.attemptCount) ? existing.pendingHandshake.attemptCount : 0
@@ -3812,6 +3849,13 @@
                 pendingHandshake: {
                   ...pendingRecord,
                   attemptCount: timeoutAttempt,
+                  diagnostics: {
+                    handshakeId: pendingRecord.handshakeId,
+                    attempts: timeoutAttempt,
+                    lastInitEventAt,
+                    lastResponseEventAt,
+                    lastFallbackResponseEventAt,
+                  },
                 },
               },
               {
@@ -3860,6 +3904,9 @@
             initCountFromLatestPoll,
             responseCountFromLatestPoll,
             responseCountFromFallbackPoll,
+            lastInitEventAt,
+            lastResponseEventAt,
+            lastFallbackResponseEventAt,
           } = await pollForResponseWithFallback(attemptContext, 0);
 
           if (!matched) {
@@ -3869,6 +3916,13 @@
               handshakeId: attemptContext.handshakeId,
               createdAt: attemptContext.createdAt,
               attemptCount: timeoutAttempt,
+              diagnostics: {
+                handshakeId: attemptContext.handshakeId,
+                attempts: timeoutAttempt,
+                lastInitEventAt,
+                lastResponseEventAt,
+                lastFallbackResponseEventAt,
+              },
             };
             const pendingSession = await readStoredHandshakeSession(
               conversationId,
@@ -3940,7 +3994,18 @@
             throw new Error("Handshake failure: session was not persisted.");
           }
 
-          return established;
+            return established;
+          })();
+
+          bootstrapSingleFlightRef.current.set(bootstrapKey, bootstrapPromise);
+
+          try {
+            return await bootstrapPromise;
+          } finally {
+            if (bootstrapSingleFlightRef.current.get(bootstrapKey) === bootstrapPromise) {
+              bootstrapSingleFlightRef.current.delete(bootstrapKey);
+            }
+          }
         }
 
         async function handleSendMessage() {
@@ -4569,7 +4634,7 @@
                 setChatError("");
                 setChatStatus("Still waiting on peer device…");
 
-                while (isCurrentRun() && elapsedMs <= HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS) {
+                while (isCurrentRun() && elapsedMs <= HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS && attempt < HANDSHAKE_RESPONSE_MAX_RETRY_ATTEMPTS) {
                   const backoffMs = Math.min(
                     HANDSHAKE_RESPONSE_BACKOFF_BASE_MS * 2 ** attempt,
                     HANDSHAKE_RESPONSE_BACKOFF_MAX_MS
