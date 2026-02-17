@@ -651,11 +651,11 @@ const server = createServer(async (req, res) => {
 
 
   if ((req.method === "GET" || req.method === "POST") && req.url) {
-    const conversationActionMatch = new URL(req.url, `http://localhost:${port}`).pathname.match(
-      /^\/conversations\/([^/]+)\/(handshake|messages)$/
-    );
+    const requestPathname = new URL(req.url, `http://localhost:${port}`).pathname;
+    const conversationActionMatch = requestPathname.match(/^\/conversations\/([^/]+)\/(handshake|messages)$/);
+    const conversationSummariesRoute = req.method === "GET" && requestPathname === "/conversations/summaries";
 
-    if (conversationActionMatch) {
+    if (conversationActionMatch || conversationSummariesRoute) {
       const token = getSessionToken(req);
 
       if (!token) {
