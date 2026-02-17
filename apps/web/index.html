@@ -2384,6 +2384,8 @@
         const [chatStatus, setChatStatus] = useState("");
         const [chatError, setChatError] = useState("");
         const [isSendingMessage, setIsSendingMessage] = useState(false);
+        const [sessionStatus, setSessionStatus] = useState("idle");
+        const [sessionBootstrapAttempt, setSessionBootstrapAttempt] = useState(0);
         const inboundSyncInFlightRef = React.useRef(false);
 
         React.useEffect(() => {
@@ -2679,7 +2681,7 @@
           }
 
           if (!matched || !matched.payload || typeof matched.payload !== "object") {
-            throw new Error("Handshake timeout: no response payload available yet. Ask the recipient to sync inbound and retry.");
+            throw new Error("Handshake timeout: no response payload available yet. Retry secure chat setup in a moment.");
           }
 
           await completeHandshakeWithResponse(matched.payload, localDeviceId, remotePublicJwk);
@@ -2696,6 +2698,11 @@
           const trimmed = composerText.trim();
 
           if (!trimmed || !selectedRecipientDeviceId || !conversationId) {
+            return;
+          }
+
+          if (sessionStatus !== "established") {
+            setChatError("Secure chat is not ready yet. Retry session setup and try again.");
             return;
           }
 
@@ -2879,11 +2886,82 @@
         }
 
         React.useEffect(() => {
+          if (!selectedRecipientDeviceId || !conversationId) {
+            setSessionStatus("idle");
+            return;
+          }
+
+          let isActive = true;
+
+          async function bootstrapSecureConversation() {
+            const localDeviceId = readStoredDeviceId();
+            const installationId = getOrCreateInstallationId();
+            const recipient = recipientDevices.find((entry) => entry?.deviceId === selectedRecipientDeviceId);
+
+            if (!localDeviceId) {
+              if (isActive) {
+                setSessionStatus("failed");
+                setChatError("Missing local device id. Re-run device setup.");
+              }
+              return;
+            }
+
+            if (selectedRecipientDeviceId === localDeviceId) {
+              if (isActive) {
+                setSessionStatus("failed");
+                setChatError("Selected recipient device matches this device. Choose another recipient device.");
+              }
+              return;
+            }
+
+            if (!recipient || typeof recipient.publicKey !== "string") {
+              if (isActive) {
+                setSessionStatus("failed");
+                setChatError("Selected recipient key is unavailable.");
+              }
+              return;
+            }
+
+            if (isActive) {
+              setSessionStatus("preparing");
+              setChatError("");
+              setChatStatus("");
+            }
+
+            try {
+              const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
+              await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId);
+
+              if (!isActive) {
+                return;
+              }
+
+              setSessionStatus("established");
+              setChatStatus("Secure chat ready.");
+              await pollConversationMessages();
+            } catch (error) {
+              if (!isActive) {
+                return;
+              }
+
+              setSessionStatus("failed");
+              setChatStatus("");
+              setChatError(error instanceof Error ? error.message : "Unable to prepare secure chat.");
+            }
+          }
+
+          bootstrapSecureConversation();
+
+          return () => {
+            isActive = false;
+          };
+        }, [selectedRecipientDeviceId, conversationId, recipientDevices, sessionBootstrapAttempt]);
+
+        React.useEffect(() => {
           if (!selectedRecipientDeviceId || !conversationId || recipientDevices.length === 0) {
             return;
           }
 
-          pollConversationMessages();
           const interval = setInterval(() => {
             pollConversationMessages();
           }, 2000);
@@ -3061,16 +3139,29 @@
                   React.createElement(
                     "div",
                     { className: "button-row" },
+                    sessionStatus === "preparing" && React.createElement("div", { className: "muted" }, "Preparing secure chat…"),
                     React.createElement(
                       "button",
-                      { type: "button", onClick: handleSendMessage, disabled: isSendingMessage || !selectedRecipientDeviceId || !composerText.trim() },
+                      {
+                        type: "button",
+                        onClick: handleSendMessage,
+                        disabled: isSendingMessage || !selectedRecipientDeviceId || !composerText.trim() || sessionStatus !== "established",
+                      },
                       isSendingMessage ? "Sending..." : "Send encrypted"
                     ),
-                    React.createElement(
-                      "button",
-                      { type: "button", className: "secondary-button", onClick: pollConversationMessages, disabled: !selectedRecipientDeviceId },
-                      "Sync inbound"
-                    )
+                    sessionStatus === "failed" &&
+                      React.createElement(
+                        "button",
+                        {
+                          type: "button",
+                          className: "secondary-button",
+                          onClick: () => {
+                            setSessionStatus("idle");
+                            setSessionBootstrapAttempt((current) => current + 1);
+                          },
+                        },
+                        "Retry secure chat setup"
+                      )
                   )
                 ),
                 React.createElement(
