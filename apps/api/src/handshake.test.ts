@@ -185,7 +185,35 @@ test("handshake events preserve handshakeId for init/response and reject malform
     errors: Array<{ field: string; message: string }>;
   };
   assert.equal(missingHandshakeIdBody.errors[0]?.field, "body");
-  assert.equal(missingHandshakeIdBody.errors[0]?.message, "stage=response requires handshakeId to be a non-empty string");
+  assert.equal(missingHandshakeIdBody.errors[0]?.message, "handshakeId must be a non-empty string");
+
+
+  const missingCanonicalFieldResponse = await fetch(
+    `${API_BASE}/conversations/${encodeURIComponent(conversationId)}/handshake?installationId=${encodeURIComponent(receiver.installationId)}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${receiver.token}`,
+        "x-device-id": receiver.deviceId,
+      },
+      body: JSON.stringify({
+        recipientDeviceId: sender.deviceId,
+        handshakeId,
+        stage: "response",
+        payload: {
+          ...responsePayload,
+          senderDeviceId: "",
+        },
+      }),
+    }
+  );
+
+  assert.equal(missingCanonicalFieldResponse.status, 400);
+  const missingCanonicalFieldBody = (await missingCanonicalFieldResponse.json()) as {
+    errors: Array<{ field: string; message: string }>;
+  };
+  assert.equal(missingCanonicalFieldBody.errors[0]?.message, "payload.senderDeviceId must be a non-empty string");
 
   const mismatchedHandshakeIdResponse = await fetch(
     `${API_BASE}/conversations/${encodeURIComponent(conversationId)}/handshake?installationId=${encodeURIComponent(receiver.installationId)}`,
