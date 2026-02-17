@@ -3087,9 +3087,10 @@
 
             const storedCursor = readStoredConversationCursor(conversationId, localDeviceId, selectedRecipientDeviceId);
             const shouldHydrate = messages.length === 0;
+            const primaryCursor = shouldHydrate ? "" : storedCursor || "";
             let body = shouldHydrate
               ? await fetchPage("", 50, selectedRecipientDeviceId || "")
-              : await fetchPage(storedCursor || "", 50, selectedRecipientDeviceId || "");
+              : await fetchPage(primaryCursor, 50, selectedRecipientDeviceId || "");
 
             if (body?.cursorMismatch) {
               body = await fetchPage("", shouldHydrate ? 50 : 20, selectedRecipientDeviceId || "");
@@ -3099,15 +3100,19 @@
             const shouldRetryUnfiltered = selectedRecipientDeviceId && hasUnreadForActiveConversation && firstPassEnvelopes.length === 0;
 
             if (shouldRetryUnfiltered) {
-              body = await fetchPage("", 50, "");
+              body = await fetchPage(primaryCursor, 50, "");
+
+              if (body?.cursorMismatch) {
+                body = await fetchPage("", shouldHydrate ? 50 : 20, "");
+              }
             }
 
             const envelopes = Array.isArray(body.envelopes) ? body.envelopes : [];
             const nextMessages = [];
-            let decryptFailed = false;
             let decryptedEnvelopeCount = 0;
             let decryptFailureCount = 0;
-            const unknownInboundDeviceIds = new Set();
+            const missingSessionDeviceIds = new Set();
+            const decryptWarningByDevice = new Map();
             const sessionBySenderDevice = new Map();
             const existingMessageIds = new Set(messages.map((item) => item.id));
 
@@ -3131,6 +3136,56 @@
               return "";
             };
 
+            const ensureSenderSession = async (senderDeviceId) => {
+              let senderSession = sessionBySenderDevice.get(senderDeviceId);
+
+              if (senderSession?.stage === "established") {
+                return senderSession;
+              }
+
+              senderSession = await readStoredHandshakeSession(conversationId, localDeviceId, senderDeviceId);
+
+              if (senderSession?.stage === "established") {
+                sessionBySenderDevice.set(senderDeviceId, senderSession);
+                return senderSession;
+              }
+
+              const remoteDevice = recipientDevices.find((entry) => entry?.deviceId === senderDeviceId && typeof entry?.publicKey === "string");
+
+              if (!remoteDevice?.publicKey) {
+                return null;
+              }
+
+              try {
+                const initEvents = await listConversationHandshakeEvents(conversationId, installationId, senderDeviceId, "init");
+                const pendingInit = initEvents[initEvents.length - 1];
+
+                if (pendingInit?.payload) {
+                  const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(remoteDevice.publicKey);
+                  const response = await respondToHandshakePayload(pendingInit.payload, localDeviceId, remotePublicJwk);
+                  await postConversationHandshakeEvent(conversationId, installationId, {
+                    recipientDeviceId: senderDeviceId,
+                    handshakeId: response.responsePayload.handshakeId,
+                    stage: "response",
+                    payload: response.responsePayload,
+                  });
+                  senderSession = await readStoredHandshakeSession(conversationId, localDeviceId, senderDeviceId);
+
+                  if (senderSession?.stage === "established") {
+                    sessionBySenderDevice.set(senderDeviceId, senderSession);
+                    return senderSession;
+                  }
+                }
+              } catch (error) {
+                const reason = error instanceof Error && error.message ? error.message : "bootstrap failed";
+                decryptWarningByDevice.set(senderDeviceId, `Unable to bootstrap handshake for ${senderDeviceId}: ${reason}`);
+              }
+
+              return null;
+            };
+
+            const groupedEnvelopesBySender = new Map();
+
             for (const entry of envelopes) {
               const envelope = entry?.envelope;
 
@@ -3138,98 +3193,29 @@
                 continue;
               }
 
-              const senderDeviceId = resolveSenderDeviceId(entry, envelope);
+              const senderDeviceId = resolveSenderDeviceId(entry, envelope) || "unknown";
 
-              if (!senderDeviceId) {
-                unknownInboundDeviceIds.add("unknown");
-                continue;
+              if (!groupedEnvelopesBySender.has(senderDeviceId)) {
+                groupedEnvelopesBySender.set(senderDeviceId, []);
               }
 
-              let senderSession = sessionBySenderDevice.get(senderDeviceId);
-
-              if (!senderSession) {
-                senderSession = await readStoredHandshakeSession(conversationId, localDeviceId, senderDeviceId);
-
-                if (senderSession?.stage === "established") {
-                  sessionBySenderDevice.set(senderDeviceId, senderSession);
-                }
-              }
-
-              if (!senderSession || senderSession.stage !== "established") {
-                unknownInboundDeviceIds.add(senderDeviceId);
-                continue;
-              }
-
-              try {
-                const decrypted = await decryptConversationEnvelope(senderSession, envelope);
-                nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
-                decryptedEnvelopeCount += 1;
-                existingMessageIds.add(envelope.aad.messageId);
-                senderSession = {
-                  ...senderSession,
-                  ratchet: {
-                    ...(senderSession.ratchet || {}),
-                    sendCounter: Number(senderSession?.ratchet?.sendCounter || 0),
-                    receiveCounter: decrypted.counter,
-                    keyEpoch: decrypted.keyEpoch,
-                    skippedMessageKeys: decrypted.skippedMessageKeys,
-                  },
-                };
-                sessionBySenderDevice.set(senderDeviceId, senderSession);
-              } catch (error) {
-                const message = error instanceof Error ? error.message : "";
-
-                if (message.includes("Replay rejection: duplicate or stale message counter.")) {
-                  continue;
-                }
-
-                decryptFailureCount += 1;
-                decryptFailed = true;
-
-                if (NODE_ENV !== "production") {
-                  console.debug("[inbound-sync] decrypt failed", {
-                    conversationId,
-                    messageId: envelope?.aad?.messageId || "",
-                  });
-                }
-
-                break;
-              }
+              groupedEnvelopesBySender.get(senderDeviceId).push(envelope);
             }
 
-            if (decryptFailed) {
-              const recoveryBody = await fetchPage("", 20, "");
-              const recoveryEnvelopes = Array.isArray(recoveryBody.envelopes) ? recoveryBody.envelopes : [];
+            for (const [senderDeviceId, senderEnvelopes] of groupedEnvelopesBySender.entries()) {
+              if (senderDeviceId === "unknown") {
+                missingSessionDeviceIds.add("unknown");
+                continue;
+              }
 
-              for (const entry of recoveryEnvelopes) {
-                const envelope = entry?.envelope;
+              let senderSession = await ensureSenderSession(senderDeviceId);
 
-                if (!envelope || !envelope.aad || existingMessageIds.has(envelope.aad.messageId)) {
-                  continue;
-                }
+              if (!senderSession || senderSession.stage !== "established") {
+                missingSessionDeviceIds.add(senderDeviceId);
+                continue;
+              }
 
-                const senderDeviceId = resolveSenderDeviceId(entry, envelope);
-
-                if (!senderDeviceId) {
-                  unknownInboundDeviceIds.add("unknown");
-                  continue;
-                }
-
-                let senderSession = sessionBySenderDevice.get(senderDeviceId);
-
-                if (!senderSession) {
-                  senderSession = await readStoredHandshakeSession(conversationId, localDeviceId, senderDeviceId);
-
-                  if (senderSession?.stage === "established") {
-                    sessionBySenderDevice.set(senderDeviceId, senderSession);
-                  }
-                }
-
-                if (!senderSession || senderSession.stage !== "established") {
-                  unknownInboundDeviceIds.add(senderDeviceId);
-                  continue;
-                }
-
+              for (const envelope of senderEnvelopes) {
                 try {
                   const decrypted = await decryptConversationEnvelope(senderSession, envelope);
                   nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
@@ -3246,34 +3232,38 @@
                     },
                   };
                   sessionBySenderDevice.set(senderDeviceId, senderSession);
-                } catch {
+                } catch (error) {
+                  const message = error instanceof Error ? error.message : "";
+
+                  if (message.includes("Replay rejection: duplicate or stale message counter.")) {
+                    continue;
+                  }
+
                   decryptFailureCount += 1;
+                  decryptWarningByDevice.set(senderDeviceId, `Unable to decrypt messages for ${senderDeviceId}: ${message || "session may be stale"}`);
 
                   if (NODE_ENV !== "production") {
-                    console.debug("[inbound-sync] recovery decrypt failed", {
+                    console.debug("[inbound-sync] decrypt failed", {
                       conversationId,
+                      senderDeviceId,
                       messageId: envelope?.aad?.messageId || "",
                     });
                   }
-
-                  continue;
                 }
               }
-
-              if ((decryptedEnvelopeCount > 0 || decryptFailureCount === 0) && typeof recoveryBody.nextCursor === "string") {
-                saveStoredConversationCursor(conversationId, localDeviceId, selectedRecipientDeviceId, recoveryBody.nextCursor);
-              }
-            } else if ((decryptedEnvelopeCount > 0 || decryptFailureCount === 0) && typeof body.nextCursor === "string") {
-              saveStoredConversationCursor(conversationId, localDeviceId, selectedRecipientDeviceId, body.nextCursor);
             }
 
             if (decryptFailureCount > 0 && decryptedEnvelopeCount === 0) {
               setChatError("Unable to decrypt inbound messages; session may be stale.");
             }
 
-            if (unknownInboundDeviceIds.size > 0) {
-              const devicesLabel = Array.from(unknownInboundDeviceIds).slice(0, 4).join(", ");
-              setInboundDeviceHint(`Skipped inbound messages from unknown/uninitialized device session(s): ${devicesLabel}. Select the device and complete handshake to read them.`);
+            if (missingSessionDeviceIds.size > 0 || decryptWarningByDevice.size > 0) {
+              const missingLabel = Array.from(missingSessionDeviceIds).slice(0, 4).join(", ");
+              const decryptLabel = Array.from(decryptWarningByDevice.values()).slice(0, 2).join(" ");
+              const missingText = missingLabel
+                ? `Missing or uninitialized session(s) for: ${missingLabel}.`
+                : "";
+              setInboundDeviceHint(`${missingText} ${decryptLabel}`.trim());
             } else {
               setInboundDeviceHint("");
             }
@@ -3303,6 +3293,10 @@
                 return merged;
               });
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
+            }
+
+            if ((decryptedEnvelopeCount > 0 || decryptFailureCount === 0) && typeof body.nextCursor === "string") {
+              saveStoredConversationCursor(conversationId, localDeviceId, selectedRecipientDeviceId, body.nextCursor);
             }
           } catch (error) {
             const message = error instanceof Error ? error.message : "Unable to sync messages.";
