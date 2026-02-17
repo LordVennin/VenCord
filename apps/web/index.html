@@ -1671,7 +1671,12 @@
           throw new Error(getApiErrorMessage(body, "Failed to load conversations."));
         }
 
-        return Array.isArray(body.summaries) ? body.summaries : [];
+        const summaries = Array.isArray(body.summaries) ? body.summaries : [];
+
+        return summaries.sort(
+          (a, b) =>
+            new Date(b?.lastMessage?.createdAt || 0).getTime() - new Date(a?.lastMessage?.createdAt || 0).getTime()
+        );
       }
 
       async function importAesGcmKey(base64Key, usage) {
@@ -3332,6 +3337,10 @@
                   return current;
                 }
 
+                if (!current && summaries.length > 0) {
+                  return summaries[0].conversationId;
+                }
+
                 return summaries[0]?.conversationId || "";
               });
             } catch (error) {
@@ -3375,7 +3384,7 @@
               entry?.conversationId === selectedConversationSummary.conversationId ? { ...entry, unreadCount: 0 } : entry
             )
           );
-        }, [selectedConversationSummary?.conversationId]);
+        }, [selectedConversationSummary?.conversationId, selectedConversationSummary?.peer?.username, selectedConversationSummary?.peer?.deviceId]);
 
         React.useEffect(() => {
           recipientDeviceKeyCacheRef.current.clear();
@@ -4588,10 +4597,13 @@
 
               setConversationSummaries((current) => {
                 const isInbound = payload?.type === "message.created" && payload?.peerDeviceId && payload?.peerDeviceId !== localDeviceId;
+                let foundConversation = false;
                 const next = current.map((entry) => {
                   if (entry?.conversationId !== payload?.conversationId) {
                     return entry;
                   }
+
+                  foundConversation = true;
 
                   const unreadCount = isInbound && payload?.conversationId !== activeConversationRef.current ? Number(entry.unreadCount || 0) + 1 : 0;
 
@@ -4606,6 +4618,22 @@
                   };
                 });
 
+                if (!foundConversation && payload?.conversationId) {
+                  next.push({
+                    conversationId: payload.conversationId,
+                    peer: {
+                      username: "",
+                      displayName: "Unknown peer",
+                      deviceId: payload?.peerDeviceId || "",
+                    },
+                    unreadCount: isInbound ? 1 : 0,
+                    lastMessage: {
+                      createdAt: payload?.createdAt || new Date().toISOString(),
+                      preview: payload?.type === "handshake.created" ? "Secure handshake updated" : "Encrypted message",
+                    },
+                  });
+                }
+
                 next.sort(
                   (a, b) =>
                     new Date(b?.lastMessage?.createdAt || 0).getTime() - new Date(a?.lastMessage?.createdAt || 0).getTime()
@@ -4613,6 +4641,10 @@
 
                 return next;
               });
+
+              if (payload?.conversationId) {
+                setSelectedConversationId((current) => current || payload.conversationId);
+              }
 
               if (payload?.conversationId === activeConversationRef.current && payload?.peerDeviceId === activeRecipientRef.current) {
                 pollConversationMessagesRef.current();
@@ -4872,38 +4904,47 @@
                       React.createElement("span", null, `Realtime: ${connectionStatusLabel}`)
                     ),
                     incomingHandshakeNotice && React.createElement("div", { className: "muted" }, incomingHandshakeNotice),
-                    React.createElement("div", { className: "muted" }, "Manual recipient fields remain available for fallback/debug."),
                     React.createElement(
-                      "label",
+                      "details",
                       null,
-                      "Recipient username",
-                      React.createElement("input", {
-                        value: recipientUsername,
-                        onChange: (event) => {
-                          setSelectedConversationId("");
-                          setRecipientUsername(event.target.value);
-                          setChatError("");
-                        },
-                        placeholder: "alice",
-                      })
-                    ),
-                    recipientError && React.createElement("div", { className: "error-box" }, recipientError),
-                    React.createElement(
-                      "label",
-                      null,
-                      "Recipient device",
+                      React.createElement("summary", null, "Start new chat / Advanced manual"),
                       React.createElement(
-                        "select",
-                        {
-                          value: selectedRecipientDeviceId,
-                          onChange: (event) => {
-                            setSelectedRecipientDeviceId(event.target.value);
-                            setChatStatus("");
-                          },
-                        },
-                        React.createElement("option", { value: "" }, recipientDevices.length > 0 ? "Select device" : "No devices"),
-                        recipientDevices.map((entry) =>
-                          React.createElement("option", { key: entry.deviceId, value: entry.deviceId }, `${entry.deviceId} · ${entry.fingerprint || "no fingerprint"}`)
+                        "div",
+                        { style: { display: "grid", gap: "0.75rem", marginTop: "0.6rem" } },
+                        React.createElement("div", { className: "muted" }, "Use these fields to create a new conversation or for manual fallback."),
+                        React.createElement(
+                          "label",
+                          null,
+                          "Recipient username",
+                          React.createElement("input", {
+                            value: recipientUsername,
+                            onChange: (event) => {
+                              setSelectedConversationId("");
+                              setRecipientUsername(event.target.value);
+                              setChatError("");
+                            },
+                            placeholder: "alice",
+                          })
+                        ),
+                        recipientError && React.createElement("div", { className: "error-box" }, recipientError),
+                        React.createElement(
+                          "label",
+                          null,
+                          "Recipient device",
+                          React.createElement(
+                            "select",
+                            {
+                              value: selectedRecipientDeviceId,
+                              onChange: (event) => {
+                                setSelectedRecipientDeviceId(event.target.value);
+                                setChatStatus("");
+                              },
+                            },
+                            React.createElement("option", { value: "" }, recipientDevices.length > 0 ? "Select device" : "No devices"),
+                            recipientDevices.map((entry) =>
+                              React.createElement("option", { key: entry.deviceId, value: entry.deviceId }, `${entry.deviceId} · ${entry.fingerprint || "no fingerprint"}`)
+                            )
+                          )
                         )
                       )
                     ),
