@@ -431,11 +431,16 @@ function validateHandshakeEventPayload(body: unknown): {
 } {
   const raw = assertObject(body, "body") as HandshakeEventPostBody;
   const payload = assertObject(raw.payload, "payload");
+  const stage = assertString(raw.stage, "stage");
+
+  if (stage === "response" && (typeof raw.handshakeId !== "string" || !raw.handshakeId.trim())) {
+    throw new BadRequestError("response handshake events require a non-empty handshakeId");
+  }
 
   return {
     recipientDeviceId: assertString(raw.recipientDeviceId, "recipientDeviceId"),
     handshakeId: assertString(raw.handshakeId, "handshakeId"),
-    stage: assertString(raw.stage, "stage"),
+    stage,
     payload,
   };
 }

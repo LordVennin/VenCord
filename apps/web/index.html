@@ -1148,6 +1148,12 @@
           throw new Error("Unsupported handshake payload version.");
         }
 
+        const incomingHandshakeId = typeof payload?.handshakeId === "string" ? payload.handshakeId.trim() : "";
+
+        if (!incomingHandshakeId) {
+          throw new Error("Handshake init payload must include a non-empty handshakeId.");
+        }
+
         const localDeviceRecord = await readStoredDeviceKeyRecord(localDeviceId);
 
         if (!localDeviceRecord) {
@@ -1202,7 +1208,7 @@
           payload.senderDeviceId,
           {
             stage: "established",
-            handshakeId: payload.handshakeId,
+            handshakeId: incomingHandshakeId,
             localAgreementPrivateJwk,
             remoteIdentityPublicJwk,
             identity: {
@@ -1213,13 +1219,13 @@
           },
           {
             role: "responder",
-            handshakeId: payload.handshakeId,
+            handshakeId: incomingHandshakeId,
           }
         );
 
         const responseUnsignedPayload = {
           version: HANDSHAKE_PAYLOAD_VERSION,
-          handshakeId: payload.handshakeId,
+          handshakeId: incomingHandshakeId,
           conversationId: payload.conversationId,
           stage: "response",
           senderDeviceId: localDeviceId,
@@ -1508,14 +1514,11 @@
           : [];
 
         let matchingEvent = null;
+        let handshakeIdViolation = null;
 
         for (const entry of normalizedEvents) {
           const payload = entry.payload && typeof entry.payload === "object" ? entry.payload : null;
           const mismatchReasons = [];
-
-          if (entry.handshakeId !== handshakeId) {
-            mismatchReasons.push("handshakeId mismatch");
-          }
 
           if (entry.stage !== "response") {
             mismatchReasons.push("stage mismatch");
@@ -1533,6 +1536,29 @@
             mismatchReasons.push("missing payload");
           }
 
+          const responseHandshakeId = typeof entry?.handshakeId === "string" ? entry.handshakeId.trim() : "";
+          if (!responseHandshakeId) {
+            mismatchReasons.push("missing handshakeId");
+            if (!handshakeIdViolation && mismatchReasons.length === 1) {
+              handshakeIdViolation = {
+                type: "missing",
+                expectedHandshakeId: handshakeId,
+                actualHandshakeId: "",
+                responseEvent: entry,
+              };
+            }
+          } else if (responseHandshakeId !== handshakeId) {
+            mismatchReasons.push("handshakeId mismatch");
+            if (!handshakeIdViolation && mismatchReasons.length === 1) {
+              handshakeIdViolation = {
+                type: "mismatch",
+                expectedHandshakeId: handshakeId,
+                actualHandshakeId: responseHandshakeId,
+                responseEvent: entry,
+              };
+            }
+          }
+
           if (mismatchReasons.length > 0) {
             console.warn("[secure-session:handshake-response-rejected]", {
               handshakeId,
@@ -1548,12 +1574,15 @@
           break;
         }
 
-        return matchingEvent;
+        return {
+          matchingEvent,
+          handshakeIdViolation,
+        };
       }
 
       async function findHandshakeResponseEvent(conversationId, installationId, localDeviceId, remoteDeviceId, handshakeId) {
         const responseEvents = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "response");
-        const matchingEvent = findMatchingHandshakeResponseEvent(responseEvents, {
+        const { matchingEvent, handshakeIdViolation } = findMatchingHandshakeResponseEvent(responseEvents, {
           handshakeId,
           remoteDeviceId,
           localDeviceId,
@@ -1562,6 +1591,7 @@
         return {
           matchingEvent,
           responseEvents,
+          handshakeIdViolation,
         };
       }
 
@@ -1576,16 +1606,17 @@
         }
 
         const fallbackResponseEvents = await listConversationHandshakeEvents(conversationId, installationId, "", "response");
-        const fallbackMatch = findMatchingHandshakeResponseEvent(fallbackResponseEvents, {
+        const fallbackMatchResult = findMatchingHandshakeResponseEvent(fallbackResponseEvents, {
           handshakeId,
           remoteDeviceId,
           localDeviceId,
         });
 
         return {
-          matchingEvent: fallbackMatch,
+          matchingEvent: fallbackMatchResult.matchingEvent,
           responseEvents: targeted.responseEvents,
           fallbackResponseEvents,
+          handshakeIdViolation: targeted.handshakeIdViolation || fallbackMatchResult.handshakeIdViolation,
           usedFallbackPoll: true,
         };
       }
@@ -3381,9 +3412,16 @@
             }
 
             const response = await respondToHandshakePayload(initEvent.payload, localDeviceId, remotePublicJwk);
+            const validatedResponseHandshakeId =
+              typeof response?.responsePayload?.handshakeId === "string" ? response.responsePayload.handshakeId.trim() : "";
+
+            if (!validatedResponseHandshakeId) {
+              throw new Error("Handshake response payload missing handshakeId.");
+            }
+
             await postConversationHandshakeEvent(conversationId, installationId, {
               recipientDeviceId: senderDeviceId,
-              handshakeId: response.responsePayload.handshakeId,
+              handshakeId: validatedResponseHandshakeId,
               stage: "response",
               payload: response.responsePayload,
             });
@@ -3503,7 +3541,14 @@
             const handshakeId = typeof attemptContext?.handshakeId === "string" ? attemptContext.handshakeId.trim() : "";
 
             if (!handshakeId) {
-              throw new Error("Handshake failure: missing handshake correlation id.");
+              const missingHandshakeError = new Error("Handshake failure: missing handshake correlation id for response matching.");
+              missingHandshakeError.code = "HANDSHAKE_RESPONSE_ID_MISMATCH";
+              missingHandshakeError.details = {
+                handshakeId: "missing-handshake-id",
+                remoteDeviceId,
+                reason: "missing-handshake-id",
+              };
+              throw missingHandshakeError;
             }
 
             const createdAt = attemptContext?.createdAt || "";
@@ -3527,6 +3572,7 @@
                 matchingEvent,
                 responseEvents,
                 fallbackResponseEvents,
+                handshakeIdViolation,
                 usedFallbackPoll,
               } = useFallbackPoll
                 ? await findHandshakeResponseEventWithFallback(conversationId, installationId, localDeviceId, remoteDeviceId, handshakeId)
@@ -3535,6 +3581,22 @@
               matched = matchingEvent;
               latestResponseEvents = Array.isArray(responseEvents) ? responseEvents : [];
               latestFallbackResponseEvents = Array.isArray(fallbackResponseEvents) ? fallbackResponseEvents : [];
+
+              if (handshakeIdViolation) {
+                const idMismatchError = new Error(
+                  handshakeIdViolation.type === "missing"
+                    ? `Handshake response missing handshakeId for ${handshakeId}.`
+                    : `Handshake response handshakeId mismatch. expected ${handshakeId}, got ${handshakeIdViolation.actualHandshakeId}.`
+                );
+                idMismatchError.code = "HANDSHAKE_RESPONSE_ID_MISMATCH";
+                idMismatchError.details = {
+                  reason: handshakeIdViolation.type,
+                  handshakeId,
+                  actualHandshakeId: handshakeIdViolation.actualHandshakeId || "missing-handshake-id",
+                  remoteDeviceId,
+                };
+                throw idMismatchError;
+              }
 
               if (matched) {
                 break;
