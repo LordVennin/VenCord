@@ -285,6 +285,15 @@ function sendValidationError(res: ServerResponse, details: ValidationErrorDetail
   });
 }
 
+function parseUserSearchParams(requestUrl: URL): { query: string; limit: number; cursor: string | null } {
+  const query = (requestUrl.searchParams.get("q") ?? "").trim();
+  const cursor = (requestUrl.searchParams.get("cursor") ?? "").trim() || null;
+  const rawLimit = Number(requestUrl.searchParams.get("limit") ?? "10");
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.trunc(rawLimit))) : 10;
+
+  return { query, limit, cursor };
+}
+
 function validateDeviceRegisterPayload(body: unknown): { deviceName: string; installationId: string } {
   if (!body || typeof body !== "object") {
     throw new DeviceInputValidationError("body", "request body must be an object");
@@ -673,6 +682,39 @@ const server = createServer(async (req, res) => {
     }
   }
 
+
+  if (req.method === "GET" && (requestUrl.pathname === "/users" || requestUrl.pathname === "/users/search")) {
+    const session = requireAuth(req, res);
+
+    if (!session) {
+      return;
+    }
+
+    const { query, limit, cursor } = parseUserSearchParams(requestUrl);
+    const result = userRepository.search({
+      query,
+      limit,
+      cursor,
+      excludeUserId: session.userId,
+    });
+
+    sendJson(res, 200, {
+      query,
+      limit,
+      cursor,
+      nextCursor: result.nextCursor,
+      users: result.users.map((entry) => ({
+        userId: entry.id,
+        username: entry.username,
+        displayName: entry.displayName,
+        presence: {
+          status: "unknown",
+          lastSeenAt: null,
+        },
+      })),
+    });
+    return;
+  }
 
   if (req.method === "GET" && requestUrl.pathname === "/me") {
     const session = requireAuth(req, res);

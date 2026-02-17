@@ -16,6 +16,15 @@ export type NewUserInput = {
   createdAt?: Date;
 };
 
+export type UserSearchResult = {
+  users: Array<{
+    id: string;
+    username: string;
+    displayName: string;
+  }>;
+  nextCursor: string | null;
+};
+
 export class UserInputValidationError extends Error {
   readonly field: string;
 
@@ -47,6 +56,10 @@ const ID_MAX_LENGTH = 128;
 
 export function normalizeUsername(username: string): string {
   return username.trim().toLowerCase();
+}
+
+function normalizeSearchQuery(query: string): string {
+  return query.trim().toLowerCase();
 }
 
 function ensureLength(value: string, min: number, max: number, fieldName: string): void {
@@ -156,5 +169,46 @@ export class UserRepository {
       .get(normalizedUsername) as UserRow | undefined;
 
     return row ? mapUserRow(row) : undefined;
+  }
+
+  search(options: { query: string; limit: number; cursor?: string | null; excludeUserId?: string | null }): UserSearchResult {
+    const normalizedQuery = normalizeSearchQuery(options.query);
+    const limit = Math.max(1, Math.min(50, Math.trunc(options.limit) || 10));
+    const cursor = options.cursor ? normalizeUsername(options.cursor) : null;
+    const excludeUserId = options.excludeUserId?.trim() || null;
+    const usernamePrefixPattern = `${normalizedQuery}%`;
+    const displayPrefixPattern = `${normalizedQuery}%`;
+    const rows = this.db
+      .prepare(
+        `SELECT id, username, display_name
+         FROM users
+         WHERE (? IS NULL OR id <> ?)
+           AND (? = '' OR username LIKE ? OR LOWER(display_name) LIKE ?)
+           AND (? IS NULL OR username > ?)
+         ORDER BY username ASC
+         LIMIT ?`
+      )
+      .all(
+        excludeUserId,
+        excludeUserId,
+        normalizedQuery,
+        usernamePrefixPattern,
+        displayPrefixPattern,
+        cursor,
+        cursor,
+        limit + 1,
+      ) as Array<{ id: string; username: string; display_name: string }>;
+
+    const hasMore = rows.length > limit;
+    const pagedRows = hasMore ? rows.slice(0, limit) : rows;
+
+    return {
+      users: pagedRows.map((row) => ({
+        id: row.id,
+        username: row.username,
+        displayName: row.display_name,
+      })),
+      nextCursor: hasMore ? pagedRows[pagedRows.length - 1]?.username ?? null : null,
+    };
   }
 }
