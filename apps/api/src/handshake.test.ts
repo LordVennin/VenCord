@@ -27,7 +27,7 @@ async function waitForServer(timeoutMs = 5000): Promise<void> {
   throw new Error("timed out waiting for API server");
 }
 
-test("handshake events preserve handshakeId for init/response and reject response without handshakeId", async (t) => {
+test("handshake events preserve handshakeId for init/response and reject malformed response handshakeId", async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
   const databasePath = join(tempDir, "api.sqlite");
 
@@ -174,7 +174,6 @@ test("handshake events preserve handshakeId for init/response and reject respons
       },
       body: JSON.stringify({
         recipientDeviceId: sender.deviceId,
-        handshakeId: "",
         stage: "response",
         payload: responsePayload,
       }),
@@ -186,5 +185,54 @@ test("handshake events preserve handshakeId for init/response and reject respons
     errors: Array<{ field: string; message: string }>;
   };
   assert.equal(missingHandshakeIdBody.errors[0]?.field, "body");
-  assert.equal(missingHandshakeIdBody.errors[0]?.message, "response handshake events require a non-empty handshakeId");
+  assert.equal(missingHandshakeIdBody.errors[0]?.message, "stage=response requires handshakeId to be a non-empty string");
+
+  const mismatchedHandshakeIdResponse = await fetch(
+    `${API_BASE}/conversations/${encodeURIComponent(conversationId)}/handshake?installationId=${encodeURIComponent(receiver.installationId)}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${receiver.token}`,
+        "x-device-id": receiver.deviceId,
+      },
+      body: JSON.stringify({
+        recipientDeviceId: sender.deviceId,
+        handshakeId: "hs-mismatch-from-event",
+        stage: "response",
+        payload: {
+          ...responsePayload,
+          handshakeId,
+        },
+      }),
+    }
+  );
+
+  assert.equal(mismatchedHandshakeIdResponse.status, 400);
+  const mismatchedHandshakeIdBody = (await mismatchedHandshakeIdResponse.json()) as {
+    errors: Array<{ field: string; message: string }>;
+  };
+  assert.equal(mismatchedHandshakeIdBody.errors[0]?.field, "body");
+  assert.equal(
+    mismatchedHandshakeIdBody.errors[0]?.message,
+    "handshakeId mismatch between event (hs-mismatch-from-event) and payload (hs-roundtrip-123)"
+  );
+
+  const listAfterMismatchResponse = await fetch(
+    `${API_BASE}/conversations/${encodeURIComponent(conversationId)}/handshake?installationId=${encodeURIComponent(sender.installationId)}&senderDeviceId=${encodeURIComponent(receiver.deviceId)}&stage=response`,
+    {
+      headers: {
+        Authorization: `Bearer ${sender.token}`,
+        "x-device-id": sender.deviceId,
+      },
+    }
+  );
+
+  assert.equal(listAfterMismatchResponse.status, 200);
+  const listAfterMismatchBody = (await listAfterMismatchResponse.json()) as {
+    count: number;
+    events: Array<{ handshakeId: string }>;
+  };
+  assert.equal(listAfterMismatchBody.count, 1);
+  assert.equal(listAfterMismatchBody.events[0]?.handshakeId, handshakeId);
 });
