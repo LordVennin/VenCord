@@ -555,6 +555,24 @@
         }
       }
 
+      function logSessionFingerprintMismatchDiagnostic(conversationId, peerDeviceId, oldFingerprint, newFingerprint) {
+        if (NODE_ENV === "production") {
+          return;
+        }
+
+        console.debug("[secure-session:fingerprint-mismatch]", {
+          conversationId,
+          peerDeviceId,
+          oldFingerprint,
+          newFingerprint,
+        });
+      }
+
+      function clearConversationCursorForPeer(conversationId, localDeviceId, peerDeviceId) {
+        saveStoredConversationCursor(conversationId, localDeviceId, peerDeviceId, "");
+        saveStoredConversationCursor(conversationId, localDeviceId, "", "");
+      }
+
       function openHandshakeSessionDatabase() {
         return new Promise((resolve, reject) => {
           const request = window.indexedDB.open(HANDSHAKE_SESSION_DB_NAME, HANDSHAKE_SESSION_DB_VERSION);
@@ -1919,6 +1937,28 @@
         return payload;
       }
 
+
+      async function fetchLatestPeerDeviceFingerprint(username, peerDeviceId) {
+        if (!username || !peerDeviceId) {
+          return "";
+        }
+
+        try {
+          const response = await fetch(`/users/${encodeURIComponent(username)}/devices/keys`);
+          const body = await response.json().catch(() => ({}));
+
+          if (!response.ok) {
+            return "";
+          }
+
+          const keys = Array.isArray(body?.keys) ? body.keys : [];
+          const peerEntry = keys.find((entry) => entry?.deviceId === peerDeviceId);
+          return typeof peerEntry?.fingerprint === "string" ? peerEntry.fingerprint : "";
+        } catch {
+          return "";
+        }
+      }
+
       async function runDeviceKeyConsistencyCheck() {
         if (NODE_ENV === "production") {
           return null;
@@ -2900,10 +2940,20 @@
         async function ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId) {
           const HANDSHAKE_RESPONSE_WAIT_MS = 10000;
           const HANDSHAKE_POLL_INTERVAL_MS = 500;
-          const existing = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+          const latestPeerFingerprint = await fetchLatestPeerDeviceFingerprint(normalizedRecipientUsername, remoteDeviceId);
+          let existing = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
           if (existing?.stage === "established" && existing?.keys?.sendKey && existing?.keys?.receiveKey) {
-            return existing;
+            const storedFingerprint = typeof existing?.identity?.fingerprint === "string" ? existing.identity.fingerprint : "";
+
+            if (latestPeerFingerprint && storedFingerprint !== latestPeerFingerprint) {
+              logSessionFingerprintMismatchDiagnostic(conversationId, remoteDeviceId, storedFingerprint, latestPeerFingerprint);
+              await clearStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+              clearConversationCursorForPeer(conversationId, localDeviceId, remoteDeviceId);
+              existing = null;
+            } else {
+              return existing;
+            }
           }
 
           const initPayload = await createHandshakeInitPayload(conversationId, localDeviceId, remoteDeviceId, remotePublicJwk);
@@ -3147,13 +3197,23 @@
               }
 
               senderSession = await readStoredHandshakeSession(conversationId, localDeviceId, senderDeviceId);
+              const remoteDevice = recipientDevices.find((entry) => entry?.deviceId === senderDeviceId && typeof entry?.publicKey === "string");
 
               if (senderSession?.stage === "established") {
-                sessionBySenderDevice.set(senderDeviceId, senderSession);
-                return senderSession;
+                const storedFingerprint = typeof senderSession?.identity?.fingerprint === "string" ? senderSession.identity.fingerprint : "";
+                const latestPeerFingerprint = await fetchLatestPeerDeviceFingerprint(normalizedRecipientUsername, senderDeviceId);
+                const referenceFingerprint = latestPeerFingerprint || (typeof remoteDevice?.fingerprint === "string" ? remoteDevice.fingerprint : "");
+
+                if (referenceFingerprint && storedFingerprint !== referenceFingerprint) {
+                  logSessionFingerprintMismatchDiagnostic(conversationId, senderDeviceId, storedFingerprint, referenceFingerprint);
+                  await clearStoredHandshakeSession(conversationId, localDeviceId, senderDeviceId);
+                  clearConversationCursorForPeer(conversationId, localDeviceId, senderDeviceId);
+                } else {
+                  sessionBySenderDevice.set(senderDeviceId, senderSession);
+                  return senderSession;
+                }
               }
 
-              const remoteDevice = recipientDevices.find((entry) => entry?.deviceId === senderDeviceId && typeof entry?.publicKey === "string");
 
               if (!remoteDevice?.publicKey) {
                 return null;
