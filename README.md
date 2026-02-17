@@ -66,17 +66,3 @@ WEB_HTTPS=true
 
 - Allow inbound firewall rules for the selected API/Web ports on the host machine.
 - If clients are on another machine, ensure API CORS policy includes the remote web origin.
-
-## Local workspace commands
-
-From the repository root:
-
-- `npm run dev:all` starts web + API.
-- `npm run lint` runs each workspace lint script (currently placeholder output until a lint toolchain is configured).
-
-Per workspace:
-
-- `npm run lint -w apps/web`
-- `npm run lint -w apps/api`
-
-These scripts are intentionally present so contributors and CI do not fail with missing-script errors while linting rules are being finalized.

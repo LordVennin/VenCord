@@ -4,7 +4,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "node --experimental-strip-types server.ts",
-    "lint": "node -e \"console.log('lint placeholder: apps/web has no configured linter yet')\""
+    "start": "node --experimental-strip-types server.ts"
   }
 }

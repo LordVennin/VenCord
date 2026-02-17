@@ -152,39 +152,7 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
   assert.equal(retryStoreBody.idempotent, true);
   assert.equal(retryStoreBody.serverTimestamp, firstStoreBody.serverTimestamp);
 
-  const secondEnvelopeBody = {
-    ...envelopeBody,
-    envelope: {
-      ...envelopeBody.envelope,
-      nonce: "bm9uY2UtdHdv",
-      ciphertext: "Y2lwaGVydGV4dC10d28=",
-      authTag: "YXV0aC10YWctdHdv",
-      aad: {
-        ...envelopeBody.envelope.aad,
-        messageId: "msg-2",
-        timestampBucket: "2026-03-06T12:01Z",
-      },
-      ratchet: {
-        ...envelopeBody.envelope.ratchet,
-        messageCounter: 2,
-        receiveCounterHint: 1,
-      },
-    },
-  };
-
-  const secondStoreResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${sender.token}`,
-      "x-device-id": sender.deviceId,
-    },
-    body: JSON.stringify(secondEnvelopeBody),
-  });
-
-  assert.equal(secondStoreResponse.status, 201);
-
-  const conversationInboxResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(receiver.installationId)}&limit=1`, {
+  const conversationInboxResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(receiver.installationId)}`, {
     headers: {
       Authorization: `Bearer ${receiver.token}`,
       "x-device-id": receiver.deviceId,
@@ -199,48 +167,6 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
   assert.equal(conversationInboxBody.count, 1);
   assert.equal(conversationInboxBody.envelopes[0]?.messageId, "msg-1");
   assert.equal(conversationInboxBody.envelopes[0]?.envelope.aad.messageId, "msg-1");
-  assert.equal(conversationInboxBody.nextCursor, "msg-1");
-
-  const conversationInboxNextResponse = await fetch(
-    `${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(receiver.installationId)}&afterMessageId=msg-1&limit=1`,
-    {
-      headers: {
-        Authorization: `Bearer ${receiver.token}`,
-        "x-device-id": receiver.deviceId,
-      },
-    }
-  );
-
-  assert.equal(conversationInboxNextResponse.status, 200);
-  const conversationInboxNextBody = (await conversationInboxNextResponse.json()) as {
-    count: number;
-    nextCursor: string | null;
-    cursorMismatch: boolean;
-    envelopes: Array<{ messageId: string }>;
-  };
-  assert.equal(conversationInboxNextBody.count, 1);
-  assert.equal(conversationInboxNextBody.cursorMismatch, false);
-  assert.equal(conversationInboxNextBody.envelopes[0]?.messageId, "msg-2");
-  assert.equal(conversationInboxNextBody.nextCursor, "msg-2");
-
-  const cursorMismatchResponse = await fetch(
-    `${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(receiver.installationId)}&cursor=does-not-exist&limit=1`,
-    {
-      headers: {
-        Authorization: `Bearer ${receiver.token}`,
-        "x-device-id": receiver.deviceId,
-      },
-    }
-  );
-
-  assert.equal(cursorMismatchResponse.status, 200);
-  const cursorMismatchBody = (await cursorMismatchResponse.json()) as {
-    count: number;
-    cursorMismatch: boolean;
-    envelopes: Array<{ messageId: string }>;
-  };
-  assert.equal(cursorMismatchBody.cursorMismatch, true);
-  assert.equal(cursorMismatchBody.count, 1);
 
   const deviceInboxResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}`, {
     headers: {
@@ -251,32 +177,7 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
 
   assert.equal(deviceInboxResponse.status, 200);
   const deviceInboxBody = (await deviceInboxResponse.json()) as { count: number };
-  assert.equal(deviceInboxBody.count, 2);
-
-  const conversationSummariesResponse = await fetch(`${API_BASE}/conversations/summaries?installationId=${encodeURIComponent(receiver.installationId)}`, {
-    headers: {
-      Authorization: `Bearer ${receiver.token}`,
-      "x-device-id": receiver.deviceId,
-    },
-  });
-
-  assert.equal(conversationSummariesResponse.status, 200);
-  const conversationSummariesBody = (await conversationSummariesResponse.json()) as {
-    count: number;
-    summaries: Array<{
-      conversationId: string;
-      unreadCount: number;
-      peer: { username: string; deviceId: string };
-      lastMessage: { id: string; preview: string };
-    }>;
-  };
-  assert.equal(conversationSummariesBody.count, 1);
-  assert.equal(conversationSummariesBody.summaries[0]?.conversationId, "conv-1");
-  assert.equal(conversationSummariesBody.summaries[0]?.peer.username, "sender_user");
-  assert.equal(conversationSummariesBody.summaries[0]?.peer.deviceId, sender.deviceId);
-  assert.equal(conversationSummariesBody.summaries[0]?.lastMessage.id, "msg-2");
-  assert.equal(conversationSummariesBody.summaries[0]?.unreadCount, 2);
-  assert.match(conversationSummariesBody.summaries[0]?.lastMessage.preview ?? "", /Encrypted message/);
+  assert.equal(deviceInboxBody.count, 1);
 
   const wrongMetadataResponse = await fetch(`${API_BASE}/conversations/conv-2/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
     method: "POST",

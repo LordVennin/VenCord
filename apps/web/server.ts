@@ -1,7 +1,6 @@
 import { createServer, type IncomingMessage } from "node:http";
 import { readFile } from "node:fs/promises";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { Readable } from "node:stream";
 
 const rawHost = (process.env.WEB_HOST ?? process.env.HOST ?? "0.0.0.0").trim();
 const host = rawHost || "0.0.0.0";
@@ -652,11 +651,11 @@ const server = createServer(async (req, res) => {
 
 
   if ((req.method === "GET" || req.method === "POST") && req.url) {
-    const requestPathname = new URL(req.url, `http://localhost:${port}`).pathname;
-    const conversationActionMatch = requestPathname.match(/^\/conversations\/([^/]+)\/(handshake|messages)$/);
-    const conversationSummariesRoute = req.method === "GET" && requestPathname === "/conversations/summaries";
+    const conversationActionMatch = new URL(req.url, `http://localhost:${port}`).pathname.match(
+      /^\/conversations\/([^/]+)\/(handshake|messages)$/
+    );
 
-    if (conversationActionMatch || conversationSummariesRoute) {
+    if (conversationActionMatch) {
       const token = getSessionToken(req);
 
       if (!token) {
@@ -694,101 +693,6 @@ const server = createServer(async (req, res) => {
       } catch {
         res.writeHead(502, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "upstream_error", message: "failed to proxy conversation request" }));
-      }
-
-      return;
-    }
-  }
-
-  if (req.method === "GET" && req.url) {
-    const requestPathname = new URL(req.url, `http://localhost:${port}`).pathname;
-
-    if (requestPathname === "/events/stream") {
-      const token = getSessionToken(req);
-
-      if (!token) {
-        respondUnauthorized(res);
-        return;
-      }
-
-      const incomingDeviceIdHeader = req.headers["x-device-id"];
-      const deviceId =
-        typeof incomingDeviceIdHeader === "string"
-          ? incomingDeviceIdHeader.trim()
-          : Array.isArray(incomingDeviceIdHeader)
-            ? (incomingDeviceIdHeader[0] ?? "").trim()
-            : "";
-      const headers: Record<string, string> = {
-        Authorization: `Bearer ${token}`,
-      };
-
-      if (deviceId) {
-        headers["x-device-id"] = deviceId;
-      }
-
-      const controller = new AbortController();
-      let upstreamBody: Readable | null = null;
-      const cleanup = (): void => {
-        controller.abort();
-        upstreamBody?.destroy();
-      };
-
-      req.on("close", cleanup);
-      res.on("close", cleanup);
-
-      try {
-        const response = await fetch(`${apiBase}${req.url}`, {
-          method: "GET",
-          headers,
-          signal: controller.signal,
-        });
-
-        const passthroughHeaders: Record<string, string> = {
-          "Content-Type": "text/event-stream",
-        };
-        const cacheControlHeader = response.headers.get("cache-control");
-        const connectionHeader = response.headers.get("connection");
-
-        if (cacheControlHeader) {
-          passthroughHeaders["Cache-Control"] = cacheControlHeader;
-        }
-
-        if (connectionHeader) {
-          passthroughHeaders.Connection = connectionHeader;
-        }
-
-        res.writeHead(response.status, passthroughHeaders);
-
-        if (!response.body) {
-          req.off("close", cleanup);
-          res.off("close", cleanup);
-          res.end();
-          return;
-        }
-
-        upstreamBody = Readable.fromWeb(response.body as globalThis.ReadableStream);
-        upstreamBody.once("close", () => {
-          req.off("close", cleanup);
-          res.off("close", cleanup);
-        });
-        upstreamBody.once("error", () => {
-          req.off("close", cleanup);
-          res.off("close", cleanup);
-        });
-        res.once("close", () => {
-          req.off("close", cleanup);
-          res.off("close", cleanup);
-        });
-
-        upstreamBody.pipe(res);
-      } catch {
-        req.off("close", cleanup);
-        res.off("close", cleanup);
-
-        if (!res.headersSent) {
-          res.writeHead(502, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "upstream_error", message: "failed to proxy event stream" }));
-        }
       }
 
       return;

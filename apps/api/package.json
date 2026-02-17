@@ -5,8 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "node --experimental-strip-types src/index.ts",
-    "test": "node --test src/*.test.ts src/models/*.test.ts",
-    "lint": "node -e \"console.log('lint placeholder: apps/api has no configured linter yet')\""
+    "test": "node --test src/*.test.ts src/models/*.test.ts"
   },
   "dependencies": {}
 }
