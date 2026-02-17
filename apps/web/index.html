@@ -2532,6 +2532,7 @@
         const inboundSyncInFlightRef = React.useRef(false);
         const activeConversationRef = React.useRef("");
         const activeRecipientRef = React.useRef("");
+        const previousConversationIdRef = React.useRef("");
         const pollConversationMessagesRef = React.useRef(async () => {});
 
         React.useEffect(() => {
@@ -2714,6 +2715,14 @@
           activeRecipientRef.current = selectedRecipientDeviceId;
         }, [conversationId, selectedRecipientDeviceId]);
 
+        React.useEffect(() => {
+          if (previousConversationIdRef.current !== conversationId) {
+            setMessages([]);
+            setInboundDeviceHint("");
+            previousConversationIdRef.current = conversationId;
+          }
+        }, [conversationId]);
+
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
 
@@ -2853,14 +2862,10 @@
 
           if (summaryUsername && summaryUsername !== normalizedRecipientUsername) {
             setRecipientUsername(summaryUsername);
-            setMessages([]);
-            setInboundDeviceHint("");
           }
 
           if (summaryDeviceId && summaryDeviceId !== selectedRecipientDeviceId) {
             setSelectedRecipientDeviceId(summaryDeviceId);
-            setMessages([]);
-            setInboundDeviceHint("");
           }
 
           setConversationSummaries((current) =>
@@ -3077,10 +3082,13 @@
             };
 
             const storedCursor = readStoredConversationCursor(conversationId, localDeviceId, selectedRecipientDeviceId);
-            let body = await fetchPage(storedCursor || "", 50, selectedRecipientDeviceId || "");
+            const shouldHydrate = messages.length === 0;
+            let body = shouldHydrate
+              ? await fetchPage("", 50, selectedRecipientDeviceId || "")
+              : await fetchPage(storedCursor || "", 50, selectedRecipientDeviceId || "");
 
             if (body?.cursorMismatch) {
-              body = await fetchPage("", 20, selectedRecipientDeviceId || "");
+              body = await fetchPage("", shouldHydrate ? 50 : 20, selectedRecipientDeviceId || "");
             }
 
             const firstPassEnvelopes = Array.isArray(body.envelopes) ? body.envelopes : [];
@@ -3095,6 +3103,7 @@
             let decryptFailed = false;
             const unknownInboundDeviceIds = new Set();
             const sessionBySenderDevice = new Map();
+            const existingMessageIds = new Set(messages.map((item) => item.id));
 
             if (selectedRecipientDeviceId && preferredSession?.stage === "established") {
               sessionBySenderDevice.set(selectedRecipientDeviceId, preferredSession);
@@ -3119,7 +3128,7 @@
             for (const entry of envelopes) {
               const envelope = entry?.envelope;
 
-              if (!envelope || !envelope.aad || messages.some((item) => item.id === envelope.aad.messageId)) {
+              if (!envelope || !envelope.aad || existingMessageIds.has(envelope.aad.messageId)) {
                 continue;
               }
 
@@ -3148,6 +3157,7 @@
               try {
                 const decrypted = await decryptConversationEnvelope(senderSession, envelope);
                 nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
+                existingMessageIds.add(envelope.aad.messageId);
                 senderSession = {
                   ...senderSession,
                   ratchet: {
@@ -3178,7 +3188,7 @@
               for (const entry of recoveryEnvelopes) {
                 const envelope = entry?.envelope;
 
-                if (!envelope || !envelope.aad || messages.some((item) => item.id === envelope.aad.messageId)) {
+                if (!envelope || !envelope.aad || existingMessageIds.has(envelope.aad.messageId)) {
                   continue;
                 }
 
@@ -3207,6 +3217,7 @@
                 try {
                   const decrypted = await decryptConversationEnvelope(senderSession, envelope);
                   nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
+                  existingMessageIds.add(envelope.aad.messageId);
                   senderSession = {
                     ...senderSession,
                     ratchet: {
@@ -3246,7 +3257,21 @@
             }
 
             if (nextMessages.length > 0) {
-              setMessages((current) => [...current, ...nextMessages]);
+              setMessages((current) => {
+                const merged = [...current];
+                const seen = new Set(current.map((entry) => entry.id));
+
+                for (const messageEntry of nextMessages) {
+                  if (seen.has(messageEntry.id)) {
+                    continue;
+                  }
+
+                  seen.add(messageEntry.id);
+                  merged.push(messageEntry);
+                }
+
+                return merged;
+              });
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
             }
           } catch (error) {
@@ -3622,7 +3647,6 @@
                           onClick: () => {
                             setSelectedConversationId(entry.conversationId);
                             setChatError("");
-                            setMessages([]);
                           },
                         },
                         React.createElement(
@@ -3657,7 +3681,6 @@
                           setSelectedConversationId("");
                           setRecipientUsername(event.target.value);
                           setChatError("");
-                          setMessages([]);
                         },
                         placeholder: "alice",
                       })
@@ -3673,7 +3696,6 @@
                           value: selectedRecipientDeviceId,
                           onChange: (event) => {
                             setSelectedRecipientDeviceId(event.target.value);
-                            setMessages([]);
                             setChatStatus("");
                           },
                         },
