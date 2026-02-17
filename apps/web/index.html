@@ -314,6 +314,35 @@
         font-size: 0.95rem;
         font-family: inherit;
       }
+
+      .connection-status {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        font-size: 0.8rem;
+        font-weight: 600;
+      }
+
+      .connection-dot {
+        width: 0.55rem;
+        height: 0.55rem;
+        border-radius: 999px;
+        background: #9ca3af;
+      }
+
+      .connection-status.connected .connection-dot {
+        background: #16a34a;
+      }
+
+      .connection-status.connecting .connection-dot,
+      .connection-status.reconnecting .connection-dot {
+        background: #f59e0b;
+      }
+
+      .connection-status.offline .connection-dot,
+      .connection-status.disconnected .connection-dot {
+        background: #dc2626;
+      }
     </style>
   </head>
   <body>
@@ -342,6 +371,9 @@
       const HANDSHAKE_SESSION_DB_NAME = "auth_app_handshake_sessions";
       const HANDSHAKE_SESSION_DB_VERSION = 1;
       const HANDSHAKE_SESSION_STORE_NAME = "sessions";
+      const REALTIME_FALLBACK_POLL_MS = 6000;
+      const REALTIME_ACTIVE_POLL_MS = 20000;
+      const REALTIME_MAX_BACKOFF_MS = 30000;
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
 
@@ -2386,7 +2418,11 @@
         const [isSendingMessage, setIsSendingMessage] = useState(false);
         const [sessionStatus, setSessionStatus] = useState("idle");
         const [sessionBootstrapAttempt, setSessionBootstrapAttempt] = useState(0);
+        const [connectionStatus, setConnectionStatus] = useState("disconnected");
         const inboundSyncInFlightRef = React.useRef(false);
+        const activeConversationRef = React.useRef("");
+        const activeRecipientRef = React.useRef("");
+        const pollConversationMessagesRef = React.useRef(async () => {});
 
         React.useEffect(() => {
           let isActive = true;
@@ -2560,6 +2596,11 @@
           localUsername && normalizedRecipientUsername
             ? `dm:${[localUsername, normalizedRecipientUsername].sort().join(":")}`
             : "";
+
+        React.useEffect(() => {
+          activeConversationRef.current = conversationId;
+          activeRecipientRef.current = selectedRecipientDeviceId;
+        }, [conversationId, selectedRecipientDeviceId]);
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -2885,6 +2926,8 @@
           }
         }
 
+        pollConversationMessagesRef.current = pollConversationMessages;
+
         React.useEffect(() => {
           if (!selectedRecipientDeviceId || !conversationId) {
             setSessionStatus("idle");
@@ -2958,16 +3001,144 @@
         }, [selectedRecipientDeviceId, conversationId, recipientDevices, sessionBootstrapAttempt]);
 
         React.useEffect(() => {
+          const installationId = getOrCreateInstallationId();
+          const localDeviceId = readStoredDeviceId();
+
+          if (!installationId || !localDeviceId) {
+            setConnectionStatus("disconnected");
+            return;
+          }
+
+          let cancelled = false;
+          let source = null;
+          let reconnectTimer = null;
+          let reconnectAttempt = 0;
+
+          const scheduleReconnect = () => {
+            if (cancelled) {
+              return;
+            }
+
+            reconnectAttempt += 1;
+            const delay = Math.min(1000 * 2 ** Math.max(0, reconnectAttempt - 1), REALTIME_MAX_BACKOFF_MS);
+            setConnectionStatus(navigator.onLine ? "reconnecting" : "offline");
+            reconnectTimer = window.setTimeout(connect, delay);
+          };
+
+          const connect = () => {
+            if (cancelled) {
+              return;
+            }
+
+            if (!navigator.onLine) {
+              setConnectionStatus("offline");
+              scheduleReconnect();
+              return;
+            }
+
+            setConnectionStatus(reconnectAttempt > 0 ? "reconnecting" : "connecting");
+            source = new EventSource(
+              `/events/stream?installationId=${encodeURIComponent(installationId)}&deviceId=${encodeURIComponent(localDeviceId)}`
+            );
+
+            source.addEventListener("connected", () => {
+              reconnectAttempt = 0;
+              setConnectionStatus("connected");
+            });
+
+            source.addEventListener("conversation", (event) => {
+              if (!event?.data) {
+                return;
+              }
+
+              let payload = null;
+
+              try {
+                payload = JSON.parse(event.data);
+              } catch {
+                return;
+              }
+
+              const currentConversationId = activeConversationRef.current;
+              const currentRecipient = activeRecipientRef.current;
+
+              if (!currentConversationId || !currentRecipient) {
+                return;
+              }
+
+              if (payload?.conversationId !== currentConversationId) {
+                return;
+              }
+
+              if (payload?.peerDeviceId !== currentRecipient) {
+                return;
+              }
+
+              pollConversationMessagesRef.current();
+            });
+
+            source.onerror = () => {
+              if (source) {
+                source.close();
+              }
+
+              scheduleReconnect();
+            };
+          };
+
+          const handleOnline = () => {
+            reconnectAttempt = 0;
+            if (source) {
+              source.close();
+            }
+            connect();
+          };
+
+          const handleOffline = () => {
+            setConnectionStatus("offline");
+          };
+
+          window.addEventListener("online", handleOnline);
+          window.addEventListener("offline", handleOffline);
+          connect();
+
+          return () => {
+            cancelled = true;
+            if (reconnectTimer !== null) {
+              window.clearTimeout(reconnectTimer);
+            }
+            if (source) {
+              source.close();
+            }
+            setConnectionStatus("disconnected");
+            window.removeEventListener("online", handleOnline);
+            window.removeEventListener("offline", handleOffline);
+          };
+        }, [deviceId]);
+
+        React.useEffect(() => {
           if (!selectedRecipientDeviceId || !conversationId || recipientDevices.length === 0) {
             return;
           }
 
+          const pollIntervalMs = connectionStatus === "connected" ? REALTIME_ACTIVE_POLL_MS : REALTIME_FALLBACK_POLL_MS;
           const interval = setInterval(() => {
             pollConversationMessages();
-          }, 2000);
+          }, pollIntervalMs);
 
           return () => clearInterval(interval);
-        }, [selectedRecipientDeviceId, conversationId, recipientDevices]);
+        }, [selectedRecipientDeviceId, conversationId, recipientDevices, connectionStatus]);
+
+        const connectionStatusLabel =
+          connectionStatus === "connected"
+            ? "Live"
+            : connectionStatus === "connecting"
+              ? "Connecting"
+              : connectionStatus === "reconnecting"
+                ? "Reconnecting"
+                : connectionStatus === "offline"
+                  ? "Offline"
+                  : "Disconnected";
 
         return React.createElement(
           "main",
@@ -3073,6 +3244,12 @@
                   "div",
                   { className: "conversation-panel" },
                   React.createElement("h2", null, "1:1 conversation"),
+                  React.createElement(
+                    "div",
+                    { className: `connection-status ${connectionStatus}` },
+                    React.createElement("span", { className: "connection-dot", "aria-hidden": true }),
+                    React.createElement("span", null, `Realtime: ${connectionStatusLabel}`)
+                  ),
                   React.createElement(
                     "label",
                     null,

@@ -79,6 +79,17 @@ type RequestAuditFields = {
 
 type RouteOutcome = "success" | "invalid_input" | "invalid_credentials" | "device_context_mismatch" | "internal_error";
 
+type RealtimeConversationEventType = "handshake.created" | "message.created";
+
+type RealtimeConversationEvent = {
+  type: RealtimeConversationEventType;
+  conversationId: string;
+  peerDeviceId: string;
+  createdAt: string;
+};
+
+const realtimeSubscribersByDeviceId = new Map<string, Set<ServerResponse>>();
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify(body));
@@ -226,6 +237,21 @@ function getDeviceIdFromHeader(req: IncomingMessage): string | null {
   return deviceId || null;
 }
 
+function getDeviceIdFromRequest(req: IncomingMessage, requestUrl?: URL): string | null {
+  const headerDeviceId = getDeviceIdFromHeader(req);
+
+  if (headerDeviceId) {
+    return headerDeviceId;
+  }
+
+  if (!requestUrl) {
+    return null;
+  }
+
+  const queryDeviceId = requestUrl.searchParams.get("deviceId")?.trim();
+  return queryDeviceId || null;
+}
+
 function logRouteEvent(
   route: "/auth/login" | "/devices/register" | "/devices/mine" | "/devices/:id" | "/devices/:id/revoke",
   outcome: RouteOutcome,
@@ -239,8 +265,8 @@ function logRouteEvent(
   });
 }
 
-function resolveDeviceContext(req: IncomingMessage, sessionUserId: string, installationId: string): { deviceId: string } | { error: { status: number; code: string; message: string } } {
-  const deviceId = getDeviceIdFromHeader(req);
+function resolveDeviceContext(req: IncomingMessage, sessionUserId: string, installationId: string, requestUrl?: URL): { deviceId: string } | { error: { status: number; code: string; message: string } } {
+  const deviceId = getDeviceIdFromRequest(req, requestUrl);
 
   if (!deviceId) {
     return {
@@ -277,6 +303,45 @@ function resolveDeviceContext(req: IncomingMessage, sessionUserId: string, insta
   return { deviceId: device.id };
 }
 
+
+function subscribeDeviceToRealtimeEvents(deviceId: string, res: ServerResponse): void {
+  const existingSubscribers = realtimeSubscribersByDeviceId.get(deviceId);
+
+  if (existingSubscribers) {
+    existingSubscribers.add(res);
+    return;
+  }
+
+  realtimeSubscribersByDeviceId.set(deviceId, new Set([res]));
+}
+
+function unsubscribeDeviceFromRealtimeEvents(deviceId: string, res: ServerResponse): void {
+  const subscribers = realtimeSubscribersByDeviceId.get(deviceId);
+
+  if (!subscribers) {
+    return;
+  }
+
+  subscribers.delete(res);
+
+  if (subscribers.size === 0) {
+    realtimeSubscribersByDeviceId.delete(deviceId);
+  }
+}
+
+function emitRealtimeEvent(deviceId: string, event: RealtimeConversationEvent): void {
+  const subscribers = realtimeSubscribersByDeviceId.get(deviceId);
+
+  if (!subscribers || subscribers.size === 0) {
+    return;
+  }
+
+  const serialized = `event: conversation\ndata: ${JSON.stringify(event)}\n\n`;
+
+  for (const res of subscribers) {
+    res.write(serialized);
+  }
+}
 function sendValidationError(res: ServerResponse, details: ValidationErrorDetail[], defaultMessage = "Validation failed"): void {
   sendJson(res, 400, {
     code: "VALIDATION_ERROR",
@@ -556,6 +621,51 @@ const server = createServer(async (req, res) => {
 
   if (req.method === "GET" && requestUrl.pathname === "/health") {
     sendJson(res, 200, { status: "ok" });
+    return;
+  }
+
+  if (req.method === "GET" && requestUrl.pathname === "/events/stream") {
+    const session = requireAuth(req, res);
+
+    if (!session) {
+      return;
+    }
+
+    const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+    if (!installationId) {
+      sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+      return;
+    }
+
+    const deviceContext = resolveDeviceContext(req, session.userId, installationId, requestUrl);
+
+    if ("error" in deviceContext) {
+      sendJson(res, deviceContext.error.status, {
+        code: deviceContext.error.code,
+        message: deviceContext.error.message,
+      });
+      return;
+    }
+
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+    });
+    res.write(`event: connected\ndata: ${JSON.stringify({ deviceId: deviceContext.deviceId })}\n\n`);
+
+    subscribeDeviceToRealtimeEvents(deviceContext.deviceId, res);
+
+    const heartbeat = setInterval(() => {
+      res.write(`event: keepalive\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`);
+    }, 20_000);
+
+    req.on("close", () => {
+      clearInterval(heartbeat);
+      unsubscribeDeviceFromRealtimeEvents(deviceContext.deviceId, res);
+    });
+
     return;
   }
 
@@ -913,7 +1023,7 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+    const deviceContext = resolveDeviceContext(req, session.userId, installationId, requestUrl);
 
     if ("error" in deviceContext) {
       logRouteEvent("/devices/mine", "device_context_mismatch", req, {
@@ -983,7 +1093,7 @@ const server = createServer(async (req, res) => {
         return;
       }
 
-      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId, requestUrl);
 
       if ("error" in deviceContext) {
         sendJson(res, deviceContext.error.status, {
@@ -1029,6 +1139,13 @@ const server = createServer(async (req, res) => {
           `,
         ).run(randomUUID(), conversationId, deviceContext.deviceId, recipientDeviceId, handshakeId, stage, JSON.stringify(payload), createdAt);
 
+        emitRealtimeEvent(recipientDeviceId, {
+          type: "handshake.created",
+          conversationId,
+          peerDeviceId: deviceContext.deviceId,
+          createdAt,
+        });
+
         sendJson(res, 201, {
           ack: "stored",
           conversationId,
@@ -1067,7 +1184,7 @@ const server = createServer(async (req, res) => {
         return;
       }
 
-      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId, requestUrl);
 
       if ("error" in deviceContext) {
         sendJson(res, deviceContext.error.status, {
@@ -1184,6 +1301,13 @@ const server = createServer(async (req, res) => {
           receiveCounterHint: ratchet.receiveCounterHint,
         });
 
+        emitRealtimeEvent(receiverDeviceId, {
+          type: "message.created",
+          conversationId,
+          peerDeviceId: deviceContext.deviceId,
+          createdAt: storedEnvelope.createdAt,
+        });
+
         sendJson(res, 201, {
           ack: "stored",
           idempotent: false,
@@ -1223,7 +1347,7 @@ const server = createServer(async (req, res) => {
         return;
       }
 
-      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId, requestUrl);
 
       if ("error" in deviceContext) {
         sendJson(res, deviceContext.error.status, {
@@ -1302,7 +1426,7 @@ const server = createServer(async (req, res) => {
         return;
       }
 
-      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId, requestUrl);
 
       if ("error" in deviceContext) {
         sendJson(res, deviceContext.error.status, {
@@ -1346,7 +1470,7 @@ const server = createServer(async (req, res) => {
         return;
       }
 
-      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId, requestUrl);
 
       if ("error" in deviceContext) {
         sendJson(res, deviceContext.error.status, {
