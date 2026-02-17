@@ -879,6 +879,28 @@
         });
       }
 
+      async function clearStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId) {
+        if (typeof window === "undefined" || !window.indexedDB) {
+          return;
+        }
+
+        const id = getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId);
+        const db = await openHandshakeSessionDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(HANDSHAKE_SESSION_STORE_NAME, "readwrite");
+          const store = transaction.objectStore(HANDSHAKE_SESSION_STORE_NAME);
+          const request = store.delete(id);
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to clear handshake session."));
+          request.onsuccess = () => resolve();
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
       async function importDeviceIdentityPrivateKey(deviceRecord) {
         if (!deviceRecord || !(deviceRecord.privateKey instanceof CryptoKey)) {
           throw new Error("Missing local signing key.");
@@ -3111,10 +3133,17 @@
             const nextMessages = [];
             let decryptedEnvelopeCount = 0;
             let decryptFailureCount = 0;
+            let staleSessionRecoveryTriggered = false;
+            let staleSessionRecoveryDecryptCount = 0;
             const missingSessionDeviceIds = new Set();
             const decryptWarningByDevice = new Map();
+            const staleRecoveredSenderDeviceIds = new Set();
             const sessionBySenderDevice = new Map();
             const existingMessageIds = new Set(messages.map((item) => item.id));
+
+            const isSessionOutOfSyncError = (message) =>
+              message.includes("Session keys are out of sync")
+              || message.includes("Unable to decrypt inbound message. Session keys are out of sync");
 
             if (selectedRecipientDeviceId && preferredSession?.stage === "established") {
               sessionBySenderDevice.set(selectedRecipientDeviceId, preferredSession);
@@ -3184,6 +3213,40 @@
               return null;
             };
 
+            const recoverSenderSession = async (senderDeviceId) => {
+              const remoteDevice = recipientDevices.find((entry) => entry?.deviceId === senderDeviceId && typeof entry?.publicKey === "string");
+
+              if (!remoteDevice?.publicKey) {
+                throw new Error(`Unable to refresh session for ${senderDeviceId}: missing recipient public key.`);
+              }
+
+              staleSessionRecoveryTriggered = true;
+              setChatStatus("Session refreshed, resyncing messages…");
+              decryptWarningByDevice.delete(senderDeviceId);
+              await clearStoredHandshakeSession(conversationId, localDeviceId, senderDeviceId);
+              sessionBySenderDevice.delete(senderDeviceId);
+
+              const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(remoteDevice.publicKey);
+              const refreshedSession = await ensureEstablishedSession(localDeviceId, senderDeviceId, remotePublicJwk, installationId);
+              sessionBySenderDevice.set(senderDeviceId, refreshedSession);
+
+              const recentBody = await fetchPage("", 30, senderDeviceId);
+              const recentEntries = Array.isArray(recentBody.envelopes) ? recentBody.envelopes : [];
+              const refreshedEnvelopes = [];
+
+              for (const recentEntry of recentEntries) {
+                const recentEnvelope = recentEntry?.envelope;
+
+                if (!recentEnvelope?.aad?.messageId || existingMessageIds.has(recentEnvelope.aad.messageId)) {
+                  continue;
+                }
+
+                refreshedEnvelopes.push(recentEnvelope);
+              }
+
+              return { refreshedSession, refreshedEnvelopes };
+            };
+
             const groupedEnvelopesBySender = new Map();
 
             for (const entry of envelopes) {
@@ -3239,6 +3302,52 @@
                     continue;
                   }
 
+                  if (isSessionOutOfSyncError(message) && !staleRecoveredSenderDeviceIds.has(senderDeviceId)) {
+                    staleRecoveredSenderDeviceIds.add(senderDeviceId);
+
+                    try {
+                      const { refreshedSession, refreshedEnvelopes } = await recoverSenderSession(senderDeviceId);
+                      let recoveredSession = refreshedSession;
+
+                      for (const refreshedEnvelope of refreshedEnvelopes) {
+                        try {
+                          const decrypted = await decryptConversationEnvelope(recoveredSession, refreshedEnvelope);
+                          nextMessages.push({ id: refreshedEnvelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
+                          decryptedEnvelopeCount += 1;
+                          staleSessionRecoveryDecryptCount += 1;
+                          existingMessageIds.add(refreshedEnvelope.aad.messageId);
+                          recoveredSession = {
+                            ...recoveredSession,
+                            ratchet: {
+                              ...(recoveredSession.ratchet || {}),
+                              sendCounter: Number(recoveredSession?.ratchet?.sendCounter || 0),
+                              receiveCounter: decrypted.counter,
+                              keyEpoch: decrypted.keyEpoch,
+                              skippedMessageKeys: decrypted.skippedMessageKeys,
+                            },
+                          };
+                          sessionBySenderDevice.set(senderDeviceId, recoveredSession);
+                        } catch (recoveryDecryptError) {
+                          const recoveryMessage = recoveryDecryptError instanceof Error ? recoveryDecryptError.message : "";
+
+                          if (recoveryMessage.includes("Replay rejection: duplicate or stale message counter.")) {
+                            continue;
+                          }
+
+                          decryptFailureCount += 1;
+                          decryptWarningByDevice.set(senderDeviceId, `Unable to decrypt messages for ${senderDeviceId}: ${recoveryMessage || "session may be stale"}`);
+                          break;
+                        }
+                      }
+                    } catch (recoveryError) {
+                      decryptFailureCount += 1;
+                      const reason = recoveryError instanceof Error ? recoveryError.message : "session refresh failed";
+                      decryptWarningByDevice.set(senderDeviceId, `Unable to refresh session for ${senderDeviceId}: ${reason}`);
+                    }
+
+                    continue;
+                  }
+
                   decryptFailureCount += 1;
                   decryptWarningByDevice.set(senderDeviceId, `Unable to decrypt messages for ${senderDeviceId}: ${message || "session may be stale"}`);
 
@@ -3253,18 +3362,22 @@
               }
             }
 
-            if (decryptFailureCount > 0 && decryptedEnvelopeCount === 0) {
+            if (decryptFailureCount > 0 && decryptedEnvelopeCount === 0 && !staleSessionRecoveryTriggered) {
               setChatError("Unable to decrypt inbound messages; session may be stale.");
             }
 
-            if (missingSessionDeviceIds.size > 0 || decryptWarningByDevice.size > 0) {
+            if (staleSessionRecoveryTriggered) {
+              setInboundDeviceHint("");
+            }
+
+            if (!staleSessionRecoveryTriggered && (missingSessionDeviceIds.size > 0 || decryptWarningByDevice.size > 0)) {
               const missingLabel = Array.from(missingSessionDeviceIds).slice(0, 4).join(", ");
               const decryptLabel = Array.from(decryptWarningByDevice.values()).slice(0, 2).join(" ");
               const missingText = missingLabel
                 ? `Missing or uninitialized session(s) for: ${missingLabel}.`
                 : "";
               setInboundDeviceHint(`${missingText} ${decryptLabel}`.trim());
-            } else {
+            } else if (!staleSessionRecoveryTriggered) {
               setInboundDeviceHint("");
             }
 
@@ -3295,7 +3408,9 @@
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
             }
 
-            if ((decryptedEnvelopeCount > 0 || decryptFailureCount === 0) && typeof body.nextCursor === "string") {
+            const shouldAdvanceCursorAfterRecovery = !staleSessionRecoveryTriggered || staleSessionRecoveryDecryptCount > 0;
+
+            if (shouldAdvanceCursorAfterRecovery && (decryptedEnvelopeCount > 0 || decryptFailureCount === 0) && typeof body.nextCursor === "string") {
               saveStoredConversationCursor(conversationId, localDeviceId, selectedRecipientDeviceId, body.nextCursor);
             }
           } catch (error) {
