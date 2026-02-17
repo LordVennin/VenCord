@@ -2685,6 +2685,7 @@
         const activeRecipientRef = React.useRef("");
         const previousConversationIdRef = React.useRef("");
         const pollConversationMessagesRef = React.useRef(async () => {});
+        const globalHandshakeResponderRef = React.useRef(async () => {});
         const processedHandshakeIdsRef = React.useRef(new Set());
         const recipientDeviceKeyCacheRef = React.useRef(new Map());
 
@@ -3099,6 +3100,10 @@
               return false;
             }
 
+            if (initEvent?.stage && initEvent.stage !== "init") {
+              return false;
+            }
+
             const handshakeId = typeof initEvent.handshakeId === "string" ? initEvent.handshakeId : initEvent.payload.handshakeId;
 
             if (!handshakeId || hasProcessedHandshake(conversationId, senderDeviceId, handshakeId)) {
@@ -3119,10 +3124,64 @@
               payload: response.responsePayload,
             });
             markHandshakeProcessed(conversationId, senderDeviceId, handshakeId);
+
+            if (NODE_ENV !== "production") {
+              console.debug("[handshake:init-responder]", {
+                conversationId,
+                senderDeviceId,
+                handshakeId,
+              });
+            }
+
             return true;
           },
           [hasProcessedHandshake, markHandshakeProcessed, resolveRemotePublicJwkForHandshake]
         );
+
+        const runGlobalHandshakeInitResponder = React.useCallback(async () => {
+          const installationId = getOrCreateInstallationId();
+          const localDeviceId = readStoredDeviceId();
+
+          if (!installationId || !localDeviceId || conversationSummaries.length === 0) {
+            return;
+          }
+
+          for (const summary of conversationSummaries) {
+            const summaryConversationId = typeof summary?.conversationId === "string" ? summary.conversationId : "";
+            const peerUsername = typeof summary?.peer?.username === "string" ? summary.peer.username.trim().toLowerCase() : "";
+
+            if (!summaryConversationId || !peerUsername) {
+              continue;
+            }
+
+            const initEvents = await listConversationHandshakeEvents(summaryConversationId, installationId, "", "init");
+
+            for (const initEvent of initEvents) {
+              const senderDeviceId = typeof initEvent?.senderDeviceId === "string" ? initEvent.senderDeviceId : "";
+
+              if (!senderDeviceId || senderDeviceId === localDeviceId) {
+                continue;
+              }
+
+              try {
+                await processPendingHandshakeInitEvent({
+                  conversationId: summaryConversationId,
+                  peerUsername,
+                  senderDeviceId,
+                  initEvent,
+                  installationId,
+                  localDeviceId,
+                });
+              } catch {
+                continue;
+              }
+            }
+          }
+        }, [conversationSummaries, processPendingHandshakeInitEvent]);
+
+        React.useEffect(() => {
+          globalHandshakeResponderRef.current = runGlobalHandshakeInitResponder;
+        }, [runGlobalHandshakeInitResponder]);
 
         async function ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId) {
           const latestPeerFingerprint = await fetchLatestPeerDeviceFingerprint(normalizedRecipientUsername, remoteDeviceId);
@@ -3921,6 +3980,8 @@
                 })
                 .catch(() => {});
 
+              globalHandshakeResponderRef.current().catch(() => {});
+
               setConversationSummaries((current) => {
                 const isInbound = payload?.type === "message.created" && payload?.peerDeviceId && payload?.peerDeviceId !== localDeviceId;
                 const next = current.map((entry) => {
@@ -4007,51 +4068,8 @@
         }, [selectedRecipientDeviceId, conversationId, recipientDevices, connectionStatus]);
 
         React.useEffect(() => {
-          const installationId = getOrCreateInstallationId();
-          const localDeviceId = readStoredDeviceId();
-
-          if (!installationId || !localDeviceId || conversationSummaries.length === 0) {
-            return;
-          }
-
           let cancelled = false;
           let inFlight = false;
-
-          const processConversationSummary = async (summary) => {
-            const summaryConversationId = typeof summary?.conversationId === "string" ? summary.conversationId : "";
-            const peerUsername = typeof summary?.peer?.username === "string" ? summary.peer.username.trim().toLowerCase() : "";
-
-            if (!summaryConversationId || !peerUsername) {
-              return;
-            }
-
-            const initEvents = await listConversationHandshakeEvents(summaryConversationId, installationId, "", "init");
-
-            for (const initEvent of initEvents) {
-              if (cancelled) {
-                return;
-              }
-
-              const senderDeviceId = typeof initEvent?.senderDeviceId === "string" ? initEvent.senderDeviceId : "";
-
-              if (!senderDeviceId || senderDeviceId === localDeviceId) {
-                continue;
-              }
-
-              try {
-                await processPendingHandshakeInitEvent({
-                  conversationId: summaryConversationId,
-                  peerUsername,
-                  senderDeviceId,
-                  initEvent,
-                  installationId,
-                  localDeviceId,
-                });
-              } catch {
-                continue;
-              }
-            }
-          };
 
           const runBackgroundHandshakeSync = async () => {
             if (cancelled || inFlight) {
@@ -4061,13 +4079,7 @@
             inFlight = true;
 
             try {
-              for (const summary of conversationSummaries) {
-                if (cancelled) {
-                  break;
-                }
-
-                await processConversationSummary(summary);
-              }
+              await runGlobalHandshakeInitResponder();
             } finally {
               inFlight = false;
             }
@@ -4080,7 +4092,7 @@
             cancelled = true;
             window.clearInterval(interval);
           };
-        }, [conversationSummaries, deviceId, processPendingHandshakeInitEvent]);
+        }, [deviceId, runGlobalHandshakeInitResponder]);
 
         const connectionStatusLabel =
           connectionStatus === "connected"
