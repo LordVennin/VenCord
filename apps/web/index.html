@@ -3692,6 +3692,11 @@
           }
 
           const pendingEvents = [];
+          const initDiscoveryCounters = {
+            filteredCandidateHits: 0,
+            unfilteredCandidateHits: 0,
+            mismatchConversations: 0,
+          };
 
           for (const summary of summaries) {
             const summaryConversationId = typeof summary?.conversationId === "string" ? summary.conversationId.trim() : "";
@@ -3700,25 +3705,60 @@
               continue;
             }
 
-            const initEvents = await listConversationHandshakeEvents(summaryConversationId, installationId, localDeviceId, "init");
+            const [unfilteredInitEvents, filteredInitEvents] = await Promise.all([
+              listConversationHandshakeEvents(summaryConversationId, installationId, "", "init"),
+              listConversationHandshakeEvents(summaryConversationId, installationId, localDeviceId, "init"),
+            ]);
 
-            for (const initEvent of initEvents) {
+            const isPendingCandidate = (initEvent) => {
               const senderDeviceId = typeof initEvent?.senderDeviceId === "string" ? initEvent.senderDeviceId.trim() : "";
+              const handshakeId = typeof initEvent?.handshakeId === "string" ? initEvent.handshakeId.trim() : "";
+              const payloadConversationId = typeof initEvent?.payload?.conversationId === "string" ? initEvent.payload.conversationId.trim() : "";
+              const payloadRecipientDeviceId = typeof initEvent?.payload?.recipientDeviceId === "string" ? initEvent.payload.recipientDeviceId.trim() : "";
 
-              if (!senderDeviceId || senderDeviceId === localDeviceId) {
-                continue;
+              if (!senderDeviceId || senderDeviceId === localDeviceId || !handshakeId) {
+                return false;
               }
 
+              if (payloadConversationId !== summaryConversationId || payloadRecipientDeviceId !== localDeviceId) {
+                return false;
+              }
+
+              if (hasProcessedHandshake(summaryConversationId, senderDeviceId, handshakeId)) {
+                return false;
+              }
+
+              return true;
+            };
+
+            const filteredCandidates = filteredInitEvents.filter(isPendingCandidate);
+            const unfilteredCandidates = unfilteredInitEvents.filter(isPendingCandidate);
+
+            initDiscoveryCounters.filteredCandidateHits += filteredCandidates.length;
+            initDiscoveryCounters.unfilteredCandidateHits += unfilteredCandidates.length;
+
+            if (filteredCandidates.length === 0 && unfilteredCandidates.length > 0) {
+              initDiscoveryCounters.mismatchConversations += 1;
+            }
+
+            for (const initEvent of unfilteredCandidates) {
               pendingEvents.push({
                 conversationId: summaryConversationId,
-                senderDeviceId,
+                senderDeviceId: typeof initEvent?.senderDeviceId === "string" ? initEvent.senderDeviceId.trim() : "",
                 initEvent,
               });
             }
           }
 
+          if (NODE_ENV !== "production") {
+            console.debug("[secure-session:init-discovery-counters]", {
+              localDeviceId,
+              ...initDiscoveryCounters,
+            });
+          }
+
           return pendingEvents;
-        }, []);
+        }, [hasProcessedHandshake]);
 
         const runGlobalHandshakeInitResponder = React.useCallback(async () => {
           const installationId = getOrCreateInstallationId();
@@ -3738,14 +3778,36 @@
               return;
             }
 
-            const initEvents = await listConversationHandshakeEvents(conversationId, installationId, localDeviceId, "init");
+            const initEvents = await listConversationHandshakeEvents(conversationId, installationId, "", "init");
             pendingEvents = initEvents
               .map((initEvent) => ({
                 conversationId,
                 senderDeviceId: typeof initEvent?.senderDeviceId === "string" ? initEvent.senderDeviceId.trim() : "",
+                handshakeId: typeof initEvent?.handshakeId === "string" ? initEvent.handshakeId.trim() : "",
+                payloadConversationId: typeof initEvent?.payload?.conversationId === "string" ? initEvent.payload.conversationId.trim() : "",
+                payloadRecipientDeviceId: typeof initEvent?.payload?.recipientDeviceId === "string" ? initEvent.payload.recipientDeviceId.trim() : "",
                 initEvent,
               }))
-              .filter((entry) => entry.senderDeviceId && entry.senderDeviceId !== localDeviceId && entry.senderDeviceId === selectedRecipientDeviceId);
+              .filter(
+                (entry) =>
+                  entry.senderDeviceId &&
+                  entry.senderDeviceId !== localDeviceId &&
+                  entry.handshakeId &&
+                  entry.payloadConversationId === conversationId &&
+                  entry.payloadRecipientDeviceId === localDeviceId &&
+                  !hasProcessedHandshake(conversationId, entry.senderDeviceId, entry.handshakeId)
+              )
+              .sort((a, b) => {
+                if (a.senderDeviceId === selectedRecipientDeviceId && b.senderDeviceId !== selectedRecipientDeviceId) {
+                  return -1;
+                }
+
+                if (b.senderDeviceId === selectedRecipientDeviceId && a.senderDeviceId !== selectedRecipientDeviceId) {
+                  return 1;
+                }
+
+                return 0;
+              });
           }
 
           for (const entry of pendingEvents) {
@@ -3761,7 +3823,7 @@
               continue;
             }
           }
-        }, [collectPendingHandshakeInitEvents, conversationId, processPendingHandshakeInitEvent, selectedRecipientDeviceId]);
+        }, [collectPendingHandshakeInitEvents, conversationId, hasProcessedHandshake, processPendingHandshakeInitEvent, selectedRecipientDeviceId]);
 
         React.useEffect(() => {
           globalHandshakeResponderRef.current = runGlobalHandshakeInitResponder;
@@ -3794,10 +3856,50 @@
             let existing = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
           if ((!existing || existing.stage !== "established") && installationId) {
-            const initEventsForRecipient = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "init");
-            const latestLocalInitEvent = initEventsForRecipient
-              .filter((entry) => entry?.senderDeviceId === localDeviceId && typeof entry?.handshakeId === "string" && entry.handshakeId)
+            const filteredInitEventsForRecipient = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "init");
+            const unfilteredInitEventsForRecipient =
+              filteredInitEventsForRecipient.length > 0
+                ? filteredInitEventsForRecipient
+                : await listConversationHandshakeEvents(conversationId, installationId, "", "init");
+            const latestLocalInitEvent = unfilteredInitEventsForRecipient
+              .filter((entry) => {
+                const eventSenderDeviceId = typeof entry?.senderDeviceId === "string" ? entry.senderDeviceId.trim() : "";
+                const eventHandshakeId = typeof entry?.handshakeId === "string" ? entry.handshakeId.trim() : "";
+                const payloadConversationId = typeof entry?.payload?.conversationId === "string" ? entry.payload.conversationId.trim() : "";
+                const payloadRecipientDeviceId = typeof entry?.payload?.recipientDeviceId === "string" ? entry.payload.recipientDeviceId.trim() : "";
+
+                return (
+                  eventSenderDeviceId === localDeviceId &&
+                  eventHandshakeId &&
+                  payloadConversationId === conversationId &&
+                  payloadRecipientDeviceId === remoteDeviceId
+                );
+              })
               .sort((a, b) => Date.parse(b?.createdAt || "") - Date.parse(a?.createdAt || ""))[0];
+
+            if (NODE_ENV !== "production") {
+              const filteredCandidateHits = filteredInitEventsForRecipient.filter((entry) => {
+                const eventSenderDeviceId = typeof entry?.senderDeviceId === "string" ? entry.senderDeviceId.trim() : "";
+                const payloadConversationId = typeof entry?.payload?.conversationId === "string" ? entry.payload.conversationId.trim() : "";
+                const payloadRecipientDeviceId = typeof entry?.payload?.recipientDeviceId === "string" ? entry.payload.recipientDeviceId.trim() : "";
+                return eventSenderDeviceId === localDeviceId && payloadConversationId === conversationId && payloadRecipientDeviceId === remoteDeviceId;
+              }).length;
+              const unfilteredCandidateHits = unfilteredInitEventsForRecipient.filter((entry) => {
+                const eventSenderDeviceId = typeof entry?.senderDeviceId === "string" ? entry.senderDeviceId.trim() : "";
+                const payloadConversationId = typeof entry?.payload?.conversationId === "string" ? entry.payload.conversationId.trim() : "";
+                const payloadRecipientDeviceId = typeof entry?.payload?.recipientDeviceId === "string" ? entry.payload.recipientDeviceId.trim() : "";
+                return eventSenderDeviceId === localDeviceId && payloadConversationId === conversationId && payloadRecipientDeviceId === remoteDeviceId;
+              }).length;
+
+              console.debug("[secure-session:init-discovery-bootstrap-counters]", {
+                conversationId,
+                localDeviceId,
+                remoteDeviceId,
+                filteredCandidateHits,
+                unfilteredCandidateHits,
+                usedUnfilteredFallback: filteredInitEventsForRecipient.length === 0,
+              });
+            }
 
             if (latestLocalInitEvent?.handshakeId) {
               const pendingInitiatorSession = await readStoredHandshakeSession(
