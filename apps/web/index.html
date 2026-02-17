@@ -574,6 +574,66 @@
         });
       }
 
+      function parseEventTimestamp(value) {
+        const parsed = Date.parse(typeof value === "string" ? value : "");
+        return Number.isFinite(parsed) ? parsed : null;
+      }
+
+      function toIsoOrEmpty(timestampMs) {
+        return Number.isFinite(timestampMs) ? new Date(timestampMs).toISOString() : "";
+      }
+
+      function latestEventTimestamp(events) {
+        return events.reduce((latest, entry) => {
+          const parsed = parseEventTimestamp(entry?.createdAt);
+          return parsed !== null && parsed > latest ? parsed : latest;
+        }, -Infinity);
+      }
+
+      async function collectHandshakeWaitDiagnostics(conversationId, installationId, remoteDeviceId) {
+        const [initFiltered, responseFiltered, initAll, responseAll] = await Promise.all([
+          listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "init"),
+          listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "response"),
+          listConversationHandshakeEvents(conversationId, installationId, "", "init"),
+          listConversationHandshakeEvents(conversationId, installationId, "", "response"),
+        ]);
+
+        const diagnostics = {
+          selectedRecipientDeviceId: remoteDeviceId,
+          counts: {
+            initForRecipientFilter: initFiltered.length,
+            responseForRecipientFilter: responseFiltered.length,
+            initWithoutSenderFilter: initAll.length,
+            responseWithoutSenderFilter: responseAll.length,
+          },
+          latestSeen: {
+            initForRecipientFilter: toIsoOrEmpty(latestEventTimestamp(initFiltered)),
+            responseForRecipientFilter: toIsoOrEmpty(latestEventTimestamp(responseFiltered)),
+            initWithoutSenderFilter: toIsoOrEmpty(latestEventTimestamp(initAll)),
+            responseWithoutSenderFilter: toIsoOrEmpty(latestEventTimestamp(responseAll)),
+          },
+        };
+
+        if (NODE_ENV !== "production") {
+          console.debug("[secure-session:handshake-wait]", {
+            conversationId,
+            ...diagnostics,
+          });
+        }
+
+        return diagnostics;
+      }
+
+      function buildHandshakeTimeoutHint(recipientDeviceCount) {
+        const baseHint = "Target device has not acknowledged handshake yet. Confirm recipient is active on this device.";
+
+        if (recipientDeviceCount > 1) {
+          return `${baseHint} Multiple recipient devices are available; try switching recipient device and re-running setup.`;
+        }
+
+        return baseHint;
+      }
+
       function clearConversationCursorForPeer(conversationId, localDeviceId, peerDeviceId) {
         saveStoredConversationCursor(conversationId, localDeviceId, peerDeviceId, "");
         saveStoredConversationCursor(conversationId, localDeviceId, "", "");
@@ -1316,9 +1376,14 @@
 
       async function findHandshakeResponseEvent(conversationId, installationId, remoteDeviceId, handshakeId) {
         const responseEvents = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "response");
-        return responseEvents
+        const matchingEvent = responseEvents
           .map((entry) => (entry && typeof entry === "object" ? entry : null))
           .find((entry) => entry && entry.handshakeId === handshakeId && entry.payload && typeof entry.payload === "object");
+
+        return {
+          matchingEvent,
+          responseEvents,
+        };
       }
 
       async function listConversationSummaries(installationId) {
@@ -3086,7 +3151,7 @@
               throw new Error("Handshake response did not arrive in time. Retry secure chat setup.");
             }
 
-            const pendingMatch = await findHandshakeResponseEvent(
+            const { matchingEvent: pendingMatch } = await findHandshakeResponseEvent(
               conversationId,
               installationId,
               remoteDeviceId,
@@ -3104,10 +3169,14 @@
               return establishedFromPending;
             }
 
+            const waitDiagnostics = await collectHandshakeWaitDiagnostics(conversationId, installationId, remoteDeviceId);
+
             throw buildHandshakePendingError("Waiting for peer device handshake…", {
               handshakeId: pendingRecord.handshakeId,
               createdAt: pendingRecord.createdAt,
               elapsedMs,
+              selectedRecipientDeviceId: remoteDeviceId,
+              ...waitDiagnostics,
             });
           }
 
@@ -3120,10 +3189,18 @@
           });
 
           let matched = null;
+          let latestResponseEvents = [];
           const startedAt = Date.now();
 
           while (!matched && Date.now() - startedAt < HANDSHAKE_RESPONSE_INITIAL_WAIT_MS) {
-            matched = await findHandshakeResponseEvent(conversationId, installationId, remoteDeviceId, initPayload.handshakeId);
+            const { matchingEvent, responseEvents } = await findHandshakeResponseEvent(
+              conversationId,
+              installationId,
+              remoteDeviceId,
+              initPayload.handshakeId
+            );
+            matched = matchingEvent;
+            latestResponseEvents = Array.isArray(responseEvents) ? responseEvents : [];
 
             if (matched) {
               break;
@@ -3149,10 +3226,15 @@
               pendingHandshake: pendingRecord,
             });
 
+            const waitDiagnostics = await collectHandshakeWaitDiagnostics(conversationId, installationId, remoteDeviceId);
+
             throw buildHandshakePendingError("Waiting for peer device handshake…", {
               handshakeId: initPayload.handshakeId,
               createdAt: pendingRecord.createdAt,
               elapsedMs: 0,
+              selectedRecipientDeviceId: remoteDeviceId,
+              responseCountFromLatestPoll: latestResponseEvents.length,
+              ...waitDiagnostics,
             });
           }
 
@@ -3750,13 +3832,19 @@
 
                 setSessionStatus("failed");
                 setChatStatus("");
-                setChatError("Handshake response did not arrive in time. Retry secure chat setup.");
+                setChatError(buildHandshakeTimeoutHint(recipientDevices.length));
                 return;
               }
 
+              const fallbackMessage = error instanceof Error ? error.message : "Unable to prepare secure chat.";
+              const timeoutMessage = "Handshake response did not arrive in time. Retry secure chat setup.";
+              const finalMessage = fallbackMessage === timeoutMessage
+                ? buildHandshakeTimeoutHint(recipientDevices.length)
+                : fallbackMessage;
+
               setSessionStatus("failed");
               setChatStatus("");
-              setChatError(error instanceof Error ? error.message : "Unable to prepare secure chat.");
+              setChatError(finalMessage);
             }
           }
 
