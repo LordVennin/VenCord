@@ -435,6 +435,7 @@
       const HANDSHAKE_RESPONSE_BACKOFF_MAX_MS = 12000;
       const HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS = 90000;
       const BOOTSTRAP_HARD_TIMEOUT_MS = 15000;
+      const PREPARING_UI_TIMEOUT_MS = BOOTSTRAP_HARD_TIMEOUT_MS;
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
 
@@ -2723,6 +2724,7 @@
         const processedHandshakeIdsRef = React.useRef(new Set());
         const recipientDeviceKeyCacheRef = React.useRef(new Map());
         const bootstrapRunIdRef = React.useRef(0);
+        const preparingTimeoutRef = React.useRef(null);
 
         const selectedRecipientPublicKey = React.useMemo(() => {
           const recipient = recipientDevices.find((entry) => entry?.deviceId === selectedRecipientDeviceId);
@@ -4030,6 +4032,33 @@
             }
           };
         }, [selectedRecipientDeviceId, selectedRecipientPublicKey, conversationId, sessionBootstrapAttempt]);
+
+        React.useEffect(() => {
+          if (preparingTimeoutRef.current !== null) {
+            window.clearTimeout(preparingTimeoutRef.current);
+            preparingTimeoutRef.current = null;
+          }
+
+          if (sessionStatus !== "preparing") {
+            return;
+          }
+
+          preparingTimeoutRef.current = window.setTimeout(() => {
+            bootstrapRunIdRef.current += 1;
+            setSessionStatus("failed");
+            setChatStatus("");
+            setChatError(
+              "Handshake is taking too long; peer device may be inactive. Retry secure chat setup."
+            );
+          }, PREPARING_UI_TIMEOUT_MS);
+
+          return () => {
+            if (preparingTimeoutRef.current !== null) {
+              window.clearTimeout(preparingTimeoutRef.current);
+              preparingTimeoutRef.current = null;
+            }
+          };
+        }, [sessionStatus]);
 
         React.useEffect(() => {
           const installationId = getOrCreateInstallationId();
