@@ -521,8 +521,23 @@
         });
       }
 
-      function getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId) {
-        return `${HANDSHAKE_SESSION_STORAGE_PREFIX}:${conversationId}:${localDeviceId}:${remoteDeviceId}`;
+      function normalizeHandshakeSessionRole(role) {
+        return role === "initiator" || role === "responder" ? role : "canonical";
+      }
+
+      function normalizeHandshakeSessionId(role, handshakeId) {
+        if (role === "canonical") {
+          return "established";
+        }
+
+        return typeof handshakeId === "string" && handshakeId.trim() ? handshakeId.trim() : "pending";
+      }
+
+      function getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId, options = {}) {
+        const role = normalizeHandshakeSessionRole(options.role);
+        const resolvedHandshakeId = normalizeHandshakeSessionId(role, options.handshakeId);
+
+        return `${HANDSHAKE_SESSION_STORAGE_PREFIX}:${conversationId}:${localDeviceId}:${remoteDeviceId}:${role}:${resolvedHandshakeId}`;
       }
 
 
@@ -910,12 +925,12 @@
         }
       }
 
-      async function readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId) {
+      async function readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, options = {}) {
         if (typeof window === "undefined" || !window.indexedDB) {
           return null;
         }
 
-        const id = getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId);
+        const id = getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId, options);
         const db = await openHandshakeSessionDatabase();
 
         return new Promise((resolve, reject) => {
@@ -935,12 +950,17 @@
         });
       }
 
-      async function saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, session) {
+      async function saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, session, options = {}) {
         if (typeof window === "undefined" || !window.indexedDB) {
           return;
         }
 
-        const id = getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId);
+        const role = normalizeHandshakeSessionRole(options.role);
+        const resolvedHandshakeId = normalizeHandshakeSessionId(role, options.handshakeId);
+        const id = getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId, {
+          role,
+          handshakeId: resolvedHandshakeId,
+        });
         const db = await openHandshakeSessionDatabase();
 
         return new Promise((resolve, reject) => {
@@ -953,6 +973,8 @@
             conversationId,
             localDeviceId,
             remoteDeviceId,
+            sessionRole: role,
+            sessionHandshakeId: resolvedHandshakeId,
             updatedAt: new Date().toISOString(),
           });
 
@@ -965,12 +987,12 @@
         });
       }
 
-      async function clearStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId) {
+      async function clearStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, options = {}) {
         if (typeof window === "undefined" || !window.indexedDB) {
           return;
         }
 
-        const id = getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId);
+        const id = getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId, options);
         const db = await openHandshakeSessionDatabase();
 
         return new Promise((resolve, reject) => {
@@ -1096,12 +1118,21 @@
           encodeHandshakePayloadForSignature(unsignedPayload)
         );
 
-        await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
-          stage: "init-sent",
-          handshakeId,
-          localAgreementPrivateJwk: agreementPrivateJwk,
-          remoteIdentityPublicJwk,
-        });
+        await saveStoredHandshakeSession(
+          conversationId,
+          localDeviceId,
+          remoteDeviceId,
+          {
+            stage: "init-sent",
+            handshakeId,
+            localAgreementPrivateJwk: agreementPrivateJwk,
+            remoteIdentityPublicJwk,
+          },
+          {
+            role: "initiator",
+            handshakeId,
+          }
+        );
 
         return {
           ...unsignedPayload,
@@ -1165,17 +1196,26 @@
         );
         const material = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "responder");
 
-        await saveStoredHandshakeSession(payload.conversationId, localDeviceId, payload.senderDeviceId, {
-          stage: "established",
-          handshakeId: payload.handshakeId,
-          localAgreementPrivateJwk,
-          remoteIdentityPublicJwk,
-          identity: {
-            fingerprint: payload.identity.fingerprint,
-            publicJwk: payload.identity.publicJwk,
+        await saveStoredHandshakeSession(
+          payload.conversationId,
+          localDeviceId,
+          payload.senderDeviceId,
+          {
+            stage: "established",
+            handshakeId: payload.handshakeId,
+            localAgreementPrivateJwk,
+            remoteIdentityPublicJwk,
+            identity: {
+              fingerprint: payload.identity.fingerprint,
+              publicJwk: payload.identity.publicJwk,
+            },
+            keys: material,
           },
-          keys: material,
-        });
+          {
+            role: "responder",
+            handshakeId: payload.handshakeId,
+          }
+        );
 
         const responseUnsignedPayload = {
           version: HANDSHAKE_PAYLOAD_VERSION,
@@ -1220,7 +1260,15 @@
           throw new Error("Unsupported handshake payload version.");
         }
 
-        const session = await readStoredHandshakeSession(responsePayload.conversationId, localDeviceId, responsePayload.senderDeviceId);
+        const session = await readStoredHandshakeSession(
+          responsePayload.conversationId,
+          localDeviceId,
+          responsePayload.senderDeviceId,
+          {
+            role: "initiator",
+            handshakeId: responsePayload.handshakeId,
+          }
+        );
 
         if (!session || typeof session.localAgreementPrivateJwk !== "object") {
           throw new Error("Missing pending handshake session state.");
@@ -1280,15 +1328,26 @@
         );
         const material = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "initiator");
 
-        await saveStoredHandshakeSession(responsePayload.conversationId, localDeviceId, responsePayload.senderDeviceId, {
+        const canonicalSession = {
           ...session,
           stage: "established",
+          handshakeId: responsePayload.handshakeId,
           identity: {
             fingerprint: responsePayload.identity.fingerprint,
             publicJwk: responsePayload.identity.publicJwk,
           },
           keys: material,
-        });
+        };
+
+        await saveStoredHandshakeSession(
+          responsePayload.conversationId,
+          localDeviceId,
+          responsePayload.senderDeviceId,
+          canonicalSession,
+          {
+            role: "canonical",
+          }
+        );
 
         return material;
       }
@@ -3290,6 +3349,29 @@
           const latestPeerFingerprint = await fetchLatestPeerDeviceFingerprint(normalizedRecipientUsername, remoteDeviceId);
           let existing = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
+          if ((!existing || existing.stage !== "established") && installationId) {
+            const initEventsForRecipient = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "init");
+            const latestLocalInitEvent = initEventsForRecipient
+              .filter((entry) => entry?.senderDeviceId === localDeviceId && typeof entry?.handshakeId === "string" && entry.handshakeId)
+              .sort((a, b) => Date.parse(b?.createdAt || "") - Date.parse(a?.createdAt || ""))[0];
+
+            if (latestLocalInitEvent?.handshakeId) {
+              const pendingInitiatorSession = await readStoredHandshakeSession(
+                conversationId,
+                localDeviceId,
+                remoteDeviceId,
+                {
+                  role: "initiator",
+                  handshakeId: latestLocalInitEvent.handshakeId,
+                }
+              );
+
+              if (pendingInitiatorSession?.stage === "awaiting-response" || pendingInitiatorSession?.stage === "init-sent") {
+                existing = pendingInitiatorSession;
+              }
+            }
+          }
+
           if (existing?.stage === "established" && existing?.keys?.sendKey && existing?.keys?.receiveKey) {
             const storedFingerprint = typeof existing?.identity?.fingerprint === "string" ? existing.identity.fingerprint : "";
 
@@ -3381,7 +3463,10 @@
             const elapsedMs = Number.isFinite(createdAtMs) ? Date.now() - createdAtMs : HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS + 1;
 
             if (elapsedMs > HANDSHAKE_RESPONSE_MAX_RETRY_WINDOW_MS) {
-              await clearStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+              await clearStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
+                role: "initiator",
+                handshakeId: pendingRecord.handshakeId,
+              });
               throw new Error("Handshake response did not arrive in time. Retry secure chat setup.");
             }
 
@@ -3414,13 +3499,22 @@
             }
 
             const waitDiagnostics = await collectHandshakeWaitDiagnostics(conversationId, installationId, remoteDeviceId);
-            await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
-              ...existing,
-              pendingHandshake: {
-                ...pendingRecord,
-                attemptCount: timeoutAttempt,
+            await saveStoredHandshakeSession(
+              conversationId,
+              localDeviceId,
+              remoteDeviceId,
+              {
+                ...existing,
+                pendingHandshake: {
+                  ...pendingRecord,
+                  attemptCount: timeoutAttempt,
+                },
               },
-            });
+              {
+                role: "initiator",
+                handshakeId: pendingRecord.handshakeId,
+              }
+            );
 
             throw buildHandshakePendingError("Still waiting on peer device handshake…", {
               handshakeId: pendingRecord.handshakeId,
@@ -3472,15 +3566,32 @@
               createdAt: attemptContext.createdAt,
               attemptCount: timeoutAttempt,
             };
-            const pendingSession = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+            const pendingSession = await readStoredHandshakeSession(
+              conversationId,
+              localDeviceId,
+              remoteDeviceId,
+              {
+                role: "initiator",
+                handshakeId: initPayload.handshakeId,
+              }
+            );
 
-            await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
-              ...(pendingSession && typeof pendingSession === "object" ? pendingSession : {}),
-              stage: "awaiting-response",
-              handshakeId: initPayload.handshakeId,
-              remoteIdentityPublicJwk: remotePublicJwk,
-              pendingHandshake: pendingRecord,
-            });
+            await saveStoredHandshakeSession(
+              conversationId,
+              localDeviceId,
+              remoteDeviceId,
+              {
+                ...(pendingSession && typeof pendingSession === "object" ? pendingSession : {}),
+                stage: "awaiting-response",
+                handshakeId: initPayload.handshakeId,
+                remoteIdentityPublicJwk: remotePublicJwk,
+                pendingHandshake: pendingRecord,
+              },
+              {
+                role: "initiator",
+                handshakeId: initPayload.handshakeId,
+              }
+            );
 
             const waitDiagnostics = await collectHandshakeWaitDiagnostics(conversationId, installationId, remoteDeviceId);
 
