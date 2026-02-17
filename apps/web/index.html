@@ -3105,6 +3105,8 @@
             const envelopes = Array.isArray(body.envelopes) ? body.envelopes : [];
             const nextMessages = [];
             let decryptFailed = false;
+            let decryptedEnvelopeCount = 0;
+            let decryptFailureCount = 0;
             const unknownInboundDeviceIds = new Set();
             const sessionBySenderDevice = new Map();
             const existingMessageIds = new Set(messages.map((item) => item.id));
@@ -3161,6 +3163,7 @@
               try {
                 const decrypted = await decryptConversationEnvelope(senderSession, envelope);
                 nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
+                decryptedEnvelopeCount += 1;
                 existingMessageIds.add(envelope.aad.messageId);
                 senderSession = {
                   ...senderSession,
@@ -3180,7 +3183,16 @@
                   continue;
                 }
 
+                decryptFailureCount += 1;
                 decryptFailed = true;
+
+                if (NODE_ENV !== "production") {
+                  console.debug("[inbound-sync] decrypt failed", {
+                    conversationId,
+                    messageId: envelope?.aad?.messageId || "",
+                  });
+                }
+
                 break;
               }
             }
@@ -3221,6 +3233,7 @@
                 try {
                   const decrypted = await decryptConversationEnvelope(senderSession, envelope);
                   nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
+                  decryptedEnvelopeCount += 1;
                   existingMessageIds.add(envelope.aad.messageId);
                   senderSession = {
                     ...senderSession,
@@ -3234,15 +3247,28 @@
                   };
                   sessionBySenderDevice.set(senderDeviceId, senderSession);
                 } catch {
+                  decryptFailureCount += 1;
+
+                  if (NODE_ENV !== "production") {
+                    console.debug("[inbound-sync] recovery decrypt failed", {
+                      conversationId,
+                      messageId: envelope?.aad?.messageId || "",
+                    });
+                  }
+
                   continue;
                 }
               }
 
-              if (typeof recoveryBody.nextCursor === "string") {
+              if ((decryptedEnvelopeCount > 0 || decryptFailureCount === 0) && typeof recoveryBody.nextCursor === "string") {
                 saveStoredConversationCursor(conversationId, localDeviceId, selectedRecipientDeviceId, recoveryBody.nextCursor);
               }
-            } else if (typeof body.nextCursor === "string") {
+            } else if ((decryptedEnvelopeCount > 0 || decryptFailureCount === 0) && typeof body.nextCursor === "string") {
               saveStoredConversationCursor(conversationId, localDeviceId, selectedRecipientDeviceId, body.nextCursor);
+            }
+
+            if (decryptFailureCount > 0 && decryptedEnvelopeCount === 0) {
+              setChatError("Unable to decrypt inbound messages; session may be stale.");
             }
 
             if (unknownInboundDeviceIds.size > 0) {
