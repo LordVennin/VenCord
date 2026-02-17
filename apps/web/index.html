@@ -3158,6 +3158,15 @@
               return false;
             }
 
+            if (NODE_ENV !== "production") {
+              console.debug("[handshake:init-seen]", {
+                conversationId,
+                handshakeId,
+                senderDeviceId,
+                localDeviceId,
+              });
+            }
+
             const response = await respondToHandshakePayload(initEvent.payload, localDeviceId, remotePublicJwk);
             await postConversationHandshakeEvent(conversationId, installationId, {
               recipientDeviceId: senderDeviceId,
@@ -3168,8 +3177,9 @@
             markHandshakeProcessed(conversationId, senderDeviceId, handshakeId);
 
             if (NODE_ENV !== "production") {
-              console.debug("[handshake:init-responder]", {
+              console.debug("[handshake:response-sent]", {
                 conversationId,
+                localDeviceId,
                 senderDeviceId,
                 handshakeId,
               });
@@ -3634,34 +3644,6 @@
               }
 
               try {
-                const initEvents = await listConversationHandshakeEvents(conversationId, installationId, senderDeviceId, "init");
-                const pendingInit = initEvents[initEvents.length - 1];
-
-                if (pendingInit?.payload) {
-                  const handled = await processPendingHandshakeInitEvent({
-                    conversationId,
-                    peerUsername: normalizedRecipientUsername,
-                    senderDeviceId,
-                    initEvent: pendingInit,
-                    installationId,
-                    localDeviceId,
-                  });
-
-                  if (handled) {
-                    senderSession = await readStoredHandshakeSession(conversationId, localDeviceId, senderDeviceId);
-
-                    if (senderSession?.stage === "established") {
-                      sessionBySenderDevice.set(senderDeviceId, senderSession);
-                      return senderSession;
-                    }
-                  }
-
-                  const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(remoteDevice.publicKey);
-                  await enqueueHandshakeInitForSender(senderDeviceId, remotePublicJwk);
-                  decryptWarningByDevice.set(senderDeviceId, `Queued handshake retry for ${senderDeviceId}; session not established yet.`);
-                  return null;
-                }
-
                 const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(remoteDevice.publicKey);
                 await enqueueHandshakeInitForSender(senderDeviceId, remotePublicJwk);
                 decryptWarningByDevice.set(senderDeviceId, `Queued handshake init for ${senderDeviceId}; waiting for response.`);
