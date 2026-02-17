@@ -1435,11 +1435,62 @@
         return error;
       }
 
-      async function findHandshakeResponseEvent(conversationId, installationId, remoteDeviceId, handshakeId) {
+      function findMatchingHandshakeResponseEvent(responseEvents, { handshakeId, remoteDeviceId, localDeviceId }) {
+        const normalizedEvents = Array.isArray(responseEvents)
+          ? responseEvents.map((entry) => (entry && typeof entry === "object" ? entry : null)).filter(Boolean)
+          : [];
+
+        let matchingEvent = null;
+
+        for (const entry of normalizedEvents) {
+          const payload = entry.payload && typeof entry.payload === "object" ? entry.payload : null;
+          const mismatchReasons = [];
+
+          if (entry.handshakeId !== handshakeId) {
+            mismatchReasons.push("handshakeId mismatch");
+          }
+
+          if (entry.stage !== "response") {
+            mismatchReasons.push("stage mismatch");
+          }
+
+          if (entry.senderDeviceId !== remoteDeviceId) {
+            mismatchReasons.push("senderDeviceId mismatch");
+          }
+
+          if (payload?.recipientDeviceId !== localDeviceId) {
+            mismatchReasons.push("payload.recipientDeviceId mismatch");
+          }
+
+          if (!payload) {
+            mismatchReasons.push("missing payload");
+          }
+
+          if (mismatchReasons.length > 0) {
+            console.warn("[secure-session:handshake-response-rejected]", {
+              handshakeId,
+              expectedRemoteDeviceId: remoteDeviceId,
+              expectedLocalDeviceId: localDeviceId,
+              mismatchReasons,
+              responseEvent: entry,
+            });
+            continue;
+          }
+
+          matchingEvent = entry;
+          break;
+        }
+
+        return matchingEvent;
+      }
+
+      async function findHandshakeResponseEvent(conversationId, installationId, localDeviceId, remoteDeviceId, handshakeId) {
         const responseEvents = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "response");
-        const matchingEvent = responseEvents
-          .map((entry) => (entry && typeof entry === "object" ? entry : null))
-          .find((entry) => entry && entry.handshakeId === handshakeId && entry.payload && typeof entry.payload === "object");
+        const matchingEvent = findMatchingHandshakeResponseEvent(responseEvents, {
+          handshakeId,
+          remoteDeviceId,
+          localDeviceId,
+        });
 
         return {
           matchingEvent,
@@ -1447,8 +1498,8 @@
         };
       }
 
-      async function findHandshakeResponseEventWithFallback(conversationId, installationId, remoteDeviceId, handshakeId) {
-        const targeted = await findHandshakeResponseEvent(conversationId, installationId, remoteDeviceId, handshakeId);
+      async function findHandshakeResponseEventWithFallback(conversationId, installationId, localDeviceId, remoteDeviceId, handshakeId) {
+        const targeted = await findHandshakeResponseEvent(conversationId, installationId, localDeviceId, remoteDeviceId, handshakeId);
 
         if (targeted.matchingEvent) {
           return {
@@ -1458,9 +1509,11 @@
         }
 
         const fallbackResponseEvents = await listConversationHandshakeEvents(conversationId, installationId, "", "response");
-        const fallbackMatch = fallbackResponseEvents
-          .map((entry) => (entry && typeof entry === "object" ? entry : null))
-          .find((entry) => entry && entry.handshakeId === handshakeId && entry.payload && typeof entry.payload === "object");
+        const fallbackMatch = findMatchingHandshakeResponseEvent(fallbackResponseEvents, {
+          handshakeId,
+          remoteDeviceId,
+          localDeviceId,
+        });
 
         return {
           matchingEvent: fallbackMatch,
@@ -1502,7 +1555,9 @@
 
       function formatHandshakeTimeoutMessage(baseMessage, diagnostics, fallbackRemoteDeviceId) {
         const reason = diagnostics.reason || "Response received but failed to apply";
-        const handshakeId = diagnostics.handshakeId || "unavailable";
+        const handshakeId = typeof diagnostics.handshakeId === "string" && diagnostics.handshakeId.trim()
+          ? diagnostics.handshakeId.trim()
+          : "missing-handshake-id";
         const remoteDeviceId = diagnostics.remoteDeviceId || fallbackRemoteDeviceId;
         const attempts = Number(diagnostics.timeoutAttempt || 0) + 1;
         return `${baseMessage} (${reason}; handshakeId: ${handshakeId}, remoteDeviceId: ${remoteDeviceId}, attempts: ${attempts})`;
@@ -3386,7 +3441,12 @@
           }
 
           const pollForResponseWithFallback = async (attemptContext, initialAttempt) => {
-            const handshakeId = attemptContext?.handshakeId || "";
+            const handshakeId = typeof attemptContext?.handshakeId === "string" ? attemptContext.handshakeId.trim() : "";
+
+            if (!handshakeId) {
+              throw new Error("Handshake failure: missing handshake correlation id.");
+            }
+
             const createdAt = attemptContext?.createdAt || "";
             let matched = null;
             let latestResponseEvents = [];
@@ -3410,8 +3470,8 @@
                 fallbackResponseEvents,
                 usedFallbackPoll,
               } = useFallbackPoll
-                ? await findHandshakeResponseEventWithFallback(conversationId, installationId, remoteDeviceId, handshakeId)
-                : await findHandshakeResponseEvent(conversationId, installationId, remoteDeviceId, handshakeId);
+                ? await findHandshakeResponseEventWithFallback(conversationId, installationId, localDeviceId, remoteDeviceId, handshakeId)
+                : await findHandshakeResponseEvent(conversationId, installationId, localDeviceId, remoteDeviceId, handshakeId);
 
               matched = matchingEvent;
               latestResponseEvents = Array.isArray(responseEvents) ? responseEvents : [];
@@ -3467,7 +3527,7 @@
                 role: "initiator",
                 handshakeId: pendingRecord.handshakeId,
               });
-              throw new Error("Handshake response did not arrive in time. Retry secure chat setup.");
+              throw new Error(`Handshake response did not arrive in time. Retry secure chat setup. (handshakeId: ${pendingRecord.handshakeId})`);
             }
 
             const pendingAttemptContext = {
