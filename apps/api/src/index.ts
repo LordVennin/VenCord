@@ -423,36 +423,66 @@ type HandshakeEventPostBody = {
   payload?: unknown;
 };
 
+type HandshakeStage = "init" | "response";
+
+type HandshakeProtocolPayload = {
+  version: string;
+  handshakeId: string;
+  conversationId: string;
+  senderDeviceId: string;
+  stage: HandshakeStage;
+  [key: string]: unknown;
+};
+
+function validateHandshakeProtocolPayload(payload: Record<string, unknown>, stage: HandshakeStage): HandshakeProtocolPayload {
+  const version = assertString(payload.version, "payload.version");
+  const handshakeId = assertString(payload.handshakeId, "payload.handshakeId");
+  const conversationId = assertString(payload.conversationId, "payload.conversationId");
+  const senderDeviceId = assertString(payload.senderDeviceId, "payload.senderDeviceId");
+  const payloadStage = assertString(payload.stage, "payload.stage");
+
+  if (payloadStage !== stage) {
+    throw new BadRequestError(`payload.stage must match event stage (${stage})`);
+  }
+
+  return {
+    ...payload,
+    version,
+    handshakeId,
+    conversationId,
+    senderDeviceId,
+    stage,
+  };
+}
+
 function validateHandshakeEventPayload(body: unknown): {
   recipientDeviceId: string;
   handshakeId: string;
-  stage: string;
-  payload: Record<string, unknown>;
+  stage: HandshakeStage;
+  payload: HandshakeProtocolPayload;
 } {
   const raw = assertObject(body, "body") as HandshakeEventPostBody;
   const payload = assertObject(raw.payload, "payload");
-  const stage = assertString(raw.stage, "stage");
+  const rawStage = assertString(raw.stage, "stage");
 
-  if (stage === "response" && (typeof raw.handshakeId !== "string" || !raw.handshakeId.trim())) {
-    throw new BadRequestError("stage=response requires handshakeId to be a non-empty string");
+  if (rawStage !== "init" && rawStage !== "response") {
+    throw new BadRequestError("stage must be either init or response");
   }
+
+  const stage: HandshakeStage = rawStage;
 
   const handshakeId = assertString(raw.handshakeId, "handshakeId");
-  const payloadHandshakeId = typeof payload.handshakeId === "string" ? payload.handshakeId.trim() : "";
+  const protocolPayload = validateHandshakeProtocolPayload(payload, stage);
 
-  if (!payloadHandshakeId) {
-    throw new BadRequestError("payload.handshakeId must be a non-empty string");
-  }
-
-  if (payloadHandshakeId !== handshakeId) {
-    throw new BadRequestError(`handshakeId mismatch between event (${handshakeId}) and payload (${payloadHandshakeId})`);
+  if (protocolPayload.handshakeId !== handshakeId) {
+    throw new BadRequestError(`handshakeId mismatch between event (${handshakeId}) and payload (${protocolPayload.handshakeId})`);
   }
 
   return {
     recipientDeviceId: assertString(raw.recipientDeviceId, "recipientDeviceId"),
     handshakeId,
     stage,
-    payload,
+    payload: protocolPayload,
   };
 }
 
@@ -1130,6 +1160,14 @@ const server = createServer(async (req, res) => {
 
         if (recipientDeviceId === deviceContext.deviceId) {
           throw new BadRequestError("recipientDeviceId must not match sender device");
+        }
+
+        if (payload.conversationId !== conversationId) {
+          throw new BadRequestError(`payload.conversationId must match request conversation id (${conversationId})`);
+        }
+
+        if (payload.senderDeviceId !== deviceContext.deviceId) {
+          throw new BadRequestError(`payload.senderDeviceId must match authenticated sender device (${deviceContext.deviceId})`);
         }
 
         const recipientDevice = deviceRepository.findActiveById(recipientDeviceId);
