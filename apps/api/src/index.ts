@@ -1,0 +1,1488 @@
+import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+
+import { createSessionToken, requireAuth } from "./auth.ts";
+import { createDatabase } from "./db.ts";
+import { DeviceInputValidationError, DeviceRepository } from "./models/device.ts";
+import { DeviceKeyRepository } from "./models/deviceKey.ts";
+import type { MessageEnvelope, RatchetMetadata } from "./models/messageEnvelope.ts";
+import { MessageEnvelopeValidationError } from "./models/messageEnvelope.ts";
+import { RatchetSessionRepository } from "./models/ratchetSession.ts";
+import { DuplicateUsernameError, UserInputValidationError, UserRepository } from "./models/user.ts";
+
+const rawHost = (process.env.API_HOST ?? process.env.HOST ?? "0.0.0.0").trim();
+const host = rawHost || "0.0.0.0";
+const port = Number((process.env.API_PORT ?? process.env.PORT ?? "3001").trim());
+const db = createDatabase();
+const userRepository = new UserRepository(db);
+const deviceRepository = new DeviceRepository(db);
+const deviceKeyRepository = new DeviceKeyRepository(db);
+const ratchetSessionRepository = new RatchetSessionRepository(db);
+
+const PASSWORD_HASHING_ALGORITHM = "scrypt";
+const SALT_BYTES = 16;
+const KEY_BYTES = 64;
+
+class PasswordHashingError extends Error {
+  constructor() {
+    super("failed to hash password");
+    this.name = "PasswordHashingError";
+  }
+}
+
+class BadRequestError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BadRequestError";
+  }
+}
+
+type ValidationErrorDetail = {
+  field: string;
+  message: string;
+};
+
+type RegisterRequestBody = {
+  username?: unknown;
+  displayName?: unknown;
+  password?: unknown;
+};
+
+type LoginRequestBody = {
+  username?: unknown;
+  password?: unknown;
+  installationId?: unknown;
+};
+
+type DeviceRegisterRequestBody = {
+  deviceName?: unknown;
+  installationId?: unknown;
+};
+
+type DeviceRenameRequestBody = {
+  deviceName?: unknown;
+};
+
+type DeviceKeyRequestBody = {
+  publicKey?: unknown;
+  algorithm?: unknown;
+  fingerprint?: unknown;
+};
+
+type RequestAuditFields = {
+  userId: string;
+  deviceId: string | null;
+  installationId: string | null;
+  ip: string | null;
+  userAgent: string | null;
+};
+
+type RouteOutcome = "success" | "invalid_input" | "invalid_credentials" | "device_context_mismatch" | "internal_error";
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+function hashPassword(password: string): string {
+  try {
+    const salt = randomBytes(SALT_BYTES).toString("hex");
+    const derivedKey = scryptSync(password, salt, KEY_BYTES).toString("hex");
+
+    return `${PASSWORD_HASHING_ALGORITHM}$${salt}$${derivedKey}`;
+  } catch (error) {
+    console.error("Password hashing failed", {
+      algorithm: PASSWORD_HASHING_ALGORITHM,
+      message: error instanceof Error ? error.message : String(error),
+      error,
+    });
+    throw new PasswordHashingError();
+  }
+}
+
+function verifyPassword(password: string, passwordHash: string): boolean {
+  try {
+    const [algorithm, salt, expectedHex] = passwordHash.split("$");
+
+    if (algorithm !== PASSWORD_HASHING_ALGORITHM || !salt || !expectedHex) {
+      return false;
+    }
+
+    const expected = Buffer.from(expectedHex, "hex");
+    const computed = scryptSync(password, salt, expected.length);
+
+    if (expected.length !== computed.length) {
+      return false;
+    }
+
+    return timingSafeEqual(expected, computed);
+  } catch {
+    return false;
+  }
+}
+
+async function parseJsonBody(req: IncomingMessage): Promise<unknown> {
+  let rawBody = "";
+
+  for await (const chunk of req) {
+    rawBody += chunk;
+
+    if (rawBody.length > 1_000_000) {
+      throw new BadRequestError("request body too large");
+    }
+  }
+
+  if (!rawBody) {
+    throw new BadRequestError("request body must not be empty");
+  }
+
+  try {
+    return JSON.parse(rawBody);
+  } catch {
+    throw new BadRequestError("request body must be valid JSON");
+  }
+}
+
+function validateRegisterPayload(body: unknown): { username: string; displayName: string; password: string } {
+  if (!body || typeof body !== "object") {
+    throw new BadRequestError("request body must be an object");
+  }
+
+  const { username, displayName, password } = body as RegisterRequestBody;
+
+  if (typeof username !== "string" || !username.trim()) {
+    throw new BadRequestError("username is required and must be a non-empty string");
+  }
+
+  if (typeof displayName !== "string" || !displayName.trim()) {
+    throw new BadRequestError("displayName is required and must be a non-empty string");
+  }
+
+  if (typeof password !== "string" || password.length < 8) {
+    throw new BadRequestError("password is required and must be at least 8 characters");
+  }
+
+  return { username, displayName, password };
+}
+
+function validateLoginPayload(body: unknown): { username: string; password: string; installationId: string | null } {
+  if (!body || typeof body !== "object") {
+    throw new Error("request body must be an object");
+  }
+
+  const { username, password, installationId } = body as LoginRequestBody;
+
+  if (typeof username !== "string" || !username.trim()) {
+    throw new Error("username is required and must be a non-empty string");
+  }
+
+  if (typeof password !== "string" || !password) {
+    throw new Error("password is required and must be a non-empty string");
+  }
+
+  if (installationId !== undefined && (typeof installationId !== "string" || !installationId.trim())) {
+    throw new Error("installationId must be a non-empty string when provided");
+  }
+
+  return { username, password, installationId: typeof installationId === "string" ? installationId.trim() : null };
+}
+
+function getRequestIp(req: IncomingMessage): string | null {
+  const forwardedFor = req.headers["x-forwarded-for"];
+
+  if (typeof forwardedFor === "string") {
+    const forwardedIp = forwardedFor.split(",")[0]?.trim();
+    if (forwardedIp) {
+      return forwardedIp;
+    }
+  }
+
+  if (Array.isArray(forwardedFor)) {
+    const forwardedIp = forwardedFor[0]?.split(",")[0]?.trim();
+    if (forwardedIp) {
+      return forwardedIp;
+    }
+  }
+
+  return req.socket.remoteAddress ?? null;
+}
+
+function extractAuditFields(req: IncomingMessage, context: { userId: string; installationId: string | null; deviceId: string | null }): RequestAuditFields {
+  const userAgentHeader = req.headers["user-agent"];
+
+  return {
+    userId: context.userId,
+    deviceId: context.deviceId,
+    installationId: context.installationId,
+    ip: getRequestIp(req),
+    userAgent: typeof userAgentHeader === "string" ? userAgentHeader : Array.isArray(userAgentHeader) ? userAgentHeader[0] ?? null : null,
+  };
+}
+
+function getDeviceIdFromHeader(req: IncomingMessage): string | null {
+  const deviceIdHeader = req.headers["x-device-id"];
+  const deviceId = typeof deviceIdHeader === "string" ? deviceIdHeader.trim() : Array.isArray(deviceIdHeader) ? (deviceIdHeader[0] ?? "").trim() : "";
+
+  return deviceId || null;
+}
+
+function logRouteEvent(
+  route: "/auth/login" | "/devices/register" | "/devices/mine" | "/devices/:id" | "/devices/:id/revoke",
+  outcome: RouteOutcome,
+  req: IncomingMessage,
+  context: { userId: string; installationId: string | null; deviceId: string | null },
+): void {
+  console.info("Route audit", {
+    route,
+    outcome,
+    ...extractAuditFields(req, context),
+  });
+}
+
+function resolveDeviceContext(req: IncomingMessage, sessionUserId: string, installationId: string): { deviceId: string } | { error: { status: number; code: string; message: string } } {
+  const deviceId = getDeviceIdFromHeader(req);
+
+  if (!deviceId) {
+    return {
+      error: {
+        status: 400,
+        code: "DEVICE_ID_REQUIRED",
+        message: "x-device-id header is required for device-scoped endpoints",
+      },
+    };
+  }
+
+  const device = deviceRepository.findActiveByIdAndUserId(deviceId, sessionUserId);
+
+  if (!device) {
+    return {
+      error: {
+        status: 409,
+        code: "DEVICE_CONTEXT_MISMATCH",
+        message: "Provided deviceId does not match the authenticated user/device installation context",
+      },
+    };
+  }
+
+  if (device.installationId !== installationId) {
+    return {
+      error: {
+        status: 409,
+        code: "DEVICE_CONTEXT_MISMATCH",
+        message: "Provided deviceId does not match the authenticated user/device installation context",
+      },
+    };
+  }
+
+  return { deviceId: device.id };
+}
+
+function sendValidationError(res: ServerResponse, details: ValidationErrorDetail[], defaultMessage = "Validation failed"): void {
+  sendJson(res, 400, {
+    code: "VALIDATION_ERROR",
+    message: defaultMessage,
+    errors: details,
+  });
+}
+
+function validateDeviceRegisterPayload(body: unknown): { deviceName: string; installationId: string } {
+  if (!body || typeof body !== "object") {
+    throw new DeviceInputValidationError("body", "request body must be an object");
+  }
+
+  const { deviceName, installationId } = body as DeviceRegisterRequestBody;
+
+  if (typeof deviceName !== "string") {
+    throw new DeviceInputValidationError("deviceName", "deviceName is required and must be a string");
+  }
+
+  if (typeof installationId !== "string" || !installationId.trim()) {
+    throw new DeviceInputValidationError("installationId", "installationId is required and must be a non-empty string");
+  }
+
+  return { deviceName, installationId: installationId.trim() };
+}
+
+function validateDeviceRenamePayload(body: unknown): { deviceName: string } {
+  if (!body || typeof body !== "object") {
+    throw new DeviceInputValidationError("body", "request body must be an object");
+  }
+
+  const { deviceName } = body as DeviceRenameRequestBody;
+
+  if (typeof deviceName !== "string") {
+    throw new DeviceInputValidationError("deviceName", "deviceName is required and must be a string");
+  }
+
+  return { deviceName };
+}
+
+function validateDeviceKeyPayload(body: unknown): {
+  publicKey: string;
+  algorithm: Record<string, unknown>;
+  fingerprint: string;
+} {
+  if (!body || typeof body !== "object") {
+    throw new DeviceInputValidationError("body", "request body must be an object");
+  }
+
+  const { publicKey, algorithm, fingerprint } = body as DeviceKeyRequestBody;
+
+  if (typeof publicKey !== "string" || !publicKey.trim()) {
+    throw new DeviceInputValidationError("publicKey", "publicKey is required and must be a non-empty string");
+  }
+
+  if (!algorithm || typeof algorithm !== "object" || Array.isArray(algorithm)) {
+    throw new DeviceInputValidationError("algorithm", "algorithm is required and must be an object");
+  }
+
+  if (typeof fingerprint !== "string" || !fingerprint.trim()) {
+    throw new DeviceInputValidationError("fingerprint", "fingerprint is required and must be a non-empty string");
+  }
+
+  return {
+    publicKey: publicKey.trim(),
+    algorithm: algorithm as Record<string, unknown>,
+    fingerprint: fingerprint.trim(),
+  };
+}
+
+
+
+
+
+type HandshakeEventPostBody = {
+  recipientDeviceId?: unknown;
+  handshakeId?: unknown;
+  stage?: unknown;
+  payload?: unknown;
+};
+
+function validateHandshakeEventPayload(body: unknown): {
+  recipientDeviceId: string;
+  handshakeId: string;
+  stage: string;
+  payload: Record<string, unknown>;
+} {
+  const raw = assertObject(body, "body") as HandshakeEventPostBody;
+  const payload = assertObject(raw.payload, "payload");
+
+  return {
+    recipientDeviceId: assertString(raw.recipientDeviceId, "recipientDeviceId"),
+    handshakeId: assertString(raw.handshakeId, "handshakeId"),
+    stage: assertString(raw.stage, "stage"),
+    payload,
+  };
+}
+
+type ConversationMessagePostBody = {
+  receiverDeviceId?: unknown;
+  envelope?: unknown;
+  plaintext?: unknown;
+  message?: unknown;
+  text?: unknown;
+};
+
+function assertSafeInteger(value: unknown, field: string, min = 0): number {
+  if (!Number.isSafeInteger(value) || (value as number) < min) {
+    throw new BadRequestError(`${field} must be a ${min > 0 ? `positive` : `non-negative`} integer`);
+  }
+
+  return value as number;
+}
+
+function assertObject(value: unknown, field: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new BadRequestError(`${field} must be an object`);
+  }
+
+  return value as Record<string, unknown>;
+}
+
+function assertString(value: unknown, field: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new BadRequestError(`${field} must be a non-empty string`);
+  }
+
+  return value.trim();
+}
+
+function validateEncryptedEnvelopePayload(body: unknown): {
+  receiverDeviceId: string;
+  envelope: MessageEnvelope;
+  messageId: string;
+  timestampBucket: string;
+  ratchet: RatchetMetadata;
+} {
+  const payload = assertObject(body, "body") as ConversationMessagePostBody;
+
+  if (payload.plaintext !== undefined || payload.message !== undefined || payload.text !== undefined) {
+    throw new BadRequestError("plaintext fields are not allowed for encrypted message envelopes");
+  }
+
+  const receiverDeviceId = assertString(payload.receiverDeviceId, "receiverDeviceId");
+  const envelopeObj = assertObject(payload.envelope, "envelope");
+
+  const aad = assertObject(envelopeObj.aad, "envelope.aad");
+  const ratchetObj = assertObject(envelopeObj.ratchet, "envelope.ratchet");
+
+  const messageId = assertString(aad.messageId, "envelope.aad.messageId");
+  const timestampBucket = assertString(aad.timestampBucket, "envelope.aad.timestampBucket");
+
+  const envelope = {
+    envelopeVersion: assertString(envelopeObj.envelopeVersion, "envelope.envelopeVersion"),
+    algorithmVersion: assertString(envelopeObj.algorithmVersion, "envelope.algorithmVersion"),
+    senderDeviceId: assertString(envelopeObj.senderDeviceId, "envelope.senderDeviceId"),
+    keySessionRef: assertString(envelopeObj.keySessionRef, "envelope.keySessionRef"),
+    nonce: assertString(envelopeObj.nonce, "envelope.nonce"),
+    ciphertext: assertString(envelopeObj.ciphertext, "envelope.ciphertext"),
+    authTag: assertString(envelopeObj.authTag, "envelope.authTag"),
+    aad: {
+      conversationId: assertString(aad.conversationId, "envelope.aad.conversationId"),
+      senderId: assertString(aad.senderId, "envelope.aad.senderId"),
+      messageId,
+      timestampBucket,
+    },
+    ratchet: {
+      messageCounter: assertSafeInteger(ratchetObj.messageCounter, "envelope.ratchet.messageCounter", 1),
+      receiveCounterHint: assertSafeInteger(ratchetObj.receiveCounterHint, "envelope.ratchet.receiveCounterHint", 0),
+      keyEpoch: assertSafeInteger(ratchetObj.keyEpoch, "envelope.ratchet.keyEpoch", 0),
+    },
+  } as MessageEnvelope;
+
+  return {
+    receiverDeviceId,
+    envelope,
+    messageId,
+    timestampBucket,
+    ratchet: envelope.ratchet as RatchetMetadata,
+  };
+}
+
+function serializeEnvelopeRecord(record: {
+  id: string;
+  conversationId: string;
+  messageId: string;
+  senderDeviceId: string;
+  receiverDeviceId: string;
+  keySessionRef: string;
+  keyEpoch: number;
+  messageCounter: number;
+  receiveCounterHint: number;
+  envelopeVersion: string;
+  algorithmVersion: string;
+  nonce: string;
+  ciphertext: string;
+  authTag: string;
+  aadJson: string;
+  ratchetJson: string | null;
+  createdAt: string;
+}): Record<string, unknown> {
+  return {
+    id: record.id,
+    conversationId: record.conversationId,
+    messageId: record.messageId,
+    senderDeviceId: record.senderDeviceId,
+    receiverDeviceId: record.receiverDeviceId,
+    keySessionRef: record.keySessionRef,
+    keyEpoch: record.keyEpoch,
+    messageCounter: record.messageCounter,
+    receiveCounterHint: record.receiveCounterHint,
+    createdAt: record.createdAt,
+    envelope: {
+      envelopeVersion: record.envelopeVersion,
+      algorithmVersion: record.algorithmVersion,
+      senderDeviceId: record.senderDeviceId,
+      keySessionRef: record.keySessionRef,
+      nonce: record.nonce,
+      ciphertext: record.ciphertext,
+      authTag: record.authTag,
+      aad: JSON.parse(record.aadJson),
+      ratchet: record.ratchetJson ? JSON.parse(record.ratchetJson) : null,
+    },
+  };
+}
+
+function serializeDevice(device: {
+  id: string;
+  userId: string;
+  installationId: string;
+  deviceName: string;
+  createdAt: Date;
+  lastSeenAt: Date;
+  revokedAt?: Date;
+}): {
+  deviceId: string;
+  installationId: string;
+  deviceName: string;
+  createdAt: string;
+  lastSeenAt: string;
+  revokedAt: string | null;
+  keyStatus: {
+    present: boolean;
+    algorithm: Record<string, unknown> | null;
+    fingerprint: string | null;
+    updatedAt: string | null;
+  };
+} {
+  const key = deviceKeyRepository.findByDeviceIdAndUserId(device.id, device.userId);
+
+  return {
+    deviceId: device.id,
+    installationId: device.installationId,
+    deviceName: device.deviceName,
+    createdAt: device.createdAt.toISOString(),
+    lastSeenAt: device.lastSeenAt.toISOString(),
+    revokedAt: device.revokedAt ? device.revokedAt.toISOString() : null,
+    keyStatus: key
+      ? {
+          present: true,
+          algorithm: key.algorithm,
+          fingerprint: key.fingerprint,
+          updatedAt: key.updatedAt.toISOString(),
+        }
+      : {
+          present: false,
+          algorithm: null,
+          fingerprint: null,
+          updatedAt: null,
+        },
+  };
+}
+
+
+const server = createServer(async (req, res) => {
+  const requestUrl = new URL(req.url ?? "/", `http://localhost:${port}`);
+
+  if (req.method === "GET" && requestUrl.pathname === "/health") {
+    sendJson(res, 200, { status: "ok" });
+    return;
+  }
+
+  if (req.method === "POST" && requestUrl.pathname === "/auth/register") {
+    try {
+      const body = await parseJsonBody(req);
+      const { username, displayName, password } = validateRegisterPayload(body);
+      const passwordHash = hashPassword(password);
+
+      const createdUser = userRepository.create({
+        id: randomUUID(),
+        username,
+        displayName,
+        passwordHash,
+      });
+
+      console.info("User registered", {
+        userId: createdUser.id,
+        username: createdUser.username,
+        passwordHashLength: createdUser.passwordHash.length,
+      });
+
+      sendJson(res, 201, { id: createdUser.id, username: createdUser.username });
+      return;
+    } catch (error) {
+      if (error instanceof DuplicateUsernameError) {
+        sendJson(res, 409, { code: "USERNAME_TAKEN", message: "Username is already taken." });
+        return;
+      }
+
+      if (error instanceof BadRequestError || error instanceof UserInputValidationError) {
+        sendJson(res, 400, { code: "VALIDATION_ERROR", message: error.message });
+        return;
+      }
+
+      if (error instanceof PasswordHashingError) {
+        console.error("Password hashing failed during registration", error);
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+        return;
+      }
+
+      console.error("Unexpected error during registration", error);
+
+      sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+      return;
+    }
+  }
+
+  if (req.method === "POST" && requestUrl.pathname === "/auth/login") {
+    try {
+      const body = await parseJsonBody(req);
+      const { username, password, installationId } = validateLoginPayload(body);
+      const user = userRepository.getByUsername(username);
+
+      if (!user) {
+        logRouteEvent("/auth/login", "invalid_credentials", req, {
+          userId: "unknown",
+          deviceId: null,
+          installationId,
+        });
+        sendJson(res, 401, { error: "INVALID_CREDENTIALS" });
+        return;
+      }
+
+      const passwordIsValid = verifyPassword(password, user.passwordHash);
+
+      if (!passwordIsValid) {
+        logRouteEvent("/auth/login", "invalid_credentials", req, {
+          userId: user.id,
+          deviceId: null,
+          installationId,
+        });
+        sendJson(res, 401, { error: "INVALID_CREDENTIALS" });
+        return;
+      }
+
+      logRouteEvent("/auth/login", "success", req, {
+        userId: user.id,
+        deviceId: null,
+        installationId,
+      });
+
+      const { accessToken, expiresIn } = createSessionToken(user);
+
+      sendJson(res, 200, {
+        tokenType: "Bearer",
+        accessToken,
+        expiresIn,
+        user: {
+          id: user.id,
+          username: user.username,
+          displayName: user.displayName,
+        },
+      });
+      return;
+    } catch (error) {
+      if (error instanceof Error) {
+        logRouteEvent("/auth/login", "invalid_input", req, {
+          userId: "unknown",
+          deviceId: null,
+          installationId: null,
+        });
+        sendJson(res, 400, { error: "invalid_input", message: error.message });
+        return;
+      }
+
+      logRouteEvent("/auth/login", "internal_error", req, {
+        userId: "unknown",
+        deviceId: null,
+        installationId: null,
+      });
+
+      sendJson(res, 500, { error: "internal_error", message: "internal server error" });
+      return;
+    }
+  }
+
+
+  if (req.method === "GET" && requestUrl.pathname === "/me") {
+    const session = requireAuth(req, res);
+
+    if (!session) {
+      return;
+    }
+
+    const user = userRepository.getById(session.userId);
+
+    if (!user) {
+      sendJson(res, 404, { error: "USER_NOT_FOUND" });
+      return;
+    }
+
+    sendJson(res, 200, {
+      id: user.id,
+      username: user.username,
+      displayName: user.displayName,
+    });
+    return;
+  }
+
+  if (req.method === "POST" && requestUrl.pathname === "/devices/register") {
+    const session = requireAuth(req, res);
+
+    if (!session) {
+      return;
+    }
+
+    try {
+      const body = await parseJsonBody(req);
+      const { deviceName, installationId } = validateDeviceRegisterPayload(body);
+
+      const registrationResult = deviceRepository.createOrReturnActive({
+        id: randomUUID(),
+        userId: session.userId,
+        installationId,
+        deviceName,
+      });
+
+      const statusCode = registrationResult.created ? 201 : 200;
+      const device = registrationResult.device;
+
+      logRouteEvent("/devices/register", "success", req, {
+        userId: session.userId,
+        deviceId: device.id,
+        installationId: device.installationId,
+      });
+
+      sendJson(res, statusCode, {
+        ...serializeDevice(device),
+        registered: true,
+        isCurrentDevice: true,
+        matchesInstallationId: true,
+        created: registrationResult.created,
+      });
+      return;
+    } catch (error) {
+      if (error instanceof DeviceInputValidationError) {
+        logRouteEvent("/devices/register", "invalid_input", req, {
+          userId: session.userId,
+          deviceId: null,
+          installationId: null,
+        });
+        sendValidationError(res, [{ field: error.field, message: error.message }]);
+        return;
+      }
+
+      if (error instanceof BadRequestError) {
+        logRouteEvent("/devices/register", "invalid_input", req, {
+          userId: session.userId,
+          deviceId: null,
+          installationId: null,
+        });
+        sendValidationError(res, [{ field: "body", message: error.message }]);
+        return;
+      }
+
+      console.error("Unexpected error during device registration", error);
+      logRouteEvent("/devices/register", "internal_error", req, {
+        userId: session.userId,
+        deviceId: null,
+        installationId: null,
+      });
+      sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+      return;
+    }
+  }
+
+
+  if (req.method === "POST") {
+    const deviceKeysMatch = requestUrl.pathname.match(/^\/devices\/([^/]+)\/keys$/);
+
+    if (deviceKeysMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const device = deviceRepository.findActiveByIdAndUserId(deviceKeysMatch[1] ?? "", session.userId);
+
+      if (!device) {
+        sendJson(res, 404, { code: "DEVICE_NOT_FOUND", message: "Device not found." });
+        return;
+      }
+
+      try {
+        const body = await parseJsonBody(req);
+        const payload = validateDeviceKeyPayload(body);
+        const result = deviceKeyRepository.upsert({
+          deviceId: device.id,
+          userId: session.userId,
+          publicKey: payload.publicKey,
+          algorithm: payload.algorithm,
+          fingerprint: payload.fingerprint,
+        });
+
+        sendJson(res, result.created ? 201 : 200, {
+          deviceId: device.id,
+          keyStatus: {
+            present: true,
+            algorithm: result.key.algorithm,
+            fingerprint: result.key.fingerprint,
+            updatedAt: result.key.updatedAt.toISOString(),
+          },
+          created: result.created,
+        });
+        return;
+      } catch (error) {
+        if (error instanceof DeviceInputValidationError) {
+          sendValidationError(res, [{ field: error.field, message: error.message }]);
+          return;
+        }
+
+        if (error instanceof BadRequestError) {
+          sendValidationError(res, [{ field: "body", message: error.message }]);
+          return;
+        }
+
+        console.error("Unexpected error during device key upsert", error);
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+        return;
+      }
+    }
+  }
+
+
+  if (req.method === "GET") {
+    const userDeviceKeysMatch = requestUrl.pathname.match(/^\/users\/([^/]+)\/devices\/keys$/);
+
+    if (userDeviceKeysMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const username = decodeURIComponent(userDeviceKeysMatch[1] ?? "").trim();
+
+      if (!username) {
+        sendValidationError(res, [{ field: "username", message: "username path param is required" }]);
+        return;
+      }
+
+      const user = userRepository.getByUsername(username);
+
+      if (!user) {
+        sendJson(res, 404, { code: "USER_NOT_FOUND", message: "User not found." });
+        return;
+      }
+
+      const activeDevices = deviceRepository.listActiveByUserId(user.id);
+      const publicKeys = deviceKeyRepository
+        .listPublicByDeviceIdsAndUserId(
+          activeDevices.map((device) => device.id),
+          user.id,
+        )
+        .map((key) => ({
+          deviceId: key.deviceId,
+          publicKey: key.publicKey,
+          algorithm: key.algorithm,
+          fingerprint: key.fingerprint,
+          updatedAt: key.updatedAt.toISOString(),
+        }));
+
+      sendJson(res, 200, {
+        username: user.username,
+        keys: publicKeys,
+        count: publicKeys.length,
+      });
+      return;
+    }
+  }
+
+  if (req.method === "GET" && requestUrl.pathname === "/devices/current") {
+    const session = requireAuth(req, res);
+
+    if (!session) {
+      return;
+    }
+
+    const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+    if (!installationId) {
+      sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+      return;
+    }
+
+    const device = deviceRepository.findActiveByUserIdAndInstallationId(session.userId, installationId);
+
+    sendJson(res, 200, {
+      registered: Boolean(device),
+      isCurrentDevice: Boolean(device),
+      matchesInstallationId: Boolean(device),
+      device: device
+        ? {
+            ...serializeDevice(device),
+          }
+        : null,
+      deviceId: device?.id ?? null,
+    });
+    return;
+  }
+
+  if (req.method === "GET" && requestUrl.pathname === "/devices/mine") {
+    const session = requireAuth(req, res);
+
+    if (!session) {
+      return;
+    }
+
+    const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+    if (!installationId) {
+      sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+      return;
+    }
+
+    const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+    if ("error" in deviceContext) {
+      logRouteEvent("/devices/mine", "device_context_mismatch", req, {
+        userId: session.userId,
+        deviceId: getDeviceIdFromHeader(req),
+        installationId,
+      });
+      sendJson(res, deviceContext.error.status, {
+        code: deviceContext.error.code,
+        message: deviceContext.error.message,
+      });
+      return;
+    }
+
+    const activeDevices = deviceRepository.listActiveByUserId(session.userId);
+
+    const deviceKeysById = deviceKeyRepository.listByDeviceIdsAndUserId(activeDevices.map((device) => device.id), session.userId);
+
+    const devices = activeDevices.map((device) => {
+      const key = deviceKeysById.get(device.id);
+
+      return {
+        deviceId: device.id,
+        deviceName: device.deviceName,
+        createdAt: device.createdAt.toISOString(),
+        lastSeenAt: device.lastSeenAt.toISOString(),
+        isCurrentDevice: device.id === deviceContext.deviceId,
+        keyStatus: key
+          ? {
+              present: true,
+              algorithm: key.algorithm,
+              fingerprint: key.fingerprint,
+              updatedAt: key.updatedAt.toISOString(),
+            }
+          : {
+              present: false,
+              algorithm: null,
+              fingerprint: null,
+              updatedAt: null,
+            },
+      };
+    });
+
+    sendJson(res, 200, {
+      devices,
+      count: devices.length,
+      empty: devices.length === 0,
+      message: devices.length === 0 ? "No active devices found for this user." : undefined,
+    });
+    return;
+  }
+
+  if (req.method === "POST") {
+    const conversationHandshakeMatch = requestUrl.pathname.match(/^\/conversations\/([^/]+)\/handshake$/);
+
+    if (conversationHandshakeMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+      if ("error" in deviceContext) {
+        sendJson(res, deviceContext.error.status, {
+          code: deviceContext.error.code,
+          message: deviceContext.error.message,
+        });
+        return;
+      }
+
+      try {
+        const body = await parseJsonBody(req);
+        const { recipientDeviceId, handshakeId, stage, payload } = validateHandshakeEventPayload(body);
+        const conversationId = decodeURIComponent(conversationHandshakeMatch[1] ?? "").trim();
+
+        if (!conversationId) {
+          throw new BadRequestError("conversation id is required");
+        }
+
+        if (recipientDeviceId === deviceContext.deviceId) {
+          throw new BadRequestError("recipientDeviceId must not match sender device");
+        }
+
+        const recipientDevice = deviceRepository.findActiveById(recipientDeviceId);
+
+        if (!recipientDevice) {
+          sendJson(res, 404, { code: "RECEIVER_DEVICE_NOT_FOUND", message: "Receiver device not found." });
+          return;
+        }
+
+        const createdAt = new Date().toISOString();
+        db.prepare(
+          `
+            INSERT INTO handshake_events (
+              id,
+              conversation_id,
+              sender_device_id,
+              recipient_device_id,
+              handshake_id,
+              stage,
+              payload_json,
+              created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+        ).run(randomUUID(), conversationId, deviceContext.deviceId, recipientDeviceId, handshakeId, stage, JSON.stringify(payload), createdAt);
+
+        sendJson(res, 201, {
+          ack: "stored",
+          conversationId,
+          senderDeviceId: deviceContext.deviceId,
+          recipientDeviceId,
+          handshakeId,
+          stage,
+          createdAt,
+        });
+        return;
+      } catch (error) {
+        if (error instanceof BadRequestError) {
+          sendValidationError(res, [{ field: "body", message: error.message }]);
+          return;
+        }
+
+        console.error("Unexpected error storing handshake event", error);
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+        return;
+      }
+    }
+
+    const conversationMessageMatch = requestUrl.pathname.match(/^\/conversations\/([^/]+)\/messages$/);
+
+    if (conversationMessageMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+      if ("error" in deviceContext) {
+        sendJson(res, deviceContext.error.status, {
+          code: deviceContext.error.code,
+          message: deviceContext.error.message,
+        });
+        return;
+      }
+
+      try {
+        const body = await parseJsonBody(req);
+        const { receiverDeviceId, envelope, messageId, timestampBucket, ratchet } = validateEncryptedEnvelopePayload(body);
+        const conversationId = decodeURIComponent(conversationMessageMatch[1] ?? "").trim();
+
+        if (!conversationId) {
+          throw new BadRequestError("conversation id is required");
+        }
+
+        if (receiverDeviceId === deviceContext.deviceId) {
+          throw new BadRequestError("receiverDeviceId must not match sender device");
+        }
+
+        const receiverDevice = deviceRepository.findActiveById(receiverDeviceId);
+
+        if (!receiverDevice) {
+          sendJson(res, 404, { code: "RECEIVER_DEVICE_NOT_FOUND", message: "Receiver device not found." });
+          return;
+        }
+
+        if (envelope.aad.conversationId !== conversationId) {
+          throw new BadRequestError("immutable metadata mismatch: conversationId");
+        }
+
+        if (envelope.senderDeviceId !== deviceContext.deviceId) {
+          throw new BadRequestError("immutable metadata mismatch: senderDeviceId");
+        }
+
+        if (envelope.aad.senderId !== deviceContext.deviceId) {
+          throw new BadRequestError("immutable metadata mismatch: aad.senderId");
+        }
+
+        if (envelope.aad.messageId !== messageId) {
+          throw new BadRequestError("immutable metadata mismatch: messageId");
+        }
+
+        if (envelope.aad.timestampBucket !== timestampBucket) {
+          throw new BadRequestError("immutable metadata mismatch: timestampBucket");
+        }
+
+        if (envelope.keySessionRef.trim().length === 0) {
+          throw new BadRequestError("envelope.keySessionRef is required");
+        }
+
+        const existingEnvelope = ratchetSessionRepository.findEncryptedEnvelopeByMessage({
+          conversationId,
+          keySessionRef: envelope.keySessionRef,
+          receiverDeviceId,
+          messageId,
+        });
+
+        if (existingEnvelope) {
+          sendJson(res, 200, {
+            ack: "stored",
+            idempotent: true,
+            storedMessageId: existingEnvelope.messageId,
+            serverTimestamp: existingEnvelope.createdAt,
+            conversationId,
+            receiverDeviceId,
+          });
+          return;
+        }
+
+        if (
+          ratchetSessionRepository.isMessageCounterReplay({
+            receiverDeviceId,
+            senderDeviceId: deviceContext.deviceId,
+            keySessionRef: envelope.keySessionRef,
+            messageCounter: ratchet.messageCounter,
+          })
+        ) {
+          sendJson(res, 409, {
+            code: "MESSAGE_COUNTER_REPLAY",
+            message: "messageCounter already recorded for this sender/receiver session",
+          });
+          return;
+        }
+
+        const storedEnvelope = ratchetSessionRepository.storeEncryptedEnvelope({
+          conversationId,
+          messageId,
+          senderDeviceId: deviceContext.deviceId,
+          receiverDeviceId,
+          keySessionRef: envelope.keySessionRef,
+          keyEpoch: ratchet.keyEpoch,
+          messageCounter: ratchet.messageCounter,
+          receiveCounterHint: ratchet.receiveCounterHint,
+          envelopeVersion: envelope.envelopeVersion,
+          algorithmVersion: envelope.algorithmVersion,
+          nonce: envelope.nonce,
+          ciphertext: envelope.ciphertext,
+          authTag: envelope.authTag,
+          aadJson: JSON.stringify(envelope.aad),
+          ratchetJson: envelope.ratchet ? JSON.stringify(envelope.ratchet) : null,
+        });
+
+        ratchetSessionRepository.recordDeliveryMetadata({
+          conversationId,
+          messageId,
+          senderDeviceId: deviceContext.deviceId,
+          receiverDeviceId,
+          keySessionRef: envelope.keySessionRef,
+          keyEpoch: ratchet.keyEpoch,
+          messageCounter: ratchet.messageCounter,
+          receiveCounterHint: ratchet.receiveCounterHint,
+        });
+
+        sendJson(res, 201, {
+          ack: "stored",
+          idempotent: false,
+          storedMessageId: storedEnvelope.messageId,
+          serverTimestamp: storedEnvelope.createdAt,
+          conversationId,
+          receiverDeviceId,
+        });
+        return;
+      } catch (error) {
+        if (error instanceof BadRequestError || error instanceof MessageEnvelopeValidationError) {
+          sendValidationError(res, [{ field: "body", message: error.message }]);
+          return;
+        }
+
+        console.error("Unexpected error storing encrypted envelope", error);
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+        return;
+      }
+    }
+  }
+
+  if (req.method === "GET") {
+    const conversationHandshakeMatch = requestUrl.pathname.match(/^\/conversations\/([^/]+)\/handshake$/);
+
+    if (conversationHandshakeMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+      if ("error" in deviceContext) {
+        sendJson(res, deviceContext.error.status, {
+          code: deviceContext.error.code,
+          message: deviceContext.error.message,
+        });
+        return;
+      }
+
+      const conversationId = decodeURIComponent(conversationHandshakeMatch[1] ?? "").trim();
+      const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
+      const stage = requestUrl.searchParams.get("stage")?.trim();
+
+      const rows = db
+        .prepare(
+          `
+            SELECT
+              id,
+              conversation_id as conversationId,
+              sender_device_id as senderDeviceId,
+              recipient_device_id as recipientDeviceId,
+              handshake_id as handshakeId,
+              stage,
+              payload_json as payloadJson,
+              created_at as createdAt
+            FROM handshake_events
+            WHERE conversation_id = ?
+              AND recipient_device_id = ?
+              AND (? = '' OR sender_device_id = ?)
+              AND (? = '' OR stage = ?)
+            ORDER BY created_at ASC
+          `,
+        )
+        .all(conversationId, deviceContext.deviceId, senderDeviceId ?? "", senderDeviceId ?? "", stage ?? "", stage ?? "") as Array<{
+        id: string;
+        conversationId: string;
+        senderDeviceId: string;
+        recipientDeviceId: string;
+        handshakeId: string;
+        stage: string;
+        payloadJson: string;
+        createdAt: string;
+      }>;
+
+      sendJson(res, 200, {
+        conversationId,
+        recipientDeviceId: deviceContext.deviceId,
+        count: rows.length,
+        events: rows.map((row) => ({
+          id: row.id,
+          conversationId: row.conversationId,
+          senderDeviceId: row.senderDeviceId,
+          recipientDeviceId: row.recipientDeviceId,
+          handshakeId: row.handshakeId,
+          stage: row.stage,
+          payload: JSON.parse(row.payloadJson),
+          createdAt: row.createdAt,
+        })),
+      });
+      return;
+    }
+
+    const conversationMessageMatch = requestUrl.pathname.match(/^\/conversations\/([^/]+)\/messages$/);
+
+    if (conversationMessageMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+      if ("error" in deviceContext) {
+        sendJson(res, deviceContext.error.status, {
+          code: deviceContext.error.code,
+          message: deviceContext.error.message,
+        });
+        return;
+      }
+
+      const conversationId = decodeURIComponent(conversationMessageMatch[1] ?? "").trim();
+      const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
+
+      const envelopes = ratchetSessionRepository.listEncryptedEnvelopesForReceiver({
+        receiverDeviceId: deviceContext.deviceId,
+        conversationId,
+        senderDeviceId: senderDeviceId || undefined,
+      });
+
+      sendJson(res, 200, {
+        conversationId,
+        receiverDeviceId: deviceContext.deviceId,
+        count: envelopes.length,
+        envelopes: envelopes.map((envelope) => serializeEnvelopeRecord(envelope)),
+      });
+      return;
+    }
+
+    const inboxMatch = requestUrl.pathname.match(/^\/devices\/([^/]+)\/inbox$/);
+
+    if (inboxMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+      if ("error" in deviceContext) {
+        sendJson(res, deviceContext.error.status, {
+          code: deviceContext.error.code,
+          message: deviceContext.error.message,
+        });
+        return;
+      }
+
+      const requestedDeviceId = (inboxMatch[1] ?? "").trim();
+
+      if (requestedDeviceId !== deviceContext.deviceId) {
+        sendJson(res, 409, {
+          code: "DEVICE_CONTEXT_MISMATCH",
+          message: "Provided deviceId does not match the authenticated user/device installation context",
+        });
+        return;
+      }
+
+      const conversationId = requestUrl.searchParams.get("conversationId")?.trim();
+      const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
+
+      const envelopes = ratchetSessionRepository.listEncryptedEnvelopesForReceiver({
+        receiverDeviceId: requestedDeviceId,
+        conversationId: conversationId || undefined,
+        senderDeviceId: senderDeviceId || undefined,
+      });
+
+      sendJson(res, 200, {
+        receiverDeviceId: requestedDeviceId,
+        count: envelopes.length,
+        envelopes: envelopes.map((envelope) => serializeEnvelopeRecord(envelope)),
+      });
+      return;
+    }
+  }
+
+  if (req.method === "PATCH") {
+    const deviceRenameMatch = requestUrl.pathname.match(/^\/devices\/([^/]+)$/);
+
+    if (deviceRenameMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      try {
+        const body = await parseJsonBody(req);
+        const { deviceName } = validateDeviceRenamePayload(body);
+        const renamedDevice = deviceRepository.renameActiveByIdAndUserId(deviceRenameMatch[1] ?? "", session.userId, deviceName);
+
+        if (!renamedDevice) {
+          sendJson(res, 404, { code: "DEVICE_NOT_FOUND", message: "Device not found." });
+          return;
+        }
+
+        logRouteEvent("/devices/:id", "success", req, {
+          userId: session.userId,
+          deviceId: renamedDevice.id,
+          installationId: renamedDevice.installationId,
+        });
+
+        sendJson(res, 200, {
+          ...serializeDevice(renamedDevice),
+          renamed: true,
+        });
+        return;
+      } catch (error) {
+        if (error instanceof DeviceInputValidationError) {
+          logRouteEvent("/devices/:id", "invalid_input", req, {
+            userId: session.userId,
+            deviceId: deviceRenameMatch[1] ?? null,
+            installationId: null,
+          });
+          sendValidationError(res, [{ field: error.field, message: error.message }]);
+          return;
+        }
+
+        if (error instanceof BadRequestError) {
+          logRouteEvent("/devices/:id", "invalid_input", req, {
+            userId: session.userId,
+            deviceId: deviceRenameMatch[1] ?? null,
+            installationId: null,
+          });
+          sendValidationError(res, [{ field: "body", message: error.message }]);
+          return;
+        }
+
+        console.error("Unexpected error during device rename", error);
+        logRouteEvent("/devices/:id", "internal_error", req, {
+          userId: session.userId,
+          deviceId: deviceRenameMatch[1] ?? null,
+          installationId: null,
+        });
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+        return;
+      }
+    }
+  }
+
+  if (req.method === "POST" || req.method === "DELETE") {
+    const revokeMatch = req.method === "POST" ? requestUrl.pathname.match(/^\/devices\/([^/]+)\/revoke$/) : requestUrl.pathname.match(/^\/devices\/([^/]+)$/);
+
+    if (revokeMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const revokedDevice = deviceRepository.revokeByIdAndUserId(revokeMatch[1] ?? "", session.userId);
+
+      if (!revokedDevice) {
+        sendJson(res, 404, { code: "DEVICE_NOT_FOUND", message: "Device not found." });
+        return;
+      }
+
+      logRouteEvent("/devices/:id/revoke", "success", req, {
+        userId: session.userId,
+        deviceId: revokedDevice.id,
+        installationId: revokedDevice.installationId,
+      });
+
+      sendJson(res, 200, {
+        ...serializeDevice(revokedDevice),
+        revoked: true,
+      });
+      return;
+    }
+  }
+
+
+  sendJson(res, 404, { error: "Not Found" });
+});
+
+server.listen(port, host, () => {
+  console.log(`API listening on http://${host}:${port} (host="${host}")`);
+});

@@ -1,0 +1,3307 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Auth App</title>
+    <style>
+      :root {
+        font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+
+      body {
+        margin: 0;
+        background: #f3f4f6;
+        color: #111827;
+      }
+
+      main {
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        padding: 1rem;
+      }
+
+      .card {
+        width: 100%;
+        max-width: 420px;
+        border-radius: 12px;
+        background: #fff;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+        padding: 1.25rem;
+      }
+
+      h1 {
+        margin-top: 0;
+        margin-bottom: 1rem;
+      }
+
+      form {
+        display: grid;
+        gap: 0.9rem;
+      }
+
+      label {
+        display: grid;
+        gap: 0.3rem;
+        font-size: 0.95rem;
+      }
+
+      input {
+        border: 1px solid #d1d5db;
+        border-radius: 8px;
+        padding: 0.6rem 0.75rem;
+        font-size: 1rem;
+      }
+
+      input.input-error {
+        border-color: #dc2626;
+      }
+
+      .field-error {
+        color: #b91c1c;
+        font-size: 0.82rem;
+      }
+
+      .error-box {
+        border: 1px solid #fecaca;
+        background: #fef2f2;
+        color: #b91c1c;
+        border-radius: 8px;
+        padding: 0.7rem;
+        font-size: 0.9rem;
+      }
+
+      .warning-box {
+        border: 1px solid #fcd34d;
+        background: #fffbeb;
+        color: #92400e;
+        border-radius: 8px;
+        padding: 0.7rem;
+        font-size: 0.9rem;
+      }
+
+      button {
+        border: none;
+        background: #2563eb;
+        color: #fff;
+        border-radius: 8px;
+        padding: 0.65rem 0.75rem;
+        font-size: 1rem;
+        cursor: pointer;
+      }
+
+      button:disabled {
+        background: #93c5fd;
+        cursor: not-allowed;
+      }
+
+      .secondary-button {
+        display: inline-block;
+        text-align: center;
+        text-decoration: none;
+        border-radius: 8px;
+        padding: 0.65rem 0.75rem;
+        font-size: 1rem;
+        font-weight: 500;
+        background: #e5e7eb;
+        color: #111827;
+      }
+
+      .button-row {
+        display: grid;
+        gap: 0.65rem;
+      }
+
+      .success-box {
+        border: 1px solid #bbf7d0;
+        background: #f0fdf4;
+        color: #166534;
+        border-radius: 8px;
+        padding: 0.7rem;
+        font-size: 0.9rem;
+      }
+
+      .muted {
+        color: #6b7280;
+      }
+
+      .account-info {
+        display: grid;
+        gap: 0.75rem;
+      }
+
+      .account-row {
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        padding: 0.75rem;
+        background: #f9fafb;
+        width: 100%;
+        max-width: 100%;
+        box-sizing: border-box;
+        overflow: hidden;
+      }
+
+      .account-row strong {
+        display: block;
+        margin-bottom: 0.2rem;
+      }
+
+      .wrap-safe {
+        word-break: break-word;
+        overflow-wrap: anywhere;
+      }
+
+      .algorithm-metadata {
+        display: grid;
+        gap: 0.4rem;
+      }
+
+      .algorithm-chip {
+        display: block;
+        border: 1px solid #d1d5db;
+        border-radius: 6px;
+        padding: 0.35rem 0.45rem;
+        background: #ffffff;
+      }
+
+      .mono-value {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+        font-size: 0.82rem;
+      }
+
+      .section-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+
+      .count-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 999px;
+        background: #dbeafe;
+        color: #1d4ed8;
+        font-size: 0.8rem;
+        font-weight: 600;
+        padding: 0.2rem 0.55rem;
+        min-width: 1.5rem;
+      }
+
+      .device-card {
+        border: 1px solid #dbeafe;
+        border-radius: 10px;
+        padding: 0.9rem;
+        background: #eff6ff;
+      }
+
+      .device-card h2,
+      .devices-list h2 {
+        margin: 0;
+        font-size: 1rem;
+      }
+
+      .device-id {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+        font-size: 0.82rem;
+        word-break: break-all;
+      }
+
+      .timestamp {
+        font-size: 0.85rem;
+        color: #374151;
+      }
+
+      .devices-list-items {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+        display: grid;
+        gap: 0.6rem;
+      }
+
+      .devices-list-item {
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        padding: 0.7rem;
+        background: #fff;
+        display: grid;
+        gap: 0.35rem;
+      }
+
+      .device-name-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.6rem;
+      }
+
+      .current-chip {
+        border-radius: 999px;
+        padding: 0.15rem 0.5rem;
+        background: #dcfce7;
+        color: #166534;
+        font-size: 0.75rem;
+        font-weight: 600;
+      }
+
+      .device-actions {
+        display: flex;
+        gap: 0.4rem;
+      }
+
+      .tiny-button {
+        font-size: 0.82rem;
+        padding: 0.35rem 0.55rem;
+      }
+
+      .danger-button {
+        background: #dc2626;
+      }
+
+      .warning-box {
+        border: 1px solid #f59e0b;
+        background: #fffbeb;
+        color: #92400e;
+        border-radius: 8px;
+        padding: 0.7rem;
+        font-size: 0.9rem;
+      }
+
+      .inline-button {
+        width: fit-content;
+      }
+
+      .conversation-panel {
+        border: 1px solid #e5e7eb;
+        border-radius: 10px;
+        padding: 0.9rem;
+        background: #f8fafc;
+        display: grid;
+        gap: 0.6rem;
+      }
+
+      .message-list {
+        max-height: 200px;
+        overflow: auto;
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        background: #fff;
+        padding: 0.6rem;
+        display: grid;
+        gap: 0.45rem;
+      }
+
+      .message-item {
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        padding: 0.45rem;
+        font-size: 0.85rem;
+      }
+
+      .message-item.me {
+        border-color: #bfdbfe;
+        background: #eff6ff;
+      }
+
+      select,
+      textarea {
+        border: 1px solid #d1d5db;
+        border-radius: 8px;
+        padding: 0.6rem 0.75rem;
+        font-size: 0.95rem;
+        font-family: inherit;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      window.__APP_RUNTIME_ENV__ = {
+        nodeEnv: "__NODE_ENV__",
+        showPrivateKeyDebug: "__SHOW_PRIVATE_KEY_DEBUG__",
+      };
+    </script>
+    <script type="module">
+      import React, { useMemo, useState } from "https://esm.sh/react@18.3.1";
+      import { createRoot } from "https://esm.sh/react-dom@18.3.1/client";
+
+      const MAIN_APP_ROUTES = new Set(["/app"]);
+      const DEVICE_STORAGE_KEY = "device_id";
+      const DEVICE_BINDING_STORAGE_KEY = "device_binding";
+      const DEVICE_NAME_STORAGE_KEY = "device_name";
+      const INSTALLATION_STORAGE_KEY = "installation_id";
+      const DEVICE_KEYPAIR_STORAGE_PREFIX = "device_keypair_v1";
+      const DEVICE_KEYPAIR_DB_NAME = "auth_app_device_keys";
+      const DEVICE_KEYPAIR_DB_VERSION = 1;
+      const DEVICE_KEYPAIR_STORE_NAME = "device_identity_keys";
+      const HANDSHAKE_SESSION_STORAGE_PREFIX = "handshake_session_v1";
+      const HANDSHAKE_PAYLOAD_VERSION = 1;
+      const HANDSHAKE_SESSION_DB_NAME = "auth_app_handshake_sessions";
+      const HANDSHAKE_SESSION_DB_VERSION = 1;
+      const HANDSHAKE_SESSION_STORE_NAME = "sessions";
+      const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
+      const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
+
+      function getRouteData() {
+        const url = new URL(window.location.href);
+        return {
+          pathname: url.pathname,
+          searchParams: url.searchParams,
+          state: window.history.state,
+        };
+      }
+
+      function navigate(pathname, state = null) {
+        window.history.pushState(state, "", pathname);
+        window.dispatchEvent(new PopStateEvent("popstate", { state }));
+      }
+
+      function useRoute() {
+        const [route, setRoute] = useState(getRouteData);
+
+        React.useEffect(() => {
+          const handler = () => setRoute(getRouteData());
+          window.addEventListener("popstate", handler);
+          return () => window.removeEventListener("popstate", handler);
+        }, []);
+
+        return route;
+      }
+
+
+
+      function toBase64(arrayBuffer) {
+        const bytes = new Uint8Array(arrayBuffer);
+        let binary = "";
+
+        for (let i = 0; i < bytes.length; i += 1) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+
+        return btoa(binary);
+      }
+
+      function fromBase64(value) {
+        const binary = atob(value);
+        const bytes = new Uint8Array(binary.length);
+
+        for (let i = 0; i < binary.length; i += 1) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+
+        return bytes;
+      }
+
+      async function sha256Base64(input) {
+        const bytes = new TextEncoder().encode(input);
+        const digest = await crypto.subtle.digest("SHA-256", bytes);
+        return toBase64(digest);
+      }
+
+      function normalizeDeviceIdForKeyRecord(deviceId) {
+        if (typeof deviceId !== "string") {
+          return "";
+        }
+
+        const trimmed = deviceId.trim();
+        return trimmed ? trimmed.toLowerCase() : "";
+      }
+
+      function buildDeviceKeyRecordId(deviceId) {
+        const normalizedDeviceId = normalizeDeviceIdForKeyRecord(deviceId);
+        return normalizedDeviceId ? `${DEVICE_KEYPAIR_STORAGE_PREFIX}:${normalizedDeviceId}` : "";
+      }
+
+      function logDeviceKeyStorageDiagnostic(action, resolvedDeviceId, recordKey) {
+        if (NODE_ENV === "production") {
+          return;
+        }
+
+        console.debug("[device-keys]", action, {
+          resolvedDeviceId,
+          recordKey,
+          objectStoreName: DEVICE_KEYPAIR_STORE_NAME,
+        });
+      }
+
+      function getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId) {
+        return `${HANDSHAKE_SESSION_STORAGE_PREFIX}:${conversationId}:${localDeviceId}:${remoteDeviceId}`;
+      }
+
+      function openHandshakeSessionDatabase() {
+        return new Promise((resolve, reject) => {
+          const request = window.indexedDB.open(HANDSHAKE_SESSION_DB_NAME, HANDSHAKE_SESSION_DB_VERSION);
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to open IndexedDB for handshake sessions."));
+          request.onupgradeneeded = () => {
+            const db = request.result;
+
+            if (!db.objectStoreNames.contains(HANDSHAKE_SESSION_STORE_NAME)) {
+              db.createObjectStore(HANDSHAKE_SESSION_STORE_NAME, { keyPath: "id" });
+            }
+          };
+          request.onsuccess = () => resolve(request.result);
+        });
+      }
+
+      function openDeviceKeyDatabase() {
+        return new Promise((resolve, reject) => {
+          const request = window.indexedDB.open(DEVICE_KEYPAIR_DB_NAME, DEVICE_KEYPAIR_DB_VERSION);
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to open IndexedDB for device keys."));
+          request.onupgradeneeded = () => {
+            const db = request.result;
+
+            if (!db.objectStoreNames.contains(DEVICE_KEYPAIR_STORE_NAME)) {
+              db.createObjectStore(DEVICE_KEYPAIR_STORE_NAME, { keyPath: "deviceId" });
+            }
+          };
+          request.onsuccess = () => resolve(request.result);
+        });
+      }
+
+      async function readIndexedDbDeviceKeyRecord(deviceId) {
+        const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceId);
+
+        if (!resolvedDeviceId) {
+          return null;
+        }
+
+        const db = await openDeviceKeyDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(DEVICE_KEYPAIR_STORE_NAME, "readonly");
+          const store = transaction.objectStore(DEVICE_KEYPAIR_STORE_NAME);
+          const request = store.get(resolvedDeviceId);
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to read device key from IndexedDB."));
+          request.onsuccess = () => {
+            const result = request.result;
+            resolve(result && typeof result === "object" ? result : null);
+          };
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
+      async function readAllIndexedDbDeviceKeyRecords() {
+        const db = await openDeviceKeyDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(DEVICE_KEYPAIR_STORE_NAME, "readonly");
+          const store = transaction.objectStore(DEVICE_KEYPAIR_STORE_NAME);
+          const request = store.getAll();
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to read device keys from IndexedDB."));
+          request.onsuccess = () => {
+            const records = Array.isArray(request.result) ? request.result.filter((record) => record && typeof record === "object") : [];
+            resolve(records);
+          };
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
+      async function writeIndexedDbDeviceKeyRecord(deviceRecord) {
+        const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceRecord?.deviceId);
+
+        if (!resolvedDeviceId) {
+          throw new Error("Unable to persist device key without a valid device identifier.");
+        }
+
+        const db = await openDeviceKeyDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(DEVICE_KEYPAIR_STORE_NAME, "readwrite");
+          const store = transaction.objectStore(DEVICE_KEYPAIR_STORE_NAME);
+          const request = store.put({
+            ...deviceRecord,
+            deviceId: resolvedDeviceId,
+          });
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to persist device key in IndexedDB."));
+          request.onsuccess = () => resolve();
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
+      function isValidPersistedDeviceKeyRecord(record, deviceId) {
+        const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceId);
+
+        return Boolean(
+          record &&
+            record.deviceId === resolvedDeviceId &&
+            record.privateKey instanceof CryptoKey &&
+            record.publicKey instanceof CryptoKey
+        );
+      }
+
+      async function deleteIndexedDbDeviceKeyRecord(deviceId) {
+        const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceId);
+
+        if (!resolvedDeviceId) {
+          return;
+        }
+
+        const db = await openDeviceKeyDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(DEVICE_KEYPAIR_STORE_NAME, "readwrite");
+          const store = transaction.objectStore(DEVICE_KEYPAIR_STORE_NAME);
+          const request = store.delete(resolvedDeviceId);
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to delete device key in IndexedDB."));
+          request.onsuccess = () => resolve();
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
+      function readLegacyDeviceKeyRecord(deviceId = readStoredDeviceId()) {
+        const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceId);
+        const recordKey = buildDeviceKeyRecordId(resolvedDeviceId);
+
+        if (typeof window === "undefined" || !resolvedDeviceId || !recordKey) {
+          return null;
+        }
+
+        try {
+          logDeviceKeyStorageDiagnostic("read legacy metadata", resolvedDeviceId, recordKey);
+          const raw = window.localStorage.getItem(recordKey);
+
+          if (!raw) {
+            return null;
+          }
+
+          const parsed = JSON.parse(raw);
+
+          if (!parsed || typeof parsed !== "object") {
+            return null;
+          }
+
+          if (!parsed.publicJwk || typeof parsed.publicJwk !== "object" || !parsed.privateJwk || typeof parsed.privateJwk !== "object") {
+            return null;
+          }
+
+          return parsed;
+        } catch {
+          return null;
+        }
+      }
+
+      async function migrateLegacyDeviceKeyRecordIfNeeded(deviceId = readStoredDeviceId()) {
+        const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceId);
+        const recordKey = buildDeviceKeyRecordId(resolvedDeviceId);
+
+        if (typeof window === "undefined" || !resolvedDeviceId || !recordKey) {
+          return;
+        }
+
+        const legacyRecord = readLegacyDeviceKeyRecord(resolvedDeviceId);
+
+        if (!legacyRecord) {
+          return;
+        }
+
+        try {
+          const [privateKey, publicKey] = await Promise.all([
+            crypto.subtle.importKey(
+              "jwk",
+              legacyRecord.privateJwk,
+              {
+                name: "RSA-PSS",
+                hash: "SHA-256",
+              },
+              true,
+              ["sign"]
+            ),
+            crypto.subtle.importKey(
+              "jwk",
+              legacyRecord.publicJwk,
+              {
+                name: "RSA-PSS",
+                hash: "SHA-256",
+              },
+              true,
+              ["verify"]
+            ),
+          ]);
+
+          await writeIndexedDbDeviceKeyRecord({
+            deviceId: resolvedDeviceId,
+            installationId: readStoredInstallationId(),
+            privateKey,
+            publicKey,
+            algorithm: legacyRecord.algorithm,
+            fingerprint: legacyRecord.fingerprint,
+            updatedAt: legacyRecord.updatedAt,
+          });
+
+          logDeviceKeyStorageDiagnostic("save migrated metadata", resolvedDeviceId, recordKey);
+          window.localStorage.setItem(
+            recordKey,
+            JSON.stringify({
+              deviceId: resolvedDeviceId,
+              algorithm: legacyRecord.algorithm,
+              fingerprint: legacyRecord.fingerprint,
+              updatedAt: legacyRecord.updatedAt,
+            })
+          );
+        } catch {
+          return;
+        }
+      }
+
+      async function readStoredDeviceKeyRecord(deviceId = readStoredDeviceId()) {
+        const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceId);
+        await migrateLegacyDeviceKeyRecordIfNeeded(resolvedDeviceId);
+
+        if (typeof window === "undefined" || !resolvedDeviceId) {
+          return null;
+        }
+
+        const metadata = readStoredDeviceKeyMetadata(resolvedDeviceId);
+
+        if (!metadata || !metadata.present) {
+          return null;
+        }
+
+        try {
+          const keyRecord = await readIndexedDbDeviceKeyRecord(resolvedDeviceId);
+
+          if (!keyRecord || !(keyRecord.privateKey instanceof CryptoKey) || !(keyRecord.publicKey instanceof CryptoKey)) {
+            return null;
+          }
+
+          const publicJwk = await crypto.subtle.exportKey("jwk", keyRecord.publicKey);
+
+          return {
+            deviceId: resolvedDeviceId,
+            algorithm: metadata.algorithm,
+            fingerprint: metadata.fingerprint,
+            updatedAt: metadata.updatedAt,
+            publicJwk,
+            privateKey: keyRecord.privateKey,
+          };
+        } catch {
+          return null;
+        }
+      }
+
+      async function readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId) {
+        if (typeof window === "undefined" || !window.indexedDB) {
+          return null;
+        }
+
+        const id = getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId);
+        const db = await openHandshakeSessionDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(HANDSHAKE_SESSION_STORE_NAME, "readonly");
+          const store = transaction.objectStore(HANDSHAKE_SESSION_STORE_NAME);
+          const request = store.get(id);
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to read handshake session."));
+          request.onsuccess = () => {
+            const result = request.result;
+            resolve(result && typeof result === "object" ? result : null);
+          };
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
+      async function saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, session) {
+        if (typeof window === "undefined" || !window.indexedDB) {
+          return;
+        }
+
+        const id = getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId);
+        const db = await openHandshakeSessionDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(HANDSHAKE_SESSION_STORE_NAME, "readwrite");
+          const store = transaction.objectStore(HANDSHAKE_SESSION_STORE_NAME);
+          const request = store.put({
+            ...session,
+            id,
+            version: HANDSHAKE_PAYLOAD_VERSION,
+            conversationId,
+            localDeviceId,
+            remoteDeviceId,
+            updatedAt: new Date().toISOString(),
+          });
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to save handshake session."));
+          request.onsuccess = () => resolve();
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
+      async function importDeviceIdentityPrivateKey(deviceRecord) {
+        if (!deviceRecord || !(deviceRecord.privateKey instanceof CryptoKey)) {
+          throw new Error("Missing local signing key.");
+        }
+
+        return deviceRecord.privateKey;
+      }
+
+      async function importDeviceIdentityPublicKey(publicJwk) {
+        return crypto.subtle.importKey(
+          "jwk",
+          publicJwk,
+          {
+            name: "RSA-PSS",
+            hash: "SHA-256",
+          },
+          false,
+          ["verify"]
+        );
+      }
+
+      async function generateHandshakeAgreementKeyPair() {
+        return crypto.subtle.generateKey(
+          {
+            name: "ECDH",
+            namedCurve: "P-256",
+          },
+          true,
+          ["deriveBits"]
+        );
+      }
+
+      function encodeHandshakePayloadForSignature(payload) {
+        const encoded = JSON.stringify(payload);
+        return new TextEncoder().encode(encoded);
+      }
+
+      async function deriveConversationSymmetricMaterial(sharedSecret, salt, role) {
+        const hkdfKey = await crypto.subtle.importKey("raw", sharedSecret, "HKDF", false, ["deriveBits"]);
+        const info = new TextEncoder().encode(`conversation-session:v${HANDSHAKE_PAYLOAD_VERSION}`);
+        const derivedBits = await crypto.subtle.deriveBits(
+          {
+            name: "HKDF",
+            hash: "SHA-256",
+            salt,
+            info,
+          },
+          hkdfKey,
+          512
+        );
+
+        const derived = new Uint8Array(derivedBits);
+        const forwardKey = toBase64(derived.slice(0, 32));
+        const reverseKey = toBase64(derived.slice(32, 64));
+
+        if (role === "responder") {
+          return {
+            sendKey: reverseKey,
+            receiveKey: forwardKey,
+          };
+        }
+
+        return {
+          sendKey: forwardKey,
+          receiveKey: reverseKey,
+        };
+      }
+
+      async function createHandshakeInitPayload(conversationId, localDeviceId, remoteDeviceId, remoteIdentityPublicJwk) {
+        const localDeviceRecord = await readStoredDeviceKeyRecord(localDeviceId);
+
+        if (!localDeviceRecord) {
+          throw new Error("Missing local long-term device key material.");
+        }
+
+        const agreementPair = await generateHandshakeAgreementKeyPair();
+        const agreementPublicRaw = await crypto.subtle.exportKey("raw", agreementPair.publicKey);
+        const agreementPrivateJwk = await crypto.subtle.exportKey("jwk", agreementPair.privateKey);
+        const handshakeId =
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `hs-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+        const unsignedPayload = {
+          version: HANDSHAKE_PAYLOAD_VERSION,
+          handshakeId,
+          conversationId,
+          stage: "init",
+          senderDeviceId: localDeviceId,
+          recipientDeviceId: remoteDeviceId,
+          keyAgreement: {
+            algorithm: "ECDH-P256",
+            publicKey: toBase64(agreementPublicRaw),
+          },
+          identity: {
+            algorithm: "RSA-PSS-SHA-256",
+            publicJwk: localDeviceRecord.publicJwk,
+            fingerprint: localDeviceRecord.fingerprint,
+          },
+          createdAt: new Date().toISOString(),
+        };
+
+        const signingKey = await importDeviceIdentityPrivateKey(localDeviceRecord);
+        const signature = await crypto.subtle.sign(
+          { name: "RSA-PSS", saltLength: 32 },
+          signingKey,
+          encodeHandshakePayloadForSignature(unsignedPayload)
+        );
+
+        await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
+          stage: "init-sent",
+          handshakeId,
+          localAgreementPrivateJwk: agreementPrivateJwk,
+          remoteIdentityPublicJwk,
+        });
+
+        return {
+          ...unsignedPayload,
+          identity: {
+            ...unsignedPayload.identity,
+            signature: toBase64(signature),
+          },
+        };
+      }
+
+      async function respondToHandshakePayload(payload, localDeviceId, remoteIdentityPublicJwk) {
+        if (!payload || payload.version !== HANDSHAKE_PAYLOAD_VERSION) {
+          throw new Error("Unsupported handshake payload version.");
+        }
+
+        const localDeviceRecord = await readStoredDeviceKeyRecord(localDeviceId);
+
+        if (!localDeviceRecord) {
+          throw new Error("Missing local long-term device key material.");
+        }
+
+        const verificationPayload = {
+          ...payload,
+          identity: {
+            ...payload.identity,
+            signature: undefined,
+          },
+        };
+        delete verificationPayload.identity.signature;
+
+        const remoteVerifyKey = await importDeviceIdentityPublicKey(remoteIdentityPublicJwk);
+        const signatureValid = await crypto.subtle.verify(
+          { name: "RSA-PSS", saltLength: 32 },
+          remoteVerifyKey,
+          fromBase64(payload.identity.signature),
+          encodeHandshakePayloadForSignature(verificationPayload)
+        );
+
+        if (!signatureValid) {
+          throw new Error("Handshake identity signature verification failed.");
+        }
+
+        const localAgreementPair = await generateHandshakeAgreementKeyPair();
+        const remoteAgreementPublicKey = await crypto.subtle.importKey(
+          "raw",
+          fromBase64(payload.keyAgreement.publicKey),
+          {
+            name: "ECDH",
+            namedCurve: "P-256",
+          },
+          false,
+          []
+        );
+
+        const sharedSecret = await crypto.subtle.deriveBits({ name: "ECDH", public: remoteAgreementPublicKey }, localAgreementPair.privateKey, 256);
+        const localAgreementPublicRaw = await crypto.subtle.exportKey("raw", localAgreementPair.publicKey);
+        const localAgreementPrivateJwk = await crypto.subtle.exportKey("jwk", localAgreementPair.privateKey);
+        const bootstrapSalt = await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(`${payload.identity.fingerprint}:${localDeviceRecord.fingerprint}:${payload.conversationId}`)
+        );
+        const material = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "responder");
+
+        await saveStoredHandshakeSession(payload.conversationId, localDeviceId, payload.senderDeviceId, {
+          stage: "established",
+          handshakeId: payload.handshakeId,
+          localAgreementPrivateJwk,
+          remoteIdentityPublicJwk,
+          identity: {
+            fingerprint: payload.identity.fingerprint,
+            publicJwk: payload.identity.publicJwk,
+          },
+          keys: material,
+        });
+
+        const responseUnsignedPayload = {
+          version: HANDSHAKE_PAYLOAD_VERSION,
+          handshakeId: payload.handshakeId,
+          conversationId: payload.conversationId,
+          stage: "response",
+          senderDeviceId: localDeviceId,
+          recipientDeviceId: payload.senderDeviceId,
+          keyAgreement: {
+            algorithm: "ECDH-P256",
+            publicKey: toBase64(localAgreementPublicRaw),
+          },
+          identity: {
+            algorithm: "RSA-PSS-SHA-256",
+            publicJwk: localDeviceRecord.publicJwk,
+            fingerprint: localDeviceRecord.fingerprint,
+          },
+          createdAt: new Date().toISOString(),
+        };
+
+        const signingKey = await importDeviceIdentityPrivateKey(localDeviceRecord);
+        const signature = await crypto.subtle.sign(
+          { name: "RSA-PSS", saltLength: 32 },
+          signingKey,
+          encodeHandshakePayloadForSignature(responseUnsignedPayload)
+        );
+
+        return {
+          responsePayload: {
+            ...responseUnsignedPayload,
+            identity: {
+              ...responseUnsignedPayload.identity,
+              signature: toBase64(signature),
+            },
+          },
+          keys: material,
+        };
+      }
+
+      async function completeHandshakeWithResponse(responsePayload, localDeviceId, remoteIdentityPublicJwk) {
+        if (!responsePayload || responsePayload.version !== HANDSHAKE_PAYLOAD_VERSION) {
+          throw new Error("Unsupported handshake payload version.");
+        }
+
+        const session = await readStoredHandshakeSession(responsePayload.conversationId, localDeviceId, responsePayload.senderDeviceId);
+
+        if (!session || typeof session.localAgreementPrivateJwk !== "object") {
+          throw new Error("Missing pending handshake session state.");
+        }
+
+        const verificationPayload = {
+          ...responsePayload,
+          identity: {
+            ...responsePayload.identity,
+            signature: undefined,
+          },
+        };
+        delete verificationPayload.identity.signature;
+
+        const remoteVerifyKey = await importDeviceIdentityPublicKey(remoteIdentityPublicJwk);
+        const signatureValid = await crypto.subtle.verify(
+          { name: "RSA-PSS", saltLength: 32 },
+          remoteVerifyKey,
+          fromBase64(responsePayload.identity.signature),
+          encodeHandshakePayloadForSignature(verificationPayload)
+        );
+
+        if (!signatureValid) {
+          throw new Error("Handshake response signature verification failed.");
+        }
+
+        const localAgreementPrivateKey = await crypto.subtle.importKey(
+          "jwk",
+          session.localAgreementPrivateJwk,
+          {
+            name: "ECDH",
+            namedCurve: "P-256",
+          },
+          false,
+          ["deriveBits"]
+        );
+        const remoteAgreementPublicKey = await crypto.subtle.importKey(
+          "raw",
+          fromBase64(responsePayload.keyAgreement.publicKey),
+          {
+            name: "ECDH",
+            namedCurve: "P-256",
+          },
+          false,
+          []
+        );
+        const sharedSecret = await crypto.subtle.deriveBits({ name: "ECDH", public: remoteAgreementPublicKey }, localAgreementPrivateKey, 256);
+        const localDeviceRecord = await readStoredDeviceKeyRecord(localDeviceId);
+
+        if (!localDeviceRecord) {
+          throw new Error("Missing local long-term device key material.");
+        }
+
+        const bootstrapSalt = await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(`${localDeviceRecord.fingerprint}:${responsePayload.identity.fingerprint}:${responsePayload.conversationId}`)
+        );
+        const material = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "initiator");
+
+        await saveStoredHandshakeSession(responsePayload.conversationId, localDeviceId, responsePayload.senderDeviceId, {
+          ...session,
+          stage: "established",
+          identity: {
+            fingerprint: responsePayload.identity.fingerprint,
+            publicJwk: responsePayload.identity.publicJwk,
+          },
+          keys: material,
+        });
+
+        return material;
+      }
+
+
+      async function importRemoteIdentityPublicJwkFromSpki(base64Spki) {
+        const verifyKey = await crypto.subtle.importKey(
+          "spki",
+          fromBase64(base64Spki),
+          {
+            name: "RSA-PSS",
+            hash: "SHA-256",
+          },
+          true,
+          ["verify"]
+        );
+
+        return crypto.subtle.exportKey("jwk", verifyKey);
+      }
+
+
+      function getApiErrorMessage(body, fallback) {
+        if (body && typeof body.message === "string") {
+          const firstDetail = Array.isArray(body.errors)
+            ? body.errors.find((entry) => entry && typeof entry.message === "string")
+            : null;
+
+          if (firstDetail && firstDetail.message && firstDetail.message !== body.message) {
+            return `${body.message}: ${firstDetail.message}`;
+          }
+
+          return body.message;
+        }
+
+        return fallback;
+      }
+
+      async function postConversationHandshakeEvent(conversationId, installationId, payload) {
+        const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/handshake?installationId=${encodeURIComponent(installationId)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-device-id": readStoredDeviceId() },
+          body: JSON.stringify(payload),
+        });
+
+        const body = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error(getApiErrorMessage(body, "Failed to send handshake event."));
+        }
+
+        return body;
+      }
+
+      async function listConversationHandshakeEvents(conversationId, installationId, senderDeviceId, stage) {
+        const search = new URLSearchParams({ installationId });
+
+        if (senderDeviceId) {
+          search.set("senderDeviceId", senderDeviceId);
+        }
+
+        if (stage) {
+          search.set("stage", stage);
+        }
+
+        const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/handshake?${search.toString()}`, {
+          headers: { "x-device-id": readStoredDeviceId() },
+        });
+        const body = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error(getApiErrorMessage(body, "Failed to read handshake events."));
+        }
+
+        return Array.isArray(body.events) ? body.events : [];
+      }
+
+      async function importAesGcmKey(base64Key, usage) {
+        return crypto.subtle.importKey("raw", fromBase64(base64Key), { name: "AES-GCM" }, false, [usage]);
+      }
+
+      function generateMessageId() {
+        return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `msg-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      }
+
+      async function encryptConversationMessage(session, plaintext, localDeviceId, conversationId) {
+        const nextCounter = Number(session?.ratchet?.sendCounter || 0) + 1;
+        const receiveCounterHint = Number(session?.ratchet?.receiveCounter || 0);
+        const keyEpoch = Number(session?.ratchet?.keyEpoch || 0);
+        const messageId = generateMessageId();
+        const timestampBucket = String(Math.floor(Date.now() / 10000));
+        const nonce = crypto.getRandomValues(new Uint8Array(12));
+        const aad = {
+          conversationId,
+          senderId: localDeviceId,
+          messageId,
+          timestampBucket,
+        };
+        const aadBytes = new TextEncoder().encode(JSON.stringify(aad));
+        const encryptKey = await importAesGcmKey(session.keys.sendKey, "encrypt");
+        const encrypted = await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv: nonce, additionalData: aadBytes, tagLength: 128 },
+          encryptKey,
+          new TextEncoder().encode(plaintext)
+        );
+        const cipherBytes = new Uint8Array(encrypted);
+        const authTag = cipherBytes.slice(cipherBytes.length - 16);
+        const ciphertext = cipherBytes.slice(0, cipherBytes.length - 16);
+
+        return {
+          envelope: {
+            envelopeVersion: "v1",
+            algorithmVersion: "aead-aes-256-gcm-v1",
+            senderDeviceId: localDeviceId,
+            keySessionRef: `${session.handshakeId}:epoch:${keyEpoch}`,
+            nonce: toBase64(nonce),
+            ciphertext: toBase64(ciphertext),
+            authTag: toBase64(authTag),
+            aad,
+            ratchet: {
+              messageCounter: nextCounter,
+              receiveCounterHint,
+              keyEpoch,
+            },
+          },
+          messageId,
+          ratchet: { nextCounter, receiveCounterHint, keyEpoch },
+        };
+      }
+
+      async function decryptConversationEnvelope(session, envelope) {
+        if (!envelope?.ratchet || !envelope?.aad) {
+          throw new Error("Missing ratchet metadata.");
+        }
+
+        const counter = Number(envelope.ratchet.messageCounter || 0);
+        const receiveCounter = Number(session?.ratchet?.receiveCounter || 0);
+        const skipped = session?.ratchet?.skippedMessageKeys && typeof session.ratchet.skippedMessageKeys === "object" ? session.ratchet.skippedMessageKeys : {};
+
+        if (counter <= receiveCounter && !skipped[String(counter)]) {
+          throw new Error("Replay rejection: duplicate or stale message counter.");
+        }
+
+        const nonce = fromBase64(envelope.nonce);
+        const cipher = fromBase64(envelope.ciphertext);
+        const authTag = fromBase64(envelope.authTag);
+        const combined = new Uint8Array(cipher.length + authTag.length);
+        combined.set(cipher, 0);
+        combined.set(authTag, cipher.length);
+        const aadBytes = new TextEncoder().encode(JSON.stringify(envelope.aad));
+        const decryptKey = await importAesGcmKey(session.keys.receiveKey, "decrypt");
+        let plainBuffer;
+
+        try {
+          plainBuffer = await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv: nonce, additionalData: aadBytes, tagLength: 128 },
+            decryptKey,
+            combined
+          );
+        } catch {
+          throw new Error("Unable to decrypt inbound message. Session keys are out of sync; re-initiate the conversation handshake.");
+        }
+
+        const nextSkipped = { ...skipped };
+        for (let missing = receiveCounter + 1; missing < counter; missing += 1) {
+          nextSkipped[String(missing)] = true;
+        }
+        delete nextSkipped[String(counter)];
+
+        return {
+          plaintext: new TextDecoder().decode(plainBuffer),
+          counter,
+          keyEpoch: Number(envelope.ratchet.keyEpoch || 0),
+          skippedMessageKeys: nextSkipped,
+        };
+      }
+      function readStoredDeviceKeyMetadata(deviceId = readStoredDeviceId()) {
+        const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceId);
+        const recordKey = buildDeviceKeyRecordId(resolvedDeviceId);
+
+        if (typeof window === "undefined" || !resolvedDeviceId || !recordKey) {
+          return null;
+        }
+
+        try {
+          logDeviceKeyStorageDiagnostic("read metadata", resolvedDeviceId, recordKey);
+          const raw = window.localStorage.getItem(recordKey);
+
+          if (!raw) {
+            return null;
+          }
+
+          const parsed = JSON.parse(raw);
+
+          if (!parsed || typeof parsed !== "object") {
+            return null;
+          }
+
+          return {
+            present: true,
+            algorithm: parsed.algorithm && typeof parsed.algorithm === "object" ? parsed.algorithm : null,
+            fingerprint: typeof parsed.fingerprint === "string" ? parsed.fingerprint : null,
+            updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+          };
+        } catch {
+          return null;
+        }
+      }
+
+      async function readStoredPrivateJwk(deviceId = readStoredDeviceId()) {
+        const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceId);
+        const recordKey = buildDeviceKeyRecordId(resolvedDeviceId);
+
+        if (typeof window === "undefined" || !resolvedDeviceId) {
+          return null;
+        }
+
+        if (!PRIVATE_KEY_DEBUG_ENABLED) {
+          return "Debug key view is disabled for this build.";
+        }
+
+        if (recordKey) {
+          logDeviceKeyStorageDiagnostic("debug lookup", resolvedDeviceId, recordKey);
+        }
+
+        await migrateLegacyDeviceKeyRecordIfNeeded(resolvedDeviceId);
+
+        const keyRecord = await readIndexedDbDeviceKeyRecord(resolvedDeviceId).catch(() => null);
+
+        const privateKeyHandle = keyRecord && typeof keyRecord === "object" ? keyRecord.privateKey : null;
+        const hasPrivateKeyHandle =
+          privateKeyHandle instanceof CryptoKey ||
+          (privateKeyHandle &&
+            typeof privateKeyHandle === "object" &&
+            privateKeyHandle.constructor &&
+            privateKeyHandle.constructor.name === "CryptoKey");
+
+        if (!hasPrivateKeyHandle) {
+          return "No private key handle found for this device in IndexedDB.";
+        }
+
+        if (privateKeyHandle.extractable && privateKeyHandle instanceof CryptoKey) {
+          try {
+            const privateJwk = await crypto.subtle.exportKey("jwk", privateKeyHandle);
+            return JSON.stringify(privateJwk, null, 2);
+          } catch {
+            return "Private key handle present in IndexedDB (export blocked by browser).";
+          }
+        }
+
+        return "Private key handle present in IndexedDB";
+      }
+
+      async function postDeviceKey(deviceId, payload) {
+        const response = await fetch(`/devices/${encodeURIComponent(deviceId)}/keys`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+
+        if (response.status === 401) {
+          return { status: "unauthorized" };
+        }
+
+        const body = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          return {
+            status: "error",
+            message: body && typeof body.message === "string" ? body.message : "Failed to save device key metadata.",
+          };
+        }
+
+        return { status: "ok", body };
+      }
+
+      async function ensureDeviceKeyMaterial(deviceId, options = {}) {
+        const rotate = Boolean(options.rotate);
+        const resolvedDeviceId = normalizeDeviceIdForKeyRecord(deviceId);
+        const storageKey = buildDeviceKeyRecordId(resolvedDeviceId);
+
+        if (!resolvedDeviceId || !storageKey) {
+          return { status: "error", message: "Missing device id for key setup." };
+        }
+
+        if (!window.crypto || !window.crypto.subtle) {
+          return { status: "error", message: "WebCrypto is unavailable in this browser." };
+        }
+
+        if (!window.indexedDB) {
+          return { status: "error", message: "IndexedDB is unavailable in this browser." };
+        }
+
+        await migrateLegacyDeviceKeyRecordIfNeeded(resolvedDeviceId);
+
+        if (!rotate) {
+          const existing = readStoredDeviceKeyMetadata(resolvedDeviceId);
+          const keyRecord = await readIndexedDbDeviceKeyRecord(resolvedDeviceId).catch(() => null);
+
+          if (existing && existing.present && keyRecord && keyRecord.privateKey instanceof CryptoKey && keyRecord.publicKey instanceof CryptoKey) {
+            return { status: "ok", keyStatus: existing, generated: false };
+          }
+        }
+
+        if (rotate) {
+          await deleteIndexedDbDeviceKeyRecord(resolvedDeviceId).catch(() => undefined);
+        }
+
+        const keyPair = await crypto.subtle.generateKey(
+          {
+            name: "RSA-PSS",
+            modulusLength: 2048,
+            publicExponent: new Uint8Array([1, 0, 1]),
+            hash: "SHA-256",
+          },
+          true,
+          ["sign", "verify"]
+        );
+
+        const publicSpkiBuffer = await crypto.subtle.exportKey("spki", keyPair.publicKey);
+        const publicKey = toBase64(publicSpkiBuffer);
+        const fingerprint = await sha256Base64(publicKey);
+        const algorithm = {
+          name: "RSA-PSS",
+          modulusLength: 2048,
+          hash: "SHA-256",
+          publicKeyFormat: "spki/base64",
+        };
+
+        const nowIso = new Date().toISOString();
+
+        try {
+          await writeIndexedDbDeviceKeyRecord({
+            deviceId: resolvedDeviceId,
+            installationId: readStoredInstallationId(),
+            privateKey: keyPair.privateKey,
+            publicKey: keyPair.publicKey,
+            algorithm,
+            fingerprint,
+            updatedAt: nowIso,
+          });
+
+          const persistedKeyRecord = await readIndexedDbDeviceKeyRecord(resolvedDeviceId);
+
+          if (!isValidPersistedDeviceKeyRecord(persistedKeyRecord, resolvedDeviceId)) {
+            throw new Error("IndexedDB key verification failed.");
+          }
+
+          logDeviceKeyStorageDiagnostic("save metadata", resolvedDeviceId, storageKey);
+          window.localStorage.setItem(
+            storageKey,
+            JSON.stringify({
+              deviceId: resolvedDeviceId,
+              algorithm,
+              fingerprint,
+              updatedAt: nowIso,
+            })
+          );
+        } catch {
+          return {
+            status: "error",
+            message: "Unable to persist key material locally. Please retry setup.",
+          };
+        }
+
+        const upload = await postDeviceKey(deviceId, { publicKey, algorithm, fingerprint });
+
+        if (upload.status !== "ok") {
+          return upload;
+        }
+
+        return {
+          status: "ok",
+          generated: true,
+          keyStatus: {
+            present: true,
+            algorithm,
+            fingerprint,
+            updatedAt: nowIso,
+          },
+        };
+      }
+
+      function readStoredInstallationId() {
+        if (typeof window === "undefined") {
+          return "";
+        }
+
+        try {
+          const value = window.localStorage.getItem(INSTALLATION_STORAGE_KEY);
+          return typeof value === "string" && value.trim() ? value : "";
+        } catch {
+          return "";
+        }
+      }
+
+      function readStoredDeviceBinding() {
+        if (typeof window === "undefined") {
+          return null;
+        }
+
+        const installationId = readStoredInstallationId();
+
+        function parseBinding(raw, source) {
+          if (typeof raw !== "string" || !raw.trim()) {
+            return null;
+          }
+
+          try {
+            const parsed = JSON.parse(raw);
+
+            if (
+              parsed &&
+              typeof parsed === "object" &&
+              typeof parsed.installationId === "string" &&
+              typeof parsed.deviceId === "string" &&
+              parsed.installationId.trim() &&
+              parsed.deviceId.trim()
+            ) {
+              return {
+                source,
+                installationId: parsed.installationId.trim(),
+                deviceId: parsed.deviceId.trim(),
+                matchesCurrentInstallation: Boolean(installationId) && parsed.installationId.trim() === installationId,
+              };
+            }
+          } catch {
+            return null;
+          }
+
+          return null;
+        }
+
+        const sessionBinding = parseBinding(window.sessionStorage.getItem(DEVICE_BINDING_STORAGE_KEY), "sessionStorage");
+
+        if (sessionBinding) {
+          return sessionBinding;
+        }
+
+        return parseBinding(window.localStorage.getItem(DEVICE_BINDING_STORAGE_KEY), "localStorage");
+      }
+
+      function getOrCreateInstallationId() {
+        const stored = readStoredInstallationId();
+
+        if (stored) {
+          return stored;
+        }
+
+        const generated =
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `inst-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+        try {
+          window.localStorage.setItem(INSTALLATION_STORAGE_KEY, generated);
+        } catch {
+          // noop
+        }
+
+        return generated;
+      }
+
+      function readStoredDeviceId() {
+        if (typeof window === "undefined") {
+          return "";
+        }
+
+        try {
+          const binding = readStoredDeviceBinding();
+
+          if (binding && binding.matchesCurrentInstallation) {
+            return binding.deviceId;
+          }
+
+          const legacyValue = window.localStorage.getItem(DEVICE_STORAGE_KEY);
+          return typeof legacyValue === "string" && legacyValue.trim() ? legacyValue.trim() : "";
+        } catch {
+          return "";
+        }
+      }
+
+      function saveStoredDeviceId(deviceId, installationId = getOrCreateInstallationId()) {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        try {
+          if (typeof deviceId === "string" && deviceId.trim()) {
+            const normalizedDeviceId = deviceId.trim();
+            const normalizedInstallationId = typeof installationId === "string" ? installationId.trim() : "";
+
+            if (!normalizedInstallationId) {
+              return;
+            }
+
+            window.localStorage.setItem(DEVICE_STORAGE_KEY, normalizedDeviceId);
+            const serializedBinding = JSON.stringify({ installationId: normalizedInstallationId, deviceId: normalizedDeviceId });
+            window.localStorage.setItem(DEVICE_BINDING_STORAGE_KEY, serializedBinding);
+            window.sessionStorage.setItem(DEVICE_BINDING_STORAGE_KEY, serializedBinding);
+          }
+        } catch {
+          // noop
+        }
+      }
+
+      function clearStoredDeviceId() {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        try {
+          const currentDeviceId = readStoredDeviceId();
+          const recordKey = buildDeviceKeyRecordId(currentDeviceId);
+
+          if (currentDeviceId) {
+            deleteIndexedDbDeviceKeyRecord(currentDeviceId).catch(() => undefined);
+          }
+
+          if (recordKey) {
+            window.localStorage.removeItem(recordKey);
+          }
+
+          window.localStorage.removeItem(DEVICE_STORAGE_KEY);
+          window.localStorage.removeItem(DEVICE_BINDING_STORAGE_KEY);
+          window.sessionStorage.removeItem(DEVICE_BINDING_STORAGE_KEY);
+        } catch {
+          // noop
+        }
+      }
+
+      function getDefaultDeviceName() {
+        if (typeof window === "undefined") {
+          return "This Device";
+        }
+
+        try {
+          const stored = window.localStorage.getItem(DEVICE_NAME_STORAGE_KEY);
+          if (typeof stored === "string" && stored.trim()) {
+            return stored.trim();
+          }
+        } catch {
+          // noop
+        }
+
+        const platform = typeof navigator !== "undefined" && typeof navigator.platform === "string" ? navigator.platform.trim() : "";
+        return platform ? `${platform} Device`.slice(0, 64) : "This Device";
+      }
+
+      function saveStoredDeviceName(deviceName) {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        try {
+          if (typeof deviceName === "string" && deviceName.trim()) {
+            window.localStorage.setItem(DEVICE_NAME_STORAGE_KEY, deviceName.trim().slice(0, 64));
+          }
+        } catch {
+          // noop
+        }
+      }
+
+      async function registerCurrentDevice(deviceName = getDefaultDeviceName()) {
+        const installationId = getOrCreateInstallationId();
+        const normalizedName = typeof deviceName === "string" && deviceName.trim() ? deviceName.trim().slice(0, 64) : "This Device";
+        const response = await fetch("/devices/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deviceName: normalizedName, installationId }),
+        });
+
+        if (response.status === 401) {
+          return { status: "unauthorized" };
+        }
+
+        const payload = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          return {
+            status: "error",
+            message: payload && typeof payload.message === "string" ? payload.message : "Unable to register this device.",
+          };
+        }
+
+        const deviceId = payload && typeof payload.deviceId === "string" && payload.deviceId.trim() ? payload.deviceId.trim() : "";
+
+        if (!deviceId) {
+          return { status: "error", message: "Device handshake succeeded but no device id was returned." };
+        }
+
+        saveStoredDeviceId(deviceId, installationId);
+        saveStoredDeviceName(normalizedName);
+
+        const keyResult = await ensureDeviceKeyMaterial(deviceId);
+
+        if (keyResult.status === "unauthorized") {
+          return keyResult;
+        }
+
+        if (keyResult.status === "error") {
+          return keyResult;
+        }
+
+        return { status: "ok", deviceId, keyStatus: keyResult.keyStatus };
+      }
+
+      async function fetchCurrentDeviceStatus(installationId = getOrCreateInstallationId()) {
+        const deviceId = readStoredDeviceId();
+        const headers = deviceId ? { "x-device-id": deviceId } : undefined;
+        const response = await fetch(`/devices/current?installationId=${encodeURIComponent(installationId)}`, {
+          headers,
+        });
+
+        if (response.status === 401) {
+          return { status: "unauthorized" };
+        }
+
+        const payload = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          return {
+            status: "error",
+            message:
+              payload && typeof payload.message === "string" ? payload.message : "Unable to verify this device right now.",
+          };
+        }
+
+        const apiDeviceId =
+          payload && typeof payload.deviceId === "string" && payload.deviceId.trim()
+            ? payload.deviceId.trim()
+            : payload && payload.device && typeof payload.device.id === "string" && payload.device.id.trim()
+              ? payload.device.id.trim()
+              : "";
+
+        const knownFromApi =
+          Boolean(apiDeviceId) || payload?.known === true || payload?.isKnown === true || payload?.registered === true;
+
+        if (knownFromApi && apiDeviceId) {
+          saveStoredDeviceId(apiDeviceId);
+        }
+
+        return {
+          status: "ok",
+          isKnown: knownFromApi,
+          deviceId: apiDeviceId,
+        };
+      }
+
+
+      async function ensureKnownDeviceKeyMaterial(status) {
+        if (!status || status.status !== "ok" || !status.isKnown) {
+          return status;
+        }
+
+        const resolvedDeviceId =
+          status.deviceId && typeof status.deviceId === "string" && status.deviceId.trim()
+            ? status.deviceId.trim()
+            : readStoredDeviceId();
+
+        if (!resolvedDeviceId) {
+          return { status: "error", message: "Known device is missing a device id for local key setup." };
+        }
+
+        const keyResult = await ensureDeviceKeyMaterial(resolvedDeviceId);
+
+        if (keyResult.status !== "ok") {
+          return keyResult;
+        }
+
+        return status;
+      }
+      async function renameDevice(deviceId, deviceName) {
+        const response = await fetch(`/devices/${encodeURIComponent(deviceId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deviceName }),
+        });
+
+        const payload = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error(payload && typeof payload.message === "string" ? payload.message : "Failed to rename device.");
+        }
+
+        return payload;
+      }
+
+      async function revokeDevice(deviceId) {
+        const response = await fetch(`/devices/${encodeURIComponent(deviceId)}/revoke`, {
+          method: "POST",
+        });
+
+        const payload = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error(payload && typeof payload.message === "string" ? payload.message : "Failed to revoke device.");
+        }
+
+        return payload;
+      }
+
+      async function runDeviceKeyConsistencyCheck() {
+        if (NODE_ENV === "production") {
+          return null;
+        }
+
+        const binding = readStoredDeviceBinding();
+        const localDeviceId = readStoredDeviceId();
+        const installationId = getOrCreateInstallationId();
+        const normalizedDeviceId = normalizeDeviceIdForKeyRecord(localDeviceId);
+
+        if (!normalizedDeviceId) {
+          return null;
+        }
+
+        const exactRecord = await readIndexedDbDeviceKeyRecord(normalizedDeviceId).catch(() => null);
+
+        if (exactRecord) {
+          return null;
+        }
+
+        const allRecords = await readAllIndexedDbDeviceKeyRecords().catch(() => []);
+        const sameInstallationRecords = allRecords.filter(
+          (record) =>
+            typeof record?.installationId === "string" &&
+            record.installationId.trim() &&
+            installationId &&
+            record.installationId.trim() === installationId
+        );
+
+        const fallbackCandidates = sameInstallationRecords.length > 0 ? sameInstallationRecords : allRecords;
+        const candidateKeys = fallbackCandidates
+          .map((record) => (typeof record?.deviceId === "string" ? record.deviceId.trim() : ""))
+          .filter(Boolean)
+          .slice(0, 5);
+
+        return {
+          localDeviceId,
+          normalizedDeviceId,
+          installationId,
+          bindingSource: binding?.source || "none",
+          bindingDeviceId: binding?.deviceId || "",
+          bindingInstallationId: binding?.installationId || "",
+          sameInstallationMatches: sameInstallationRecords.length,
+          candidateKeys,
+        };
+      }
+
+      function validateRegister(values) {
+        const errors = {};
+
+        if (!values.username.trim()) {
+          errors.username = "Username is required.";
+        } else if (values.username.trim().length < 3) {
+          errors.username = "Username must be at least 3 characters.";
+        }
+
+        if (!values.displayName.trim()) {
+          errors.displayName = "Display name is required.";
+        }
+
+        if (!values.password) {
+          errors.password = "Password is required.";
+        } else if (values.password.length < 8) {
+          errors.password = "Password must be at least 8 characters.";
+        }
+
+        return errors;
+      }
+
+      function validateDeviceName(value) {
+        const trimmed = typeof value === "string" ? value.trim() : "";
+
+        if (!trimmed) {
+          return "Device name is required.";
+        }
+
+        if (trimmed.length < 3) {
+          return "Device name must be at least 3 characters.";
+        }
+
+        if (trimmed.length > 64) {
+          return "Device name must be 64 characters or less.";
+        }
+
+        if (!/^[a-zA-Z0-9 _.-]+$/.test(trimmed)) {
+          return "Use only letters, numbers, spaces, periods, hyphens, or underscores.";
+        }
+
+        return "";
+      }
+
+      function formatTimestamp(value) {
+        if (typeof value !== "string" || !value.trim()) {
+          return "Unavailable";
+        }
+
+        const date = new Date(value);
+
+        if (Number.isNaN(date.getTime())) {
+          return "Unavailable";
+        }
+
+        return date.toLocaleString();
+      }
+
+      function buildAlgorithmMetadataRows(algorithm) {
+        if (!algorithm || typeof algorithm !== "object") {
+          return [];
+        }
+
+        const hashValue =
+          typeof algorithm.hash === "string"
+            ? algorithm.hash
+            : algorithm.hash && typeof algorithm.hash.name === "string"
+            ? algorithm.hash.name
+            : "Unknown";
+
+        return [
+          { label: "Algorithm", value: typeof algorithm.name === "string" ? algorithm.name : "Unknown", isMonospace: false },
+          { label: "Hash", value: hashValue, isMonospace: false },
+          { label: "Modulus", value: typeof algorithm.modulusLength === "number" ? `${algorithm.modulusLength} bits` : "Unknown", isMonospace: false },
+          { label: "Format", value: typeof algorithm.format === "string" ? algorithm.format : "Unknown", isMonospace: true },
+        ];
+      }
+
+      function RegisterPage() {
+        const [values, setValues] = useState({ username: "", displayName: "", password: "" });
+        const [touched, setTouched] = useState({ username: false, displayName: false, password: false });
+        const [serverError, setServerError] = useState("");
+        const [isSubmitting, setIsSubmitting] = useState(false);
+
+        const errors = useMemo(() => validateRegister(values), [values]);
+
+        function handleChange(event) {
+          const { name, value } = event.target;
+          setValues((current) => ({ ...current, [name]: value }));
+          setServerError("");
+        }
+
+        function handleBlur(event) {
+          const { name } = event.target;
+          setTouched((current) => ({ ...current, [name]: true }));
+        }
+
+        async function handleSubmit(event) {
+          event.preventDefault();
+
+          const nextTouched = { username: true, displayName: true, password: true };
+          setTouched(nextTouched);
+
+          if (Object.keys(errors).length > 0) {
+            return;
+          }
+
+          setIsSubmitting(true);
+          setServerError("");
+
+          try {
+            const response = await fetch("/auth/register", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                username: values.username,
+                displayName: values.displayName,
+                password: values.password,
+              }),
+            });
+
+            const payload = await response.json().catch(() => ({}));
+
+            if (!response.ok) {
+              const message = payload && typeof payload.message === "string" ? payload.message : "Registration failed.";
+              const code = payload && typeof payload.code === "string" ? payload.code : "";
+              setServerError(code ? `${message} (${code})` : message);
+              return;
+            }
+
+            const normalizedUsername =
+              payload && typeof payload.username === "string" && payload.username.trim()
+                ? payload.username.trim()
+                : values.username.trim();
+
+            const loginPath = normalizedUsername
+              ? `/login?username=${encodeURIComponent(normalizedUsername)}`
+              : "/login";
+
+            navigate(loginPath, normalizedUsername ? { prefilledUsername: normalizedUsername } : null);
+          } catch {
+            setServerError("Could not connect to server.");
+          } finally {
+            setIsSubmitting(false);
+          }
+        }
+
+        return React.createElement(
+          "main",
+          null,
+          React.createElement(
+            "section",
+            { className: "card" },
+            React.createElement("h1", null, "Create account"),
+            React.createElement(
+              "form",
+              { onSubmit: handleSubmit, noValidate: true },
+              React.createElement(
+                "label",
+                null,
+                "Username",
+                React.createElement("input", {
+                  name: "username",
+                  value: values.username,
+                  onChange: handleChange,
+                  onBlur: handleBlur,
+                  autoComplete: "username",
+                  className: touched.username && errors.username ? "input-error" : "",
+                }),
+                touched.username && errors.username && React.createElement("span", { className: "field-error" }, errors.username)
+              ),
+              React.createElement(
+                "label",
+                null,
+                "Display name",
+                React.createElement("input", {
+                  name: "displayName",
+                  value: values.displayName,
+                  onChange: handleChange,
+                  onBlur: handleBlur,
+                  autoComplete: "name",
+                  className: touched.displayName && errors.displayName ? "input-error" : "",
+                }),
+                touched.displayName &&
+                  errors.displayName &&
+                  React.createElement("span", { className: "field-error" }, errors.displayName)
+              ),
+              React.createElement(
+                "label",
+                null,
+                "Password",
+                React.createElement("input", {
+                  type: "password",
+                  name: "password",
+                  value: values.password,
+                  onChange: handleChange,
+                  onBlur: handleBlur,
+                  autoComplete: "new-password",
+                  className: touched.password && errors.password ? "input-error" : "",
+                }),
+                touched.password && errors.password && React.createElement("span", { className: "field-error" }, errors.password)
+              ),
+              serverError && React.createElement("div", { className: "error-box" }, serverError),
+              React.createElement(
+                "button",
+                { type: "submit", disabled: isSubmitting },
+                isSubmitting ? "Creating..." : "Register"
+              )
+            )
+          )
+        );
+      }
+
+      function LoginPage({ route }) {
+        const queryUsername = route.searchParams.get("username") ?? "";
+        const stateUsername = route.state && typeof route.state.prefilledUsername === "string" ? route.state.prefilledUsername : "";
+        const prefilledUsername = stateUsername || queryUsername;
+        const [values, setValues] = useState({ username: prefilledUsername, password: "" });
+        const [touched, setTouched] = useState({ username: false, password: false });
+        const [serverError, setServerError] = useState("");
+        const [isSubmitting, setIsSubmitting] = useState(false);
+
+        const errors = useMemo(() => {
+          const nextErrors = {};
+
+          if (!values.username.trim()) {
+            nextErrors.username = "Username is required.";
+          }
+
+          if (!values.password) {
+            nextErrors.password = "Password is required.";
+          }
+
+          return nextErrors;
+        }, [values]);
+
+        React.useEffect(() => {
+          setValues((current) => ({ ...current, username: prefilledUsername }));
+        }, [prefilledUsername]);
+
+        function handleChange(event) {
+          const { name, value } = event.target;
+          setValues((current) => ({ ...current, [name]: value }));
+          setServerError("");
+        }
+
+        function handleBlur(event) {
+          const { name } = event.target;
+          setTouched((current) => ({ ...current, [name]: true }));
+        }
+
+        async function handleSubmit(event) {
+          event.preventDefault();
+
+          setTouched({ username: true, password: true });
+
+          if (Object.keys(errors).length > 0) {
+            return;
+          }
+
+          setIsSubmitting(true);
+          setServerError("");
+
+          try {
+            const installationId = getOrCreateInstallationId();
+            const response = await fetch("/auth/login", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                username: values.username,
+                password: values.password,
+                installationId,
+              }),
+            });
+
+            const payload = await response.json().catch(() => ({}));
+
+            if (!response.ok) {
+              if (response.status === 401 || payload.error === "INVALID_CREDENTIALS") {
+                setServerError("Invalid username or password.");
+                return;
+              }
+
+              const message = payload && typeof payload.message === "string" ? payload.message : "Login failed. Please try again.";
+              setServerError(message);
+              return;
+            }
+
+            setValues((current) => ({ ...current, password: "" }));
+
+            const status = await fetchCurrentDeviceStatus(installationId);
+
+            if (status.status === "unauthorized") {
+              navigate("/login");
+              return;
+            }
+
+            if (status.status === "error") {
+              navigate("/device-setup", { message: status.message, retryRequired: true });
+              return;
+            }
+
+            if (!status.isKnown) {
+              navigate("/device-setup");
+              return;
+            }
+
+            const keyStatus = await ensureKnownDeviceKeyMaterial(status);
+
+            if (keyStatus.status === "unauthorized") {
+              navigate("/login");
+              return;
+            }
+
+            if (keyStatus.status === "error") {
+              navigate("/device-setup", {
+                message: keyStatus.message || "Unable to restore local device key material.",
+                retryRequired: true,
+              });
+              return;
+            }
+
+            if (status.deviceId) {
+              saveStoredDeviceId(status.deviceId);
+            }
+
+            navigate("/app");
+          } catch {
+            setServerError("Network error: unable to reach the server. Please try again.");
+          } finally {
+            setIsSubmitting(false);
+          }
+        }
+
+        return React.createElement(
+          "main",
+          null,
+          React.createElement(
+            "section",
+            { className: "card" },
+            React.createElement("h1", null, "Login"),
+            React.createElement(
+              "form",
+              { onSubmit: handleSubmit, noValidate: true },
+              React.createElement(
+                "label",
+                null,
+                "Username",
+                React.createElement("input", {
+                  name: "username",
+                  value: values.username,
+                  onChange: handleChange,
+                  onBlur: handleBlur,
+                  autoComplete: "username",
+                  className: touched.username && errors.username ? "input-error" : "",
+                }),
+                touched.username && errors.username && React.createElement("span", { className: "field-error" }, errors.username)
+              ),
+              React.createElement(
+                "label",
+                null,
+                "Password",
+                React.createElement("input", {
+                  type: "password",
+                  name: "password",
+                  value: values.password,
+                  onChange: handleChange,
+                  onBlur: handleBlur,
+                  autoComplete: "current-password",
+                  className: touched.password && errors.password ? "input-error" : "",
+                }),
+                touched.password && errors.password && React.createElement("span", { className: "field-error" }, errors.password)
+              ),
+              serverError && React.createElement("div", { className: "error-box" }, serverError),
+              React.createElement(
+                "div",
+                { className: "button-row" },
+                React.createElement(
+                  "button",
+                  { type: "submit", disabled: isSubmitting },
+                  isSubmitting ? "Signing in..." : "Login"
+                ),
+                React.createElement("a", { href: "/register", className: "secondary-button" }, "Create account")
+              )
+            )
+          )
+        );
+      }
+
+      function DeviceSetupPage({ route }) {
+        const [deviceName, setDeviceName] = useState("");
+        const [touched, setTouched] = useState(false);
+        const initialServerError =
+          route.state && typeof route.state.message === "string" ? route.state.message : "";
+        const [serverError, setServerError] = useState(initialServerError);
+        const [isSubmitting, setIsSubmitting] = useState(false);
+        const [canRetry, setCanRetry] = useState(() => Boolean(initialServerError));
+        const [retryCount, setRetryCount] = useState(0);
+
+        const fieldError = useMemo(() => (touched ? validateDeviceName(deviceName) : ""), [deviceName, touched]);
+
+        React.useEffect(() => {
+          let isMounted = true;
+
+          async function loadStatus() {
+            try {
+              const state = await fetchCurrentDeviceStatus();
+
+              if (!isMounted) {
+                return;
+              }
+
+              if (state.status === "unauthorized") {
+                navigate("/login");
+                return;
+              }
+
+              if (state.status === "error") {
+                setServerError(state.message);
+                return;
+              }
+
+              if (state.isKnown && state.deviceId) {
+                saveStoredDeviceId(state.deviceId);
+                navigate("/app");
+              }
+            } catch {
+              if (isMounted) {
+                setServerError("Unable to verify device registration state.");
+              }
+            }
+          }
+
+          loadStatus();
+
+          return () => {
+            isMounted = false;
+          };
+        }, []);
+
+        async function submitRegistration() {
+          setTouched(true);
+
+          const trimmed = deviceName.trim();
+          const validationError = validateDeviceName(trimmed);
+
+          if (validationError) {
+            return;
+          }
+
+          setServerError("");
+          setCanRetry(false);
+          setIsSubmitting(true);
+
+          try {
+            const registration = await registerCurrentDevice(trimmed);
+
+            if (registration.status === "unauthorized") {
+              navigate("/login");
+              return;
+            }
+
+            if (registration.status === "error") {
+              setServerError(registration.message);
+              setCanRetry(true);
+              setRetryCount((count) => count + 1);
+              return;
+            }
+
+            navigate("/app", { deviceId: registration.deviceId });
+          } catch {
+            setServerError("Network error: unable to register this device.");
+            setCanRetry(true);
+            setRetryCount((count) => count + 1);
+          } finally {
+            setIsSubmitting(false);
+          }
+        }
+
+        async function handleSubmit(event) {
+          event.preventDefault();
+          await submitRegistration();
+        }
+
+        return React.createElement(
+          "main",
+          null,
+          React.createElement(
+            "section",
+            { className: "card" },
+            React.createElement("h1", null, "Set up this device"),
+            React.createElement(
+              "p",
+              { className: "muted" },
+              "This device is not registered yet. Give it a name to continue to the app."
+            ),
+            React.createElement(
+              "form",
+              { onSubmit: handleSubmit, noValidate: true },
+              React.createElement(
+                "label",
+                null,
+                "Device name",
+                React.createElement("input", {
+                  name: "deviceName",
+                  value: deviceName,
+                  onChange: (event) => {
+                    setDeviceName(event.target.value);
+                    setServerError("");
+                    setCanRetry(false);
+                  },
+                  onBlur: () => setTouched(true),
+                  autoComplete: "off",
+                  maxLength: 64,
+                  className: fieldError ? "input-error" : "",
+                }),
+                fieldError && React.createElement("span", { className: "field-error" }, fieldError),
+                React.createElement(
+                  "span",
+                  { className: "muted" },
+                  "3-64 chars. Allowed: letters, numbers, spaces, periods, hyphens, underscores."
+                )
+              ),
+              serverError && React.createElement("div", { className: "error-box" }, serverError),
+              canRetry &&
+                React.createElement(
+                  "p",
+                  { className: "muted" },
+                  retryCount > 1
+                    ? `Registration has failed ${retryCount} times. You can edit the name and retry.`
+                    : "Registration failed. Please retry."
+                ),
+              React.createElement(
+                "div",
+                { className: "button-row" },
+                React.createElement(
+                  "button",
+                  { type: "submit", disabled: isSubmitting },
+                  isSubmitting ? "Registering..." : "Complete setup"
+                ),
+                canRetry &&
+                  React.createElement(
+                    "button",
+                    {
+                      type: "button",
+                      disabled: isSubmitting,
+                      onClick: submitRegistration,
+                    },
+                    "Retry registration"
+                  )
+              )
+            )
+          )
+        );
+      }
+
+      function AppHomePage({ route }) {
+        const [user, setUser] = useState(() => route.state?.user ?? null);
+        const [isLoading, setIsLoading] = useState(() => !route.state?.user);
+        const [loadError, setLoadError] = useState("");
+        const [deviceId, setDeviceId] = useState(() => readStoredDeviceId());
+        const [devices, setDevices] = useState([]);
+        const [devicesLoading, setDevicesLoading] = useState(true);
+        const [devicesError, setDevicesError] = useState("");
+        const [deviceActionBusyId, setDeviceActionBusyId] = useState("");
+        const [showPrivateKeyDebug, setShowPrivateKeyDebug] = useState(false);
+        const [privateKeyDebugStatus, setPrivateKeyDebugStatus] = useState("");
+        const [deviceConsistencyWarning, setDeviceConsistencyWarning] = useState(null);
+        const [recipientUsername, setRecipientUsername] = useState("");
+        const [recipientDevices, setRecipientDevices] = useState([]);
+        const [recipientError, setRecipientError] = useState("");
+        const [selectedRecipientDeviceId, setSelectedRecipientDeviceId] = useState("");
+        const [composerText, setComposerText] = useState("");
+        const [messages, setMessages] = useState([]);
+        const [chatStatus, setChatStatus] = useState("");
+        const [chatError, setChatError] = useState("");
+        const [isSendingMessage, setIsSendingMessage] = useState(false);
+        const inboundSyncInFlightRef = React.useRef(false);
+
+        React.useEffect(() => {
+          let isActive = true;
+
+          async function loadSession() {
+            setIsLoading(true);
+            setLoadError("");
+
+            try {
+              const response = await fetch("/auth/me");
+
+              if (response.status === 401) {
+                navigate("/login");
+                return;
+              }
+
+              const payload = await response.json().catch(() => ({}));
+
+              if (!response.ok) {
+                setLoadError("Failed to load account details.");
+                return;
+              }
+
+              if (!isActive) {
+                return;
+              }
+
+              const nextUser = payload && payload.user && typeof payload.user === "object" ? payload.user : null;
+              setUser(nextUser);
+            } catch {
+              if (isActive) {
+                setLoadError("Network error: unable to load account details.");
+              }
+            } finally {
+              if (isActive) {
+                setIsLoading(false);
+              }
+            }
+          }
+
+          if (!route.state?.user) {
+            loadSession();
+          } else {
+            setIsLoading(false);
+          }
+
+          return () => {
+            isActive = false;
+          };
+        }, [route.state]);
+
+        React.useEffect(() => {
+          setDeviceId(readStoredDeviceId());
+        }, [route.pathname]);
+
+        React.useEffect(() => {
+          let isActive = true;
+
+          async function checkDeviceKeyConsistency() {
+            if (NODE_ENV === "production") {
+              if (isActive) {
+                setDeviceConsistencyWarning(null);
+              }
+              return;
+            }
+
+            const warning = await runDeviceKeyConsistencyCheck();
+
+            if (isActive) {
+              setDeviceConsistencyWarning(warning);
+            }
+          }
+
+          checkDeviceKeyConsistency();
+
+          return () => {
+            isActive = false;
+          };
+        }, [deviceId, route.pathname]);
+
+        React.useEffect(() => {
+          let isActive = true;
+
+          async function loadPrivateKeyDebugStatus() {
+            if (!showPrivateKeyDebug) {
+              if (isActive) {
+                setPrivateKeyDebugStatus("");
+              }
+              return;
+            }
+
+            const status = await readStoredPrivateJwk(deviceId);
+
+            if (isActive) {
+              setPrivateKeyDebugStatus(status || "");
+            }
+          }
+
+          loadPrivateKeyDebugStatus();
+
+          return () => {
+            isActive = false;
+          };
+        }, [showPrivateKeyDebug, deviceId]);
+
+        React.useEffect(() => {
+          let isActive = true;
+
+          async function loadDevices() {
+            setDevicesLoading(true);
+            setDevicesError("");
+
+            try {
+              const installationId = getOrCreateInstallationId();
+              const deviceId = readStoredDeviceId();
+              const headers = deviceId ? { "x-device-id": deviceId } : undefined;
+              const response = await fetch(`/devices/mine?installationId=${encodeURIComponent(installationId)}`, { headers });
+
+              if (response.status === 401) {
+                navigate("/login");
+                return;
+              }
+
+              const payload = await response.json().catch(() => ({}));
+
+              if (!response.ok) {
+                if (isActive) {
+                  setDevices([]);
+                  setDevicesError(
+                    payload && typeof payload.message === "string"
+                      ? payload.message
+                      : "Unable to load registered devices right now."
+                  );
+                }
+                return;
+              }
+
+              if (!isActive) {
+                return;
+              }
+
+              const nextDevices = Array.isArray(payload?.devices) ? payload.devices : [];
+              setDevices(nextDevices);
+            } catch {
+              if (isActive) {
+                setDevices([]);
+                setDevicesError("Network error: unable to load registered devices.");
+              }
+            } finally {
+              if (isActive) {
+                setDevicesLoading(false);
+              }
+            }
+          }
+
+          loadDevices();
+
+          return () => {
+            isActive = false;
+          };
+        }, [route.pathname]);
+
+        const currentDevice = devices.find((entry) => entry && entry.isCurrentDevice) ?? null;
+        const localKeyStatus = readStoredDeviceKeyMetadata(deviceId);
+        const keyStatus = localKeyStatus || currentDevice?.keyStatus || { present: false, algorithm: null, fingerprint: null, updatedAt: null };
+        const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
+        const canShowPrivateKeyDebug = true;
+        const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
+        const normalizedRecipientUsername = recipientUsername.trim().toLowerCase();
+        const conversationId =
+          localUsername && normalizedRecipientUsername
+            ? `dm:${[localUsername, normalizedRecipientUsername].sort().join(":")}`
+            : "";
+
+        async function handleRenameDevice(entry) {
+          const nextName = window.prompt("Rename device", entry?.deviceName || "");
+
+          if (typeof nextName !== "string") {
+            return;
+          }
+
+          const validationError = validateDeviceName(nextName);
+
+          if (validationError) {
+            setDevicesError(validationError);
+            return;
+          }
+
+          try {
+            setDeviceActionBusyId(entry.deviceId);
+            setDevicesError("");
+            const payload = await renameDevice(entry.deviceId, nextName.trim());
+            const renamed = payload && typeof payload.deviceName === "string" ? payload.deviceName : nextName.trim();
+            if (entry.isCurrentDevice) {
+              saveStoredDeviceName(renamed);
+            }
+            setDevices((current) => current.map((device) => (device?.deviceId === entry.deviceId ? { ...device, deviceName: renamed } : device)));
+          } catch (error) {
+            setDevicesError(error instanceof Error ? error.message : "Unable to rename device.");
+          } finally {
+            setDeviceActionBusyId("");
+          }
+        }
+
+        async function handleRevokeDevice(entry) {
+          const confirmed = window.confirm(`Revoke device "${entry?.deviceName || "Unnamed device"}"? This action cannot be undone.`);
+
+          if (!confirmed) {
+            return;
+          }
+
+          try {
+            setDeviceActionBusyId(entry.deviceId);
+            setDevicesError("");
+            await revokeDevice(entry.deviceId);
+            const revokedCurrent = Boolean(entry?.isCurrentDevice);
+            setDevices((current) => current.filter((device) => device?.deviceId !== entry.deviceId));
+
+            if (revokedCurrent) {
+              clearStoredDeviceId();
+              setDeviceId("");
+              navigate("/device-setup", { message: "This device was revoked. Please register again." });
+            }
+          } catch (error) {
+            setDevicesError(error instanceof Error ? error.message : "Unable to revoke device.");
+          } finally {
+            setDeviceActionBusyId("");
+          }
+        }
+
+        async function loadRecipientDevices() {
+          if (!normalizedRecipientUsername) {
+            setRecipientDevices([]);
+            setSelectedRecipientDeviceId("");
+            return;
+          }
+
+          try {
+            setRecipientError("");
+            const response = await fetch(`/users/${encodeURIComponent(normalizedRecipientUsername)}/devices/keys`);
+            const body = await response.json().catch(() => ({}));
+
+            if (!response.ok) {
+              throw new Error(body && typeof body.message === "string" ? body.message : "Unable to load recipient devices.");
+            }
+
+            const keys = Array.isArray(body.keys) ? body.keys : [];
+            setRecipientDevices(keys);
+            setSelectedRecipientDeviceId((current) => (current && keys.some((entry) => entry.deviceId === current) ? current : keys[0]?.deviceId || ""));
+          } catch (error) {
+            setRecipientDevices([]);
+            setSelectedRecipientDeviceId("");
+            setRecipientError(error instanceof Error ? error.message : "Unable to load recipient devices.");
+          }
+        }
+
+        React.useEffect(() => {
+          loadRecipientDevices();
+        }, [normalizedRecipientUsername]);
+
+        async function ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId) {
+          const HANDSHAKE_RESPONSE_WAIT_MS = 10000;
+          const HANDSHAKE_POLL_INTERVAL_MS = 500;
+          const existing = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+
+          if (existing?.stage === "established" && existing?.keys?.sendKey && existing?.keys?.receiveKey) {
+            return existing;
+          }
+
+          const initPayload = await createHandshakeInitPayload(conversationId, localDeviceId, remoteDeviceId, remotePublicJwk);
+          await postConversationHandshakeEvent(conversationId, installationId, {
+            recipientDeviceId: remoteDeviceId,
+            handshakeId: initPayload.handshakeId,
+            stage: "init",
+            payload: initPayload,
+          });
+
+          let matched = null;
+          const startedAt = Date.now();
+
+          while (!matched && Date.now() - startedAt < HANDSHAKE_RESPONSE_WAIT_MS) {
+            const responseEvents = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "response");
+            matched = responseEvents
+              .map((entry) => entry && typeof entry === "object" ? entry : null)
+              .find((entry) => entry && entry.handshakeId === initPayload.handshakeId);
+
+            if (matched) {
+              break;
+            }
+
+            await new Promise((resolve) => setTimeout(resolve, HANDSHAKE_POLL_INTERVAL_MS));
+          }
+
+          if (!matched || !matched.payload || typeof matched.payload !== "object") {
+            throw new Error("Handshake timeout: no response payload available yet. Ask the recipient to sync inbound and retry.");
+          }
+
+          await completeHandshakeWithResponse(matched.payload, localDeviceId, remotePublicJwk);
+          const established = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+
+          if (!established || established.stage !== "established") {
+            throw new Error("Handshake failure: session was not persisted.");
+          }
+
+          return established;
+        }
+
+        async function handleSendMessage() {
+          const trimmed = composerText.trim();
+
+          if (!trimmed || !selectedRecipientDeviceId || !conversationId) {
+            return;
+          }
+
+          const localDeviceId = readStoredDeviceId();
+          const installationId = getOrCreateInstallationId();
+
+          if (!localDeviceId) {
+            setChatError("Missing local device id. Re-run device setup.");
+            return;
+          }
+
+          if (selectedRecipientDeviceId === localDeviceId) {
+            setChatError("Selected recipient device matches this device. Choose another recipient device.");
+            return;
+          }
+
+          const recipient = recipientDevices.find((entry) => entry?.deviceId === selectedRecipientDeviceId);
+
+          if (!recipient || typeof recipient.publicKey !== "string") {
+            setChatError("Selected recipient key is unavailable.");
+            return;
+          }
+
+          setIsSendingMessage(true);
+          setChatError("");
+
+          try {
+            const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
+            let session = await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId);
+
+            if (!session.identity || session.identity.fingerprint !== recipient.fingerprint) {
+              throw new Error("Stale identity key detected. Refresh recipient keys and re-handshake.");
+            }
+
+            const encrypted = await encryptConversationMessage(session, trimmed, localDeviceId, conversationId);
+            const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(installationId)}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "x-device-id": localDeviceId },
+              body: JSON.stringify({
+                receiverDeviceId: selectedRecipientDeviceId,
+                envelope: encrypted.envelope,
+              }),
+            });
+
+            const body = await response.json().catch(() => ({}));
+
+            if (response.status === 409 && body?.code === "MESSAGE_COUNTER_REPLAY") {
+              throw new Error("Replay rejection from server. Run recovery and retry.");
+            }
+
+            if (!response.ok) {
+              throw new Error(getApiErrorMessage(body, "Unable to send encrypted message."));
+            }
+
+            session = {
+              ...session,
+              stage: "established",
+              ratchet: {
+                ...(session.ratchet || {}),
+                sendCounter: encrypted.ratchet.nextCounter,
+                receiveCounter: Number(session?.ratchet?.receiveCounter || 0),
+                keyEpoch: encrypted.ratchet.keyEpoch,
+                skippedMessageKeys: session?.ratchet?.skippedMessageKeys || {},
+              },
+            };
+            await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, session);
+            setComposerText("");
+            setMessages((current) => [...current, { id: encrypted.messageId, sender: "me", text: trimmed, counter: encrypted.ratchet.nextCounter }]);
+            setChatStatus("Encrypted message sent.");
+          } catch (error) {
+            setChatError(error instanceof Error ? error.message : "Unable to send message.");
+          } finally {
+            setIsSendingMessage(false);
+          }
+        }
+
+        async function pollConversationMessages() {
+          if (inboundSyncInFlightRef.current) {
+            return;
+          }
+
+          if (!selectedRecipientDeviceId || !conversationId) {
+            return;
+          }
+
+          inboundSyncInFlightRef.current = true;
+
+          const localDeviceId = readStoredDeviceId();
+          const installationId = getOrCreateInstallationId();
+          const recipient = recipientDevices.find((entry) => entry?.deviceId === selectedRecipientDeviceId);
+
+          if (!localDeviceId || !recipient) {
+            return;
+          }
+
+          try {
+            setChatError("");
+            const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
+            let session = await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
+            const initEvents = await listConversationHandshakeEvents(conversationId, installationId, selectedRecipientDeviceId, "init");
+            const pendingInit = initEvents[initEvents.length - 1];
+
+            if (pendingInit?.payload && (!session || session.stage !== "established")) {
+              const response = await respondToHandshakePayload(pendingInit.payload, localDeviceId, remotePublicJwk);
+              await postConversationHandshakeEvent(conversationId, installationId, {
+                recipientDeviceId: selectedRecipientDeviceId,
+                handshakeId: response.responsePayload.handshakeId,
+                stage: "response",
+                payload: response.responsePayload,
+              });
+              session = await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
+            }
+
+            if (!session || session.stage !== "established") {
+              return;
+            }
+
+            const response = await fetch(
+              `/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(installationId)}&senderDeviceId=${encodeURIComponent(selectedRecipientDeviceId)}`,
+              { headers: { "x-device-id": localDeviceId } }
+            );
+            const body = await response.json().catch(() => ({}));
+
+            if (!response.ok) {
+              throw new Error(body && typeof body.message === "string" ? body.message : "Unable to fetch encrypted messages.");
+            }
+
+            const envelopes = Array.isArray(body.envelopes) ? body.envelopes : [];
+            const nextMessages = [];
+
+            for (const entry of envelopes) {
+              const envelope = entry?.envelope;
+
+              if (!envelope || !envelope.aad || messages.some((item) => item.id === envelope.aad.messageId)) {
+                continue;
+              }
+
+              try {
+                const decrypted = await decryptConversationEnvelope(session, envelope);
+                nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
+                session = {
+                  ...session,
+                  ratchet: {
+                    ...(session.ratchet || {}),
+                    sendCounter: Number(session?.ratchet?.sendCounter || 0),
+                    receiveCounter: decrypted.counter,
+                    keyEpoch: decrypted.keyEpoch,
+                    skippedMessageKeys: decrypted.skippedMessageKeys,
+                  },
+                };
+              } catch (error) {
+                const message = error instanceof Error ? error.message : "";
+
+                if (message.includes("Replay rejection: duplicate or stale message counter.")) {
+                  continue;
+                }
+
+                throw error;
+              }
+            }
+
+            if (nextMessages.length > 0) {
+              await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, session);
+              setMessages((current) => [...current, ...nextMessages]);
+              setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
+            }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : "Unable to sync messages.";
+
+            if (message.includes("Session keys are out of sync")) {
+              await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
+                stage: "stale",
+                handshakeId: "",
+              });
+            }
+
+            setChatError(message);
+          } finally {
+            inboundSyncInFlightRef.current = false;
+          }
+        }
+
+        React.useEffect(() => {
+          if (!selectedRecipientDeviceId || !conversationId || recipientDevices.length === 0) {
+            return;
+          }
+
+          pollConversationMessages();
+          const interval = setInterval(() => {
+            pollConversationMessages();
+          }, 2000);
+
+          return () => clearInterval(interval);
+        }, [selectedRecipientDeviceId, conversationId, recipientDevices]);
+
+        return React.createElement(
+          "main",
+          null,
+          React.createElement(
+            "section",
+            { className: "card" },
+            React.createElement("h1", null, "App home"),
+            isLoading && React.createElement("p", { className: "muted" }, "Loading account details..."),
+            loadError && React.createElement("div", { className: "error-box" }, loadError),
+            !isLoading &&
+              !loadError &&
+              React.createElement(
+                "div",
+                { className: "account-info" },
+                deviceConsistencyWarning &&
+                  React.createElement(
+                    "div",
+                    { className: "warning-box" },
+                    `Device/key mismatch detected: bound device "${deviceConsistencyWarning.localDeviceId}" (${deviceConsistencyWarning.bindingSource}) has no IndexedDB key record "${deviceConsistencyWarning.normalizedDeviceId}". ` +
+                      `Installation: ${deviceConsistencyWarning.installationId || "none"}. ` +
+                      `Binding installation: ${deviceConsistencyWarning.bindingInstallationId || "none"}. ` +
+                      `Binding device: ${deviceConsistencyWarning.bindingDeviceId || "none"}. ` +
+                      `Candidate IndexedDB keys (${deviceConsistencyWarning.sameInstallationMatches > 0 ? "same installation" : "all records"}): ${
+                        deviceConsistencyWarning.candidateKeys.length > 0 ? deviceConsistencyWarning.candidateKeys.join(", ") : "none"
+                      }. Repair: re-run device setup or rotate keys for the bound device.`
+                  ),
+                React.createElement(
+                  "div",
+                  { className: "account-row" },
+                  React.createElement("strong", null, "User internal ID"),
+                  React.createElement("span", { className: user && typeof user.id === "string" ? "mono-value wrap-safe" : "muted" }, user && typeof user.id === "string" ? user.id : "Unavailable")
+                ),
+                React.createElement(
+                  "div",
+                  { className: "account-row" },
+                  React.createElement("strong", null, "Registered device ID"),
+                  React.createElement("span", { className: deviceId ? "mono-value wrap-safe" : "muted" }, deviceId || "Unavailable")
+                ),
+                React.createElement(
+                  "div",
+                  { className: "account-row" },
+                  React.createElement("strong", null, "Device key status"),
+                  React.createElement("span", null, keyStatus.present ? "Present" : "Missing")
+                ),
+                React.createElement(
+                  "div",
+                  { className: "account-row" },
+                  React.createElement("strong", null, "Key algorithm"),
+                  keyStatus.algorithm
+                    ? React.createElement(
+                        "div",
+                        { className: "algorithm-metadata" },
+                        algorithmRows.map((row) =>
+                          React.createElement(
+                            "span",
+                            { key: row.label, className: `algorithm-chip wrap-safe${row.isMonospace ? " mono-value" : ""}` },
+                            `${row.label}: ${row.value}`
+                          )
+                        )
+                      )
+                    : React.createElement("span", { className: "muted" }, "Unavailable")
+                ),
+                React.createElement(
+                  "div",
+                  { className: "account-row" },
+                  React.createElement("strong", null, "Key fingerprint"),
+                  React.createElement("span", { className: keyStatus.fingerprint ? "mono-value wrap-safe" : "muted" }, keyStatus.fingerprint || "Unavailable")
+                ),
+                React.createElement(
+                  "div",
+                  { className: "account-row" },
+                  React.createElement("strong", null, "Private key material"),
+                  React.createElement(
+                    "button",
+                    {
+                      type: "button",
+                      className: "secondary-button inline-button",
+                      onClick: () => setShowPrivateKeyDebug((current) => !current),
+                      disabled: !canShowPrivateKeyDebug,
+                    },
+                    showPrivateKeyDebug ? "Hide private key (debug)" : "Show private key (debug)"
+                  ),
+                  !canShowPrivateKeyDebug &&
+                    React.createElement("span", { className: "muted" }, "Debug key view is disabled outside non-production debug mode."),
+                  canShowPrivateKeyDebug &&
+                    !showPrivateKeyDebug &&
+                    React.createElement("span", { className: "muted" }, "Stored locally only; hidden by default"),
+                  canShowPrivateKeyDebug &&
+                    showPrivateKeyDebug &&
+                    React.createElement(
+                      React.Fragment,
+                      null,
+                      React.createElement("div", { className: "warning-box" }, "Temporary test view — remove before production."),
+                      React.createElement(
+                        "pre",
+                        { className: privateKeyDebugStatus ? "mono-value wrap-safe" : "muted" },
+                        privateKeyDebugStatus
+                      )
+                    )
+                ),
+                React.createElement(
+                  "div",
+                  { className: "conversation-panel" },
+                  React.createElement("h2", null, "1:1 conversation"),
+                  React.createElement(
+                    "label",
+                    null,
+                    "Recipient username",
+                    React.createElement("input", {
+                      value: recipientUsername,
+                      onChange: (event) => {
+                        setRecipientUsername(event.target.value);
+                        setChatError("");
+                        setMessages([]);
+                      },
+                      placeholder: "alice",
+                    })
+                  ),
+                  recipientError && React.createElement("div", { className: "error-box" }, recipientError),
+                  React.createElement(
+                    "label",
+                    null,
+                    "Recipient device",
+                    React.createElement(
+                      "select",
+                      {
+                        value: selectedRecipientDeviceId,
+                        onChange: (event) => {
+                          setSelectedRecipientDeviceId(event.target.value);
+                          setMessages([]);
+                          setChatStatus("");
+                        },
+                      },
+                      React.createElement("option", { value: "" }, recipientDevices.length > 0 ? "Select device" : "No devices"),
+                      recipientDevices.map((entry) =>
+                        React.createElement("option", { key: entry.deviceId, value: entry.deviceId }, `${entry.deviceId} · ${entry.fingerprint || "no fingerprint"}`)
+                      )
+                    )
+                  ),
+                  React.createElement("div", { className: "timestamp" }, `Conversation ID: ${conversationId || "Unavailable"}`),
+                  chatStatus && React.createElement("div", { className: "success-box" }, chatStatus),
+                  chatError && React.createElement("div", { className: "error-box" }, chatError),
+                  React.createElement(
+                    "div",
+                    { className: "message-list" },
+                    messages.length === 0 && React.createElement("div", { className: "muted" }, "No messages yet."),
+                    messages.map((entry) =>
+                      React.createElement(
+                        "div",
+                        { key: entry.id, className: `message-item ${entry.sender === "me" ? "me" : ""}` },
+                        React.createElement("strong", null, entry.sender === "me" ? "You" : "Peer"),
+                        React.createElement("div", null, entry.text),
+                        React.createElement("div", { className: "timestamp" }, `counter=${entry.counter}`)
+                      )
+                    )
+                  ),
+                  React.createElement(
+                    "label",
+                    null,
+                    "Message",
+                    React.createElement("textarea", {
+                      rows: 3,
+                      value: composerText,
+                      onChange: (event) => setComposerText(event.target.value),
+                      placeholder: "Write encrypted message",
+                    })
+                  ),
+                  React.createElement(
+                    "div",
+                    { className: "button-row" },
+                    React.createElement(
+                      "button",
+                      { type: "button", onClick: handleSendMessage, disabled: isSendingMessage || !selectedRecipientDeviceId || !composerText.trim() },
+                      isSendingMessage ? "Sending..." : "Send encrypted"
+                    ),
+                    React.createElement(
+                      "button",
+                      { type: "button", className: "secondary-button", onClick: pollConversationMessages, disabled: !selectedRecipientDeviceId },
+                      "Sync inbound"
+                    )
+                  )
+                ),
+                React.createElement(
+                  "div",
+                  { className: "device-card" },
+                  React.createElement(
+                    "div",
+                    { className: "section-header" },
+                    React.createElement("h2", null, "Current device"),
+                    React.createElement("span", { className: "count-badge" }, currentDevice ? "1" : "0")
+                  ),
+                  devicesLoading && React.createElement("p", { className: "muted" }, "Loading current device..."),
+                  !devicesLoading && devicesError && React.createElement("div", { className: "error-box" }, devicesError),
+                  !devicesLoading && !devicesError && !currentDevice &&
+                    React.createElement(
+                      "p",
+                      { className: "muted" },
+                      "No current device match was returned for this installation."
+                    ),
+                  !devicesLoading &&
+                    !devicesError &&
+                    currentDevice &&
+                    React.createElement(
+                      React.Fragment,
+                      null,
+                      React.createElement("strong", null, currentDevice.deviceName || "Unnamed device"),
+                      React.createElement("div", { className: "device-id" }, currentDevice.deviceId || "Unknown device ID"),
+                      React.createElement(
+                        "div",
+                        { className: "timestamp" },
+                        `Registered: ${formatTimestamp(currentDevice.createdAt)}`
+                      ),
+                      React.createElement(
+                        "div",
+                        { className: "timestamp" },
+                        `Last seen: ${formatTimestamp(currentDevice.lastSeenAt)}`
+                      )
+                    )
+                ),
+                React.createElement(
+                  "div",
+                  { className: "devices-list" },
+                  React.createElement(
+                    "div",
+                    { className: "section-header" },
+                    React.createElement("h2", null, "All registered devices"),
+                    React.createElement("span", { className: "count-badge" }, String(devices.length))
+                  ),
+                  devicesLoading && React.createElement("p", { className: "muted" }, "Loading registered devices..."),
+                  !devicesLoading && devicesError && React.createElement("div", { className: "error-box" }, devicesError),
+                  !devicesLoading && !devicesError && devices.length === 0 &&
+                    React.createElement("p", { className: "muted" }, "No registered devices found."),
+                  !devicesLoading &&
+                    !devicesError &&
+                    devices.length > 0 &&
+                    React.createElement(
+                      "ul",
+                      { className: "devices-list-items" },
+                      devices.map((entry, index) =>
+                        React.createElement(
+                          "li",
+                          {
+                            key: typeof entry?.deviceId === "string" ? entry.deviceId : `${entry?.deviceName ?? "device"}-${index}`,
+                            className: "devices-list-item",
+                          },
+                          React.createElement(
+                            "div",
+                            { className: "device-name-row" },
+                            React.createElement("strong", null, entry?.deviceName || "Unnamed device"),
+                            React.createElement(
+                              "div",
+                              { className: "device-actions" },
+                              entry?.isCurrentDevice && React.createElement("span", { className: "current-chip" }, "Current"),
+                              React.createElement(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "tiny-button",
+                                  disabled: deviceActionBusyId === entry?.deviceId,
+                                  onClick: () => handleRenameDevice(entry),
+                                },
+                                "Rename"
+                              ),
+                              React.createElement(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "tiny-button danger-button",
+                                  disabled: deviceActionBusyId === entry?.deviceId,
+                                  onClick: () => handleRevokeDevice(entry),
+                                },
+                                "Revoke"
+                              )
+                            )
+                          ),
+                          React.createElement("div", { className: "device-id" }, entry?.deviceId || "Unknown device ID"),
+                          React.createElement("div", { className: "timestamp" }, `Key: ${entry?.keyStatus?.present ? "Present" : "Missing"}`),
+                          React.createElement("div", { className: "timestamp" }, `Fingerprint: ${entry?.keyStatus?.fingerprint || "Unavailable"}`),
+                          React.createElement("div", { className: "timestamp" }, `Registered: ${formatTimestamp(entry?.createdAt)}`),
+                          React.createElement("div", { className: "timestamp" }, `Last seen: ${formatTimestamp(entry?.lastSeenAt)}`)
+                        )
+                      )
+                    )
+                )
+              )
+          )
+        );
+      }
+
+      function App() {
+        const route = useRoute();
+        const [gateStatus, setGateStatus] = useState(() => {
+          if (route.pathname === "/login" || route.pathname === "/" || route.pathname === "/register") {
+            return "idle";
+          }
+
+          return "checking";
+        });
+
+        React.useEffect(() => {
+          getOrCreateInstallationId();
+        }, []);
+
+        React.useEffect(() => {
+          let isActive = true;
+
+          const publicRoute = route.pathname === "/" || route.pathname === "/login" || route.pathname === "/register";
+
+          if (publicRoute) {
+            setGateStatus("idle");
+            return;
+          }
+
+          async function runGuard() {
+            setGateStatus("checking");
+
+            const status = await fetchCurrentDeviceStatus().catch(() => ({ status: "error" }));
+
+            if (!isActive) {
+              return;
+            }
+
+            if (status.status === "unauthorized") {
+              setGateStatus("blocked");
+              navigate("/login");
+              return;
+            }
+
+            if (status.status === "error") {
+              setGateStatus("blocked");
+              return;
+            }
+
+            if (status.isKnown) {
+              const keyStatus = await ensureKnownDeviceKeyMaterial(status);
+
+              if (keyStatus.status === "unauthorized") {
+                setGateStatus("blocked");
+                navigate("/login");
+                return;
+              }
+
+              if (keyStatus.status === "error") {
+                setGateStatus("blocked");
+                navigate("/device-setup", {
+                  message: keyStatus.message || "Unable to restore local device key material.",
+                  retryRequired: true,
+                });
+                return;
+              }
+
+              if (status.deviceId) {
+                saveStoredDeviceId(status.deviceId);
+              }
+              setGateStatus("allowed");
+              if (route.pathname === "/device-setup") {
+                navigate("/app");
+              }
+              return;
+            }
+
+            setGateStatus("blocked");
+            if (MAIN_APP_ROUTES.has(route.pathname)) {
+              navigate("/device-setup");
+            }
+          }
+
+          runGuard();
+
+          return () => {
+            isActive = false;
+          };
+        }, [route.pathname]);
+
+        if (gateStatus === "checking" && (route.pathname === "/app" || route.pathname === "/device-setup")) {
+          return React.createElement(
+            "main",
+            null,
+            React.createElement(
+              "section",
+              { className: "card" },
+              React.createElement("h1", null, "Checking device registration"),
+              React.createElement("p", { className: "muted" }, "Please wait...")
+            )
+          );
+        }
+
+        if (route.pathname === "/") {
+          return React.createElement(LoginPage, { route });
+        }
+
+        if (route.pathname === "/login") {
+          return React.createElement(LoginPage, { route });
+        }
+
+        if (route.pathname === "/register") {
+          return React.createElement(RegisterPage);
+        }
+
+        if (route.pathname === "/device-setup") {
+          return React.createElement(DeviceSetupPage, { route });
+        }
+
+        if (route.pathname === "/app") {
+          return React.createElement(AppHomePage, { route });
+        }
+
+        return React.createElement(LoginPage, { route });
+      }
+
+      createRoot(document.getElementById("root")).render(React.createElement(App));
+    </script>
+  </body>
+</html>
