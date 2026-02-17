@@ -7,6 +7,7 @@
   "scripts": {
     "start:web": "node --experimental-strip-types apps/web/server.ts",
     "start:api": "node --experimental-strip-types apps/api/src/index.ts",
-    "dev:all": "node -e \"const {spawn}=require('child_process'); const isWin=process.platform==='win32'; const cmd=isWin?'start-dev.bat':'./start-dev.sh'; const child=spawn(cmd,{stdio:'inherit',shell:true}); child.on('exit',code=>process.exit(code??0));\""
+    "dev:all": "node -e \"const {spawn}=require('child_process'); const isWin=process.platform==='win32'; const cmd=isWin?'start-dev.bat':'./start-dev.sh'; const child=spawn(cmd,{stdio:'inherit',shell:true}); child.on('exit',code=>process.exit(code??0));\"",
+    "lint": "npm run lint --workspaces --if-present"
   }
 }
