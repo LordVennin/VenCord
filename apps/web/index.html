@@ -912,7 +912,7 @@
             method: "POST",
             headers: { "Content-Type": "application/json", "x-device-id": localDeviceId },
             body: JSON.stringify({
-              recipientDeviceId: remoteDeviceId,
+              receiverDeviceId: remoteDeviceId,
               envelope: encrypted.envelope,
             }),
           });
@@ -3201,7 +3201,7 @@
               method: "POST",
               headers: { "Content-Type": "application/json", "x-device-id": localDeviceId },
               body: JSON.stringify({
-                recipientDeviceId: selectedRecipientDeviceId,
+                receiverDeviceId: selectedRecipientDeviceId,
                 envelope: encrypted.envelope,
               }),
             });
