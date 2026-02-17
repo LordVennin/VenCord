@@ -3004,19 +3004,25 @@
             return;
           }
 
-          if (!selectedRecipientDeviceId || !conversationId) {
+          const localDeviceId = readStoredDeviceId();
+          const recipient = recipientDevices.find((entry) => entry?.deviceId === selectedRecipientDeviceId);
+
+          if (!selectedRecipientDeviceId || !conversationId || !localDeviceId || !recipient) {
+            if (NODE_ENV !== "production" && selectedRecipientDeviceId && conversationId && (!localDeviceId || !recipient)) {
+              console.debug("[inbound-sync] skipping poll due to missing local or recipient device", {
+                conversationId,
+                selectedRecipientDeviceId,
+                hasLocalDeviceId: Boolean(localDeviceId),
+                hasRecipient: Boolean(recipient),
+              });
+            }
+
             return;
           }
 
           inboundSyncInFlightRef.current = true;
 
-          const localDeviceId = readStoredDeviceId();
           const installationId = getOrCreateInstallationId();
-          const recipient = recipientDevices.find((entry) => entry?.deviceId === selectedRecipientDeviceId);
-
-          if (!localDeviceId || !recipient) {
-            return;
-          }
 
           try {
             setChatError("");
