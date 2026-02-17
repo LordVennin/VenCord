@@ -253,6 +253,31 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
   const deviceInboxBody = (await deviceInboxResponse.json()) as { count: number };
   assert.equal(deviceInboxBody.count, 2);
 
+  const conversationSummariesResponse = await fetch(`${API_BASE}/conversations/summaries?installationId=${encodeURIComponent(receiver.installationId)}`, {
+    headers: {
+      Authorization: `Bearer ${receiver.token}`,
+      "x-device-id": receiver.deviceId,
+    },
+  });
+
+  assert.equal(conversationSummariesResponse.status, 200);
+  const conversationSummariesBody = (await conversationSummariesResponse.json()) as {
+    count: number;
+    summaries: Array<{
+      conversationId: string;
+      unreadCount: number;
+      peer: { username: string; deviceId: string };
+      lastMessage: { id: string; preview: string };
+    }>;
+  };
+  assert.equal(conversationSummariesBody.count, 1);
+  assert.equal(conversationSummariesBody.summaries[0]?.conversationId, "conv-1");
+  assert.equal(conversationSummariesBody.summaries[0]?.peer.username, "sender_user");
+  assert.equal(conversationSummariesBody.summaries[0]?.peer.deviceId, sender.deviceId);
+  assert.equal(conversationSummariesBody.summaries[0]?.lastMessage.id, "msg-2");
+  assert.equal(conversationSummariesBody.summaries[0]?.unreadCount, 2);
+  assert.match(conversationSummariesBody.summaries[0]?.lastMessage.preview ?? "", /Encrypted message/);
+
   const wrongMetadataResponse = await fetch(`${API_BASE}/conversations/conv-2/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
     method: "POST",
     headers: {
