@@ -50,12 +50,11 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
   });
 
 
-  const webRouteRedirectResponse = await fetch(`${API_BASE}/login?next=%2Fapp`, {
-    redirect: "manual",
-  });
-
-  assert.equal(webRouteRedirectResponse.status, 302);
-  assert.equal(webRouteRedirectResponse.headers.get("location"), "http://localhost:3000/login?next=%2Fapp");
+  const embeddedLoginResponse = await fetch(`${API_BASE}/login`);
+  assert.equal(embeddedLoginResponse.status, 200);
+  const embeddedLoginHtml = await embeddedLoginResponse.text();
+  assert.match(embeddedLoginHtml, /<title>Auth App<\/title>/);
+  assert.match(embeddedLoginHtml, /id="root"/);
 
   const registerResponse = await fetch(`${API_BASE}/auth/register`, {
     method: "POST",

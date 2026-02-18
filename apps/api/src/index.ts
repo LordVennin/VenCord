@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { readFile } from "node:fs/promises";
 
 import { createSessionToken, requireAuth } from "./auth.ts";
 import { createDatabase } from "./db.ts";
@@ -24,6 +25,24 @@ const ratchetSessionRepository = new RatchetSessionRepository(db);
 const PASSWORD_HASHING_ALGORITHM = "scrypt";
 const SALT_BYTES = 16;
 const KEY_BYTES = 64;
+
+const webAppPaths = new Set(["/", "/login", "/register", "/app", "/device-setup"]);
+
+async function serveEmbeddedWebApp(res: ServerResponse): Promise<boolean> {
+  try {
+    const htmlTemplate = await readFile(new URL("../../web/index.html", import.meta.url), "utf-8");
+    const html = htmlTemplate
+      .replace("__NODE_ENV__", String(process.env.NODE_ENV ?? "production"))
+      .replace("__SHOW_PRIVATE_KEY_DEBUG__", String(process.env.VITE_SHOW_PRIVATE_KEY_DEBUG ?? "false"));
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(html);
+    return true;
+  } catch (error) {
+    console.error("Unable to serve embedded web app", error);
+    sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Unable to load web app shell." });
+    return false;
+  }
+}
 
 class PasswordHashingError extends Error {
   constructor() {
@@ -646,12 +665,8 @@ function canonicalizeConversationId(rawConversationId: string): string {
 const server = createServer(async (req, res) => {
   const requestUrl = new URL(req.url ?? "/", `http://localhost:${port}`);
 
-  const webAppPaths = new Set(["/", "/login", "/register", "/app", "/device-setup"]);
-
   if (req.method === "GET" && webAppPaths.has(requestUrl.pathname)) {
-    const location = `${webBaseUrl}${requestUrl.pathname}${requestUrl.search || ""}`;
-    res.writeHead(302, { Location: location });
-    res.end();
+    await serveEmbeddedWebApp(res);
     return;
   }
 
