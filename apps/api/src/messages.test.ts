@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -96,6 +96,39 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
   });
 
   assert.equal(invalidPlaintextResponse.status, 400);
+
+  const missingReceiverResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({
+      envelope: {
+        envelopeVersion: "v1",
+        algorithmVersion: "aead-aes-256-gcm-v1",
+        senderDeviceId: sender.deviceId,
+        keySessionRef: "session-a:epoch:0",
+        nonce: "bm9uY2Utb25l",
+        ciphertext: "Y2lwaGVydGV4dC1vbmU=",
+        authTag: "YXV0aC10YWctb25l",
+        aad: {
+          conversationId: "conv-1",
+          senderId: sender.deviceId,
+          messageId: "msg-missing-receiver",
+          timestampBucket: "2026-03-06T12:00Z",
+        },
+        ratchet: {
+          messageCounter: 1,
+          receiveCounterHint: 0,
+          keyEpoch: 0,
+        },
+      },
+    }),
+  });
+
+  assert.equal(missingReceiverResponse.status, 400);
 
   const envelopeBody = {
     receiverDeviceId: receiver.deviceId,
