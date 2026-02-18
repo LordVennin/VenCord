@@ -97,6 +97,108 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
 
   assert.equal(invalidPlaintextResponse.status, 400);
 
+  const missingReceiverResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({
+      envelope: {
+        envelopeVersion: "v1",
+        algorithmVersion: "aead-aes-256-gcm-v1",
+        senderDeviceId: sender.deviceId,
+        keySessionRef: "session-a:epoch:0",
+        nonce: "bm9uY2Utb25l",
+        ciphertext: "Y2lwaGVydGV4dC1vbmU=",
+        authTag: "YXV0aC10YWctb25l",
+        aad: {
+          conversationId: "conv-1",
+          senderId: sender.deviceId,
+          messageId: "msg-missing-receiver",
+          timestampBucket: "2026-03-06T12:00Z",
+        },
+        ratchet: {
+          messageCounter: 1,
+          receiveCounterHint: 0,
+          keyEpoch: 0,
+        },
+      },
+    }),
+  });
+
+  assert.equal(missingReceiverResponse.status, 400);
+
+  const emptyLegacyAliasReceiverResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({
+      recipientDeviceId: "   ",
+      envelope: {
+        envelopeVersion: "v1",
+        algorithmVersion: "aead-aes-256-gcm-v1",
+        senderDeviceId: sender.deviceId,
+        keySessionRef: "session-a:epoch:0",
+        nonce: "bm9uY2UtZW1wdHktYWxpYXM=",
+        ciphertext: "Y2lwaGVydGV4dC1lbXB0eS1hbGlhcw==",
+        authTag: "YXV0aC10YWctZW1wdHktYWxpYXM=",
+        aad: {
+          conversationId: "conv-1",
+          senderId: sender.deviceId,
+          messageId: "msg-empty-alias",
+          timestampBucket: "2026-03-06T12:00Z",
+        },
+        ratchet: {
+          messageCounter: 1,
+          receiveCounterHint: 0,
+          keyEpoch: 0,
+        },
+      },
+    }),
+  });
+
+  assert.equal(emptyLegacyAliasReceiverResponse.status, 400);
+
+  const invalidPrimaryReceiverWithAliasResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({
+      receiverDeviceId: "   ",
+      recipientDeviceId: receiver.deviceId,
+      envelope: {
+        envelopeVersion: "v1",
+        algorithmVersion: "aead-aes-256-gcm-v1",
+        senderDeviceId: sender.deviceId,
+        keySessionRef: "session-a:epoch:0",
+        nonce: "bm9uY2UtaW52YWxpZC1wcmltYXJ5",
+        ciphertext: "Y2lwaGVydGV4dC1pbnZhbGlkLXByaW1hcnk=",
+        authTag: "YXV0aC10YWctaW52YWxpZC1wcmltYXJ5",
+        aad: {
+          conversationId: "conv-1",
+          senderId: sender.deviceId,
+          messageId: "msg-invalid-primary",
+          timestampBucket: "2026-03-06T12:00Z",
+        },
+        ratchet: {
+          messageCounter: 1,
+          receiveCounterHint: 0,
+          keyEpoch: 0,
+        },
+      },
+    }),
+  });
+
+  assert.equal(invalidPrimaryReceiverWithAliasResponse.status, 400);
+
   const envelopeBody = {
     receiverDeviceId: receiver.deviceId,
     envelope: {
@@ -116,6 +218,30 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
       ratchet: {
         messageCounter: 1,
         receiveCounterHint: 0,
+        keyEpoch: 0,
+      },
+    },
+  };
+
+  const legacyAliasEnvelopeBody = {
+    recipientDeviceId: receiver.deviceId,
+    envelope: {
+      envelopeVersion: "v1",
+      algorithmVersion: "aead-aes-256-gcm-v1",
+      senderDeviceId: sender.deviceId,
+      keySessionRef: "session-a:epoch:0",
+      nonce: "bm9uY2UtdHdv",
+      ciphertext: "Y2lwaGVydGV4dC10d28=",
+      authTag: "YXV0aC10YWctdHdv",
+      aad: {
+        conversationId: "conv-1",
+        senderId: sender.deviceId,
+        messageId: "msg-legacy-alias",
+        timestampBucket: "2026-03-06T12:01Z",
+      },
+      ratchet: {
+        messageCounter: 2,
+        receiveCounterHint: 1,
         keyEpoch: 0,
       },
     },
@@ -152,6 +278,21 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
   assert.equal(retryStoreBody.idempotent, true);
   assert.equal(retryStoreBody.serverTimestamp, firstStoreBody.serverTimestamp);
 
+  const legacyAliasStoreResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify(legacyAliasEnvelopeBody),
+  });
+
+  assert.equal(legacyAliasStoreResponse.status, 201);
+  const legacyAliasStoreBody = (await legacyAliasStoreResponse.json()) as { storedMessageId: string; idempotent: boolean };
+  assert.equal(legacyAliasStoreBody.storedMessageId, "msg-legacy-alias");
+  assert.equal(legacyAliasStoreBody.idempotent, false);
+
   const conversationInboxResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(receiver.installationId)}`, {
     headers: {
       Authorization: `Bearer ${receiver.token}`,
@@ -164,9 +305,11 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
     count: number;
     envelopes: Array<{ messageId: string; envelope: { aad: { messageId: string } } }>;
   };
-  assert.equal(conversationInboxBody.count, 1);
+  assert.equal(conversationInboxBody.count, 2);
   assert.equal(conversationInboxBody.envelopes[0]?.messageId, "msg-1");
   assert.equal(conversationInboxBody.envelopes[0]?.envelope.aad.messageId, "msg-1");
+  assert.equal(conversationInboxBody.envelopes[1]?.messageId, "msg-legacy-alias");
+  assert.equal(conversationInboxBody.envelopes[1]?.envelope.aad.messageId, "msg-legacy-alias");
 
   const deviceInboxResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}`, {
     headers: {
@@ -177,7 +320,7 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
 
   assert.equal(deviceInboxResponse.status, 200);
   const deviceInboxBody = (await deviceInboxResponse.json()) as { count: number };
-  assert.equal(deviceInboxBody.count, 1);
+  assert.equal(deviceInboxBody.count, 2);
 
   const wrongMetadataResponse = await fetch(`${API_BASE}/conversations/conv-2/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
     method: "POST",
