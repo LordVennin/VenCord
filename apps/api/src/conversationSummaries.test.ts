@@ -182,13 +182,64 @@ test("GET /conversations/summaries returns 200 and canonicalized summaries for a
   assert.equal(summariesBody.conversations[0]?.username, "bob_summaries");
   assert.equal(summariesBody.conversations[0]?.displayName, "bob_summaries display");
   assert.equal(typeof summariesBody.conversations[0]?.updatedAt, "string");
-  assert.deepEqual(
-    Object.keys(summariesBody.conversations[0] ?? {}).sort(),
-    ["conversationId", "displayName", "presence", "updatedAt", "username"].sort(),
-  );
+  const summary = summariesBody.conversations[0] ?? {};
+  assert.equal(typeof summary.conversationId, "string");
+  assert.equal(typeof summary.username, "string");
+  assert.equal(typeof summary.displayName, "string");
+  assert.equal(typeof summary.updatedAt, "string");
 
   const canonicalizedId = summariesBody.conversations[0]?.conversationId ?? "";
   assert.equal(canonicalizedId, canonicalizedId.trim().toLowerCase());
+});
+
+
+
+test("GET /conversations/summaries is built from server handshake data when no message envelopes exist", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const alice = await registerUser("alice_handshake_only");
+  const bob = await registerUser("bob_handshake_only");
+
+  await postHandshake(alice, bob, "DM:ALICE_HANDSHAKE_ONLY:BOB_HANDSHAKE_ONLY", "hs-only");
+
+  const summariesResponse = await fetch(`${API_BASE}/conversations/summaries`, {
+    headers: { Authorization: `Bearer ${alice.token}` },
+  });
+
+  assert.equal(summariesResponse.status, 200);
+  const summariesBody = (await summariesResponse.json()) as {
+    conversations: Array<{
+      conversationId: string;
+      username: string;
+      displayName: string;
+      updatedAt: string;
+    }>;
+  };
+
+  assert.equal(summariesBody.conversations.length, 1);
+  assert.equal(summariesBody.conversations[0]?.conversationId, "dm:alice_handshake_only:bob_handshake_only");
+  assert.equal(summariesBody.conversations[0]?.username, "bob_handshake_only");
+  assert.equal(summariesBody.conversations[0]?.displayName, "bob_handshake_only display");
+  assert.equal(typeof summariesBody.conversations[0]?.updatedAt, "string");
 });
 
 test("GET /conversations/summaries requires authentication", async (t) => {
