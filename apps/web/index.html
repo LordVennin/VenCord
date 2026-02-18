@@ -2879,6 +2879,7 @@
         const [conversationList, setConversationList] = useState([]);
         const [conversationListStatus, setConversationListStatus] = useState("");
         const [selectedConversationId, setSelectedConversationId] = useState("");
+        const [selectedChatUser, setSelectedChatUser] = useState(null);
         const [recipientDevices, setRecipientDevices] = useState([]);
         const [recipientError, setRecipientError] = useState("");
         const [selectedRecipientDeviceId, setSelectedRecipientDeviceId] = useState("");
@@ -3058,8 +3059,10 @@
         const canShowPrivateKeyDebug = true;
         const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
         const activeConversation = conversationList.find((entry) => entry.conversationId === selectedConversationId) || null;
-        const normalizedRecipientUsername = activeConversation?.username ? activeConversation.username.trim().toLowerCase() : "";
-        const conversationId = activeConversation?.conversationId || "";
+        const normalizedRecipientUsername =
+          (activeConversation?.username ? activeConversation.username.trim().toLowerCase() : "") ||
+          (selectedChatUser?.username ? selectedChatUser.username.trim().toLowerCase() : "");
+        const conversationId = selectedConversationId || activeConversation?.conversationId || "";
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -3207,9 +3210,7 @@
               setConversationListStatus(cacheInvalidated ? "Conversation cache reset after server identity change." : "");
               setConversationList(normalizedSummaries);
               setSelectedConversationId((current) =>
-                current && normalizedSummaries.some((entry) => entry.conversationId === current)
-                  ? current
-                  : normalizedSummaries[0]?.conversationId || ""
+                current || normalizedSummaries[0]?.conversationId || ""
               );
               return;
             } catch {
@@ -3219,7 +3220,6 @@
 
               setConversationListStatus("Unable to load conversation summaries.");
               setConversationList([]);
-              setSelectedConversationId("");
             }
           }
 
@@ -3270,6 +3270,13 @@
             return;
           }
 
+          setSelectedChatUser({
+            username: normalizedTargetUsername,
+            displayName: typeof entry.displayName === "string" ? entry.displayName : "",
+            userId: typeof entry.userId === "string" ? entry.userId : "",
+            presence: entry?.presence,
+            conversationId,
+          });
           setSelectedConversationId(conversationId);
           setMessages([]);
           setChatError("");
@@ -3769,6 +3776,13 @@
                           type: "button",
                           className: `conversation-list-item ${selectedConversationId === entry.conversationId ? "active" : ""}`,
                           onClick: () => {
+                            setSelectedChatUser({
+                              username: typeof entry.username === "string" ? entry.username : "",
+                              displayName: typeof entry.displayName === "string" ? entry.displayName : "",
+                              userId: typeof entry.userId === "string" ? entry.userId : "",
+                              presence: entry?.presence,
+                              conversationId: entry.conversationId,
+                            });
                             setSelectedConversationId(entry.conversationId);
                             setMessages([]);
                             setChatStatus("");
