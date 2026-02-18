@@ -2879,7 +2879,7 @@
         const [conversationList, setConversationList] = useState([]);
         const [conversationListStatus, setConversationListStatus] = useState("");
         const [activeConversationId, setActiveConversationId] = useState("");
-        const [activeChatUser, setActiveChatUser] = useState(null);
+        const [activeChatContext, setActiveChatContext] = useState(null);
         const [recipientDevices, setRecipientDevices] = useState([]);
         const [recipientError, setRecipientError] = useState("");
         const [selectedRecipientDeviceId, setSelectedRecipientDeviceId] = useState("");
@@ -3059,10 +3059,8 @@
         const canShowPrivateKeyDebug = true;
         const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
         const activeConversation = conversationList.find((entry) => entry.conversationId === activeConversationId) || null;
-        const normalizedRecipientUsername =
-          (activeChatUser?.username ? activeChatUser.username.trim().toLowerCase() : "") ||
-          (activeConversation?.username ? activeConversation.username.trim().toLowerCase() : "");
-        const conversationId = activeConversationId || activeConversation?.conversationId || "";
+        const normalizedRecipientUsername = activeChatContext?.username ? activeChatContext.username.trim().toLowerCase() : "";
+        const conversationId = activeChatContext?.conversationId || "";
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -3126,7 +3124,7 @@
             setConversationList([]);
             setConversationListStatus("");
             setActiveConversationId("");
-            setActiveChatUser(null);
+            setActiveChatContext(null);
             return;
           }
 
@@ -3210,17 +3208,45 @@
 
               setConversationListStatus(cacheInvalidated ? "Conversation cache reset after server identity change." : "");
               setConversationList(normalizedSummaries);
-              setActiveConversationId((current) =>
-                current || normalizedSummaries[0]?.conversationId || ""
-              );
+              setActiveConversationId((current) => current || normalizedSummaries[0]?.conversationId || "");
+              setActiveChatContext((current) => {
+                if (current?.conversationId) {
+                  const matchingSummary = normalizedSummaries.find((entry) => entry.conversationId === current.conversationId);
+
+                  if (!matchingSummary) {
+                    return current;
+                  }
+
+                  return {
+                    ...current,
+                    username: typeof matchingSummary.username === "string" ? matchingSummary.username : current.username,
+                    displayName: typeof matchingSummary.displayName === "string" ? matchingSummary.displayName : current.displayName,
+                    userId: typeof matchingSummary.userId === "string" ? matchingSummary.userId : current.userId,
+                    presence: matchingSummary?.presence,
+                  };
+                }
+
+                const firstSummary = normalizedSummaries[0];
+
+                if (!firstSummary) {
+                  return null;
+                }
+
+                return {
+                  username: typeof firstSummary.username === "string" ? firstSummary.username : "",
+                  displayName: typeof firstSummary.displayName === "string" ? firstSummary.displayName : "",
+                  userId: typeof firstSummary.userId === "string" ? firstSummary.userId : "",
+                  presence: firstSummary?.presence,
+                  conversationId: firstSummary.conversationId,
+                };
+              });
               return;
             } catch {
               if (!isActive) {
                 return;
               }
 
-              setConversationListStatus("Unable to load conversation summaries.");
-              setConversationList([]);
+              setConversationListStatus("Unable to load conversation summaries. Active chat context remains available.");
             }
           }
 
@@ -3271,7 +3297,7 @@
             return;
           }
 
-          setActiveChatUser({
+          setActiveChatContext({
             username: normalizedTargetUsername,
             displayName: typeof entry.displayName === "string" ? entry.displayName : "",
             userId: typeof entry.userId === "string" ? entry.userId : "",
@@ -3777,7 +3803,7 @@
                           type: "button",
                           className: `conversation-list-item ${activeConversationId === entry.conversationId ? "active" : ""}`,
                           onClick: () => {
-                            setActiveChatUser({
+                            setActiveChatContext({
                               username: typeof entry.username === "string" ? entry.username : "",
                               displayName: typeof entry.displayName === "string" ? entry.displayName : "",
                               userId: typeof entry.userId === "string" ? entry.userId : "",
