@@ -432,16 +432,14 @@ function validateEncryptedEnvelopePayload(body: unknown): {
   const payload = assertObject(body, "body") as ConversationMessagePostBody;
 
   // DEPRECATED: accept `recipientDeviceId` as a backward-compatible alias during client rollout.
-  // Remove this alias support once all clients have migrated to `receiverDeviceId`.
-  if (payload.receiverDeviceId === undefined && payload.recipientDeviceId !== undefined) {
-    payload.receiverDeviceId = payload.recipientDeviceId;
-  }
+  // Remove this fallback once all clients have migrated to `receiverDeviceId`.
+  const normalizedReceiverDeviceId = payload.receiverDeviceId === undefined ? payload.recipientDeviceId : payload.receiverDeviceId;
 
   if (payload.plaintext !== undefined || payload.message !== undefined || payload.text !== undefined) {
     throw new BadRequestError("plaintext fields are not allowed for encrypted message envelopes");
   }
 
-  const receiverDeviceId = assertString(payload.receiverDeviceId, "receiverDeviceId");
+  const receiverDeviceId = assertString(normalizedReceiverDeviceId, "receiverDeviceId");
   const envelopeObj = assertObject(payload.envelope, "envelope");
 
   const aad = assertObject(envelopeObj.aad, "envelope.aad");
