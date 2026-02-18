@@ -1770,8 +1770,55 @@
         return `dm:${[normalizedLocal, normalizedRemote].sort().join(":")}`;
       }
 
-      function normalizeConversationId(value) {
-        return typeof value === "string" ? value.trim().toLowerCase() : "";
+      function normalizeConversationRecord(entry) {
+        if (!entry || typeof entry !== "object") {
+          return null;
+        }
+
+        const conversationId = typeof entry.conversationId === "string" ? entry.conversationId.trim().toLowerCase() : "";
+
+        if (!conversationId) {
+          return null;
+        }
+
+        const username = typeof entry.username === "string" ? entry.username.trim().toLowerCase() : "";
+        const displayName = typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName.trim() : username;
+        const updatedAt = typeof entry.updatedAt === "string" && entry.updatedAt.trim() ? entry.updatedAt : new Date().toISOString();
+        const createdAt = typeof entry.createdAt === "string" && entry.createdAt.trim() ? entry.createdAt : updatedAt;
+
+        return {
+          ...entry,
+          conversationId,
+          username,
+          displayName,
+          updatedAt,
+          createdAt,
+        };
+      }
+
+      function readStoredConversations(localUsername) {
+        if (typeof window === "undefined") {
+          return [];
+        }
+
+        const key = buildConversationListStorageKey(localUsername);
+
+        if (!key.endsWith(":")) {
+          try {
+            const raw = window.localStorage.getItem(key);
+            const parsed = raw ? JSON.parse(raw) : [];
+
+            if (!Array.isArray(parsed)) {
+              return [];
+            }
+
+            return parsed.map((entry) => normalizeConversationRecord(entry)).filter((entry) => entry !== null);
+          } catch {
+            return [];
+          }
+        }
+
+        return [];
       }
 
       function normalizeUsername(value) {
@@ -2812,9 +2859,9 @@
         const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
         const canShowPrivateKeyDebug = true;
         const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
-        const activeConversation = conversationList.find((entry) => entry.conversationId === activeConversationId) || null;
-        const normalizedRecipientUsername = activeChatContext?.username ? activeChatContext.username.trim().toLowerCase() : "";
-        const conversationId = activeChatContext?.conversationId || "";
+        const activeConversation = conversationList.find((entry) => entry && entry.conversationId === selectedConversationId) || null;
+        const normalizedRecipientUsername = typeof activeConversation?.username === "string" ? activeConversation.username.trim().toLowerCase() : "";
+        const conversationId = typeof activeConversation?.conversationId === "string" ? activeConversation.conversationId : "";
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -2961,12 +3008,18 @@
                 }
 
                 const existing = byId.get(summaryConversationId) || {};
-                byId.set(summaryConversationId, {
+                const normalizedSummary = normalizeConversationRecord({
                   ...existing,
                   ...summary,
                   conversationId: summaryConversationId,
                   updatedAt: typeof summary.updatedAt === "string" ? summary.updatedAt : existing.updatedAt || new Date().toISOString(),
                 });
+
+                if (!normalizedSummary) {
+                  continue;
+                }
+
+                byId.set(summaryConversationId, normalizedSummary);
               }
             } catch {
               // offline or endpoint unavailable: keep local-only entries
@@ -3045,10 +3098,16 @@
             username: normalizedTargetUsername,
             displayName: typeof entry.displayName === "string" ? entry.displayName : "",
             userId: typeof entry.userId === "string" ? entry.userId : "",
-            presence: entry?.presence,
-            conversationId,
-          });
-          setActiveConversationId(conversationId);
+            username: entry.username.trim().toLowerCase(),
+            displayName: typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName.trim() : entry.username,
+            presence: entry && typeof entry === "object" ? entry.presence || null : null,
+            updatedAt: nowIso,
+            createdAt: nowIso,
+          };
+
+          const next = upsertStoredConversation(localUsername, normalizeConversationRecord(record) || record);
+          setConversationList(next);
+          setSelectedConversationId(conversationId);
           setMessages([]);
           setChatError("");
           setChatStatus("Conversation ready. You can send a message when recipient keys are available.");
@@ -3539,7 +3598,7 @@
                     React.createElement("strong", null, "Conversations"),
                     conversationListStatus && React.createElement("div", { className: "warning-box" }, conversationListStatus),
                     conversationList.length === 0 && React.createElement("div", { className: "muted" }, "No conversations yet."),
-                    conversationList.map((entry) =>
+                    conversationList.filter((entry) => entry && typeof entry.conversationId === "string").map((entry) =>
                       React.createElement(
                         "button",
                         {
