@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -286,6 +286,18 @@ test("conversation summaries endpoint returns canonical conversation rows for au
   const beta = await registerUser("beta_user", "install-1");
   const gamma = await registerUser("gamma_user", "install-1");
 
+  const emptySummariesResponse = await fetch(`${API_BASE}/conversations/summaries`, {
+    headers: {
+      Authorization: `Bearer ${alpha.token}`,
+    },
+  });
+
+  assert.equal(emptySummariesResponse.status, 200);
+  const emptySummariesBody = (await emptySummariesResponse.json()) as {
+    conversations: Array<{ conversationId: string }>;
+  };
+  assert.deepEqual(emptySummariesBody.conversations, []);
+
   const envelopeToBeta = {
     receiverDeviceId: beta.deviceId,
     envelope: {
@@ -371,4 +383,7 @@ test("conversation summaries endpoint returns canonical conversation rows for au
 
   const gammaSummary = summariesBody.conversations.find((row) => row.conversationId === "dm:alpha_user:gamma_user");
   assert.equal(gammaSummary?.username, "gamma_user");
+
+  const localStorageConversationKeyPattern = /localStorage\s*\.\s*(?:getItem|setItem|removeItem)\s*\(\s*[^\n)]*conversation/i;
+  assert.equal(localStorageConversationKeyPattern.test(readFileSync(new URL("../../web/index.html", import.meta.url), "utf8")), false);
 });
