@@ -2817,6 +2817,19 @@
         const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
         const selectedConversationEntry = conversationList.find((entry) => entry && entry.conversationId === selectedConversationId) || null;
         const activeConversation = selectedConversationEntry || (directConversationTarget && directConversationTarget.conversationId === selectedConversationId ? directConversationTarget : null);
+        const sidebarConversations = (() => {
+          const byId = new Map(
+            conversationList
+              .filter((entry) => entry && typeof entry.conversationId === "string")
+              .map((entry) => [entry.conversationId, entry])
+          );
+
+          if (directConversationTarget && typeof directConversationTarget.conversationId === "string") {
+            byId.set(directConversationTarget.conversationId, directConversationTarget);
+          }
+
+          return Array.from(byId.values()).sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+        })();
         const normalizedRecipientUsername = typeof activeConversation?.username === "string" ? activeConversation.username.trim().toLowerCase() : "";
         const conversationId = typeof activeConversation?.conversationId === "string" ? activeConversation.conversationId : "";
 
@@ -2885,34 +2898,7 @@
               return false;
             }
 
-            const now = Date.now();
-            const elapsed = now - conversationRefreshLastRunAtRef.current;
-
-            if (!immediate && elapsed < refreshDelayMs) {
-              if (!conversationRefreshTimeoutRef.current) {
-                conversationRefreshTimeoutRef.current = setTimeout(() => {
-                  conversationRefreshTimeoutRef.current = null;
-                  refreshConversationSummaries();
-                }, refreshDelayMs - elapsed);
-              }
-
-              return false;
-            }
-
-            if (conversationRefreshInFlightRef.current) {
-              conversationRefreshQueuedRef.current = true;
-              return false;
-            }
-
-            if (conversationRefreshTimeoutRef.current) {
-              clearTimeout(conversationRefreshTimeoutRef.current);
-              conversationRefreshTimeoutRef.current = null;
-            }
-
-            conversationRefreshInFlightRef.current = true;
-            conversationRefreshLastRunAtRef.current = Date.now();
-            const token = conversationRefreshTokenRef.current;
-
+          async function loadConversations() {
             try {
               const response = await fetch("/conversations/summaries");
               const body = await response.json().catch(() => ({}));
@@ -2927,8 +2913,8 @@
                 .filter((entry) => entry !== null)
                 .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
 
-              if (token !== conversationRefreshTokenRef.current || !localUsername) {
-                return false;
+              if (!isActive) {
+                return;
               }
 
               setConversationList(normalized);
@@ -2944,37 +2930,16 @@
                   return current;
                 }
 
-                return normalized[0]?.conversationId || "";
+                return normalized[0]?.conversationId || current || "";
               });
-
-              return true;
             } catch {
-              return false;
-            } finally {
-              conversationRefreshInFlightRef.current = false;
-
-              if (conversationRefreshQueuedRef.current) {
-                conversationRefreshQueuedRef.current = false;
-                refreshConversationSummaries();
+              if (!isActive) {
+                return;
               }
+
+              setConversationList([]);
+              setSelectedConversationId((current) => current || "");
             }
-          },
-          [localUsername]
-        );
-
-        React.useEffect(() => {
-          conversationRefreshTokenRef.current += 1;
-          conversationRefreshQueuedRef.current = false;
-
-          if (conversationRefreshTimeoutRef.current) {
-            clearTimeout(conversationRefreshTimeoutRef.current);
-            conversationRefreshTimeoutRef.current = null;
-          }
-
-          if (!localUsername) {
-            setConversationList([]);
-            setSelectedConversationId("");
-            return;
           }
 
           refreshConversationSummaries({ immediate: true });
@@ -3538,8 +3503,8 @@
                     "div",
                     { className: "conversation-list" },
                     React.createElement("strong", null, "Conversations"),
-                    conversationList.length === 0 && React.createElement("div", { className: "muted" }, "No conversations yet."),
-                    conversationList.filter((entry) => entry && typeof entry.conversationId === "string").map((entry) =>
+                    sidebarConversations.length === 0 && React.createElement("div", { className: "muted" }, "No conversations yet."),
+                    sidebarConversations.map((entry) =>
                       React.createElement(
                         "button",
                         {
