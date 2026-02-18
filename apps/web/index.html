@@ -1759,10 +1759,6 @@
         }
       }
 
-      function buildConversationListStorageKey(localUsername) {
-        return `conversation_list_v1:${(localUsername || "").trim().toLowerCase()}`;
-      }
-
       function deriveConversationIdFromUsernames(localUsername, remoteUsername) {
         const normalizedLocal = (localUsername || "").trim().toLowerCase();
         const normalizedRemote = (remoteUsername || "").trim().toLowerCase();
@@ -1774,48 +1770,22 @@
         return `dm:${[normalizedLocal, normalizedRemote].sort().join(":")}`;
       }
 
-      function readStoredConversations(localUsername) {
-        if (typeof window === "undefined") {
-          return [];
-        }
-
-        const key = buildConversationListStorageKey(localUsername);
-
-        if (!key.endsWith(":")) {
-          try {
-            const raw = window.localStorage.getItem(key);
-            const parsed = raw ? JSON.parse(raw) : [];
-
-            if (!Array.isArray(parsed)) {
-              return [];
-            }
-
-            return parsed.filter((entry) => entry && typeof entry === "object" && typeof entry.conversationId === "string");
-          } catch {
-            return [];
-          }
-        }
-
-        return [];
+      function normalizeConversationId(value) {
+        return typeof value === "string" ? value.trim().toLowerCase() : "";
       }
 
-      function saveStoredConversations(localUsername, conversations) {
-        if (typeof window === "undefined") {
-          return;
-        }
-
-        const key = buildConversationListStorageKey(localUsername);
-
-        if (key.endsWith(":")) {
-          return;
-        }
-
-        try {
-          window.localStorage.setItem(key, JSON.stringify(conversations));
-        } catch {
-          // noop
-        }
+      function normalizeUsername(value) {
+        return typeof value === "string" ? value.trim().toLowerCase() : "";
       }
+
+      function normalizeConversationRecord(entry) {
+        const normalizedConversationId = normalizeConversationId(entry?.conversationId);
+
+        if (!normalizedConversationId) {
+          return null;
+        }
+
+        const normalizedUsername = normalizeUsername(entry?.username);
 
       function upsertStoredConversation(localUsername, record) {
         const existing = readStoredConversations(localUsername);
@@ -2661,7 +2631,9 @@
         const [recipientSearchError, setRecipientSearchError] = useState("");
         const [isSearchingRecipients, setIsSearchingRecipients] = useState(false);
         const [conversationList, setConversationList] = useState([]);
-        const [selectedConversationId, setSelectedConversationId] = useState("");
+        const [conversationListStatus, setConversationListStatus] = useState("");
+        const [activeConversationId, setActiveConversationId] = useState("");
+        const [activeChatContext, setActiveChatContext] = useState(null);
         const [recipientDevices, setRecipientDevices] = useState([]);
         const [recipientError, setRecipientError] = useState("");
         const [selectedRecipientDeviceId, setSelectedRecipientDeviceId] = useState("");
@@ -2840,9 +2812,9 @@
         const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
         const canShowPrivateKeyDebug = true;
         const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
-        const activeConversation = conversationList.find((entry) => entry.conversationId === selectedConversationId) || null;
-        const normalizedRecipientUsername = activeConversation?.username ? activeConversation.username.trim().toLowerCase() : "";
-        const conversationId = activeConversation?.conversationId || "";
+        const activeConversation = conversationList.find((entry) => entry.conversationId === activeConversationId) || null;
+        const normalizedRecipientUsername = activeChatContext?.username ? activeChatContext.username.trim().toLowerCase() : "";
+        const conversationId = activeChatContext?.conversationId || "";
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -2903,7 +2875,9 @@
         React.useEffect(() => {
           if (!localUsername) {
             setConversationList([]);
-            setSelectedConversationId("");
+            setConversationListStatus("");
+            setActiveConversationId("");
+            setActiveChatContext(null);
             return;
           }
 
@@ -2920,10 +2894,63 @@
             try {
               const response = await fetch("/conversations/summaries");
               const body = await response.json().catch(() => ({}));
-              const summaries = Array.isArray(body?.conversations) ? body.conversations : [];
 
-              for (const summary of summaries) {
-                if (!summary || typeof summary !== "object" || typeof summary.conversationId !== "string") {
+              if (!response.ok) {
+                throw new Error(typeof body?.message === "string" ? body.message : "Unable to load conversation summaries.");
+              }
+
+              const summaries = Array.isArray(body?.conversations) ? body.conversations : [];
+              const normalizedSummaries = summaries
+                .map((summary) => {
+                  if (!summary || typeof summary !== "object" || typeof summary.conversationId !== "string") {
+                    return null;
+                  }
+
+                  const normalizedConversationId = normalizeConversationId(summary.conversationId);
+
+                  if (!normalizedConversationId) {
+                    return null;
+                  }
+
+                  return normalizeConversationRecord({
+                    ...summary,
+                    conversationId: normalizedConversationId,
+                    username: normalizeUsername(summary.username),
+                    userId: typeof summary.userId === "string" ? summary.userId.trim() : "",
+                    updatedAt: typeof summary.updatedAt === "string" && summary.updatedAt ? summary.updatedAt : new Date().toISOString(),
+                    isLocalDraft: false,
+                  });
+                })
+                .filter(Boolean)
+                .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+
+              if (!isActive) {
+                return;
+              }
+
+              setConversationListStatus("");
+              setConversationList(normalizedSummaries);
+              setActiveConversationId((current) => current || normalizedSummaries[0]?.conversationId || "");
+              setActiveChatContext((current) => {
+                if (current?.conversationId) {
+                  const matchingSummary = normalizedSummaries.find((entry) => entry.conversationId === current.conversationId);
+
+                  if (!matchingSummary) {
+                    return current;
+                  }
+
+                  return {
+                    ...current,
+                    username: typeof matchingSummary.username === "string" ? matchingSummary.username : current.username,
+                    displayName: typeof matchingSummary.displayName === "string" ? matchingSummary.displayName : current.displayName,
+                    userId: typeof matchingSummary.userId === "string" ? matchingSummary.userId : current.userId,
+                    presence: matchingSummary?.presence,
+                  };
+                }
+
+                const summaryConversationId = summary.conversationId.trim().toLowerCase();
+
+                if (!summaryConversationId) {
                   continue;
                 }
 
@@ -2945,15 +2972,26 @@
               // offline or endpoint unavailable: keep local-only entries
             }
 
-            const merged = Array.from(byId.values()).sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
-            saveStoredConversations(localUsername, merged);
+                if (!firstSummary) {
+                  return null;
+                }
 
-            if (!isActive) {
+                return {
+                  username: typeof firstSummary.username === "string" ? firstSummary.username : "",
+                  displayName: typeof firstSummary.displayName === "string" ? firstSummary.displayName : "",
+                  userId: typeof firstSummary.userId === "string" ? firstSummary.userId : "",
+                  presence: firstSummary?.presence,
+                  conversationId: firstSummary.conversationId,
+                };
+              });
               return;
-            }
+            } catch {
+              if (!isActive) {
+                return;
+              }
 
-            setConversationList(merged);
-            setSelectedConversationId((current) => (current && merged.some((entry) => entry.conversationId === current) ? current : merged[0]?.conversationId || ""));
+              setConversationListStatus("Unable to load conversation summaries. Active chat context remains available.");
+            }
           }
 
           loadConversations();
@@ -2996,26 +3034,21 @@
             return;
           }
 
-          const conversationId = deriveConversationIdFromUsernames(localUsername, entry.username);
+          const normalizedTargetUsername = normalizeUsername(entry.username);
+          const conversationId = deriveConversationIdFromUsernames(localUsername, normalizedTargetUsername);
 
           if (!conversationId) {
             return;
           }
 
-          const nowIso = new Date().toISOString();
-          const record = {
-            conversationId,
+          setActiveChatContext({
+            username: normalizedTargetUsername,
+            displayName: typeof entry.displayName === "string" ? entry.displayName : "",
             userId: typeof entry.userId === "string" ? entry.userId : "",
-            username: entry.username.trim().toLowerCase(),
-            displayName: typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName.trim() : entry.username,
-            presence: entry && typeof entry === "object" ? entry.presence || null : null,
-            updatedAt: nowIso,
-            createdAt: nowIso,
-          };
-
-          const next = upsertStoredConversation(localUsername, record);
-          setConversationList(next);
-          setSelectedConversationId(conversationId);
+            presence: entry?.presence,
+            conversationId,
+          });
+          setActiveConversationId(conversationId);
           setMessages([]);
           setChatError("");
           setChatStatus("Conversation ready. You can send a message when recipient keys are available.");
@@ -3504,6 +3537,7 @@
                     "div",
                     { className: "conversation-list" },
                     React.createElement("strong", null, "Conversations"),
+                    conversationListStatus && React.createElement("div", { className: "warning-box" }, conversationListStatus),
                     conversationList.length === 0 && React.createElement("div", { className: "muted" }, "No conversations yet."),
                     conversationList.map((entry) =>
                       React.createElement(
@@ -3511,9 +3545,16 @@
                         {
                           key: entry.conversationId,
                           type: "button",
-                          className: `conversation-list-item ${selectedConversationId === entry.conversationId ? "active" : ""}`,
+                          className: `conversation-list-item ${activeConversationId === entry.conversationId ? "active" : ""}`,
                           onClick: () => {
-                            setSelectedConversationId(entry.conversationId);
+                            setActiveChatContext({
+                              username: typeof entry.username === "string" ? entry.username : "",
+                              displayName: typeof entry.displayName === "string" ? entry.displayName : "",
+                              userId: typeof entry.userId === "string" ? entry.userId : "",
+                              presence: entry?.presence,
+                              conversationId: entry.conversationId,
+                            });
+                            setActiveConversationId(entry.conversationId);
                             setMessages([]);
                             setChatStatus("");
                             setChatError("");
