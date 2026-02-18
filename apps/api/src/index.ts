@@ -112,6 +112,20 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
+
+function buildSessionCookie(accessToken: string, expiresIn: number): string {
+  const maxAge = Number.isFinite(expiresIn) && expiresIn > 0 ? Math.floor(expiresIn) : 3600;
+  const cookieName = process.env.SESSION_COOKIE_NAME?.trim() || "session_token";
+
+  return [
+    `${cookieName}=${encodeURIComponent(accessToken)}`,
+    "HttpOnly",
+    "SameSite=Strict",
+    "Path=/",
+    `Max-Age=${maxAge}`,
+  ].join("; ");
+}
+
 function hashPassword(password: string): string {
   try {
     const salt = randomBytes(SALT_BYTES).toString("hex");
@@ -756,7 +770,7 @@ const server = createServer(async (req, res) => {
 
       const { accessToken, expiresIn } = createSessionToken(user);
 
-      sendJson(res, 200, {
+      const responseBody = {
         tokenType: "Bearer",
         accessToken,
         expiresIn,
@@ -765,7 +779,13 @@ const server = createServer(async (req, res) => {
           username: user.username,
           displayName: user.displayName,
         },
+      };
+
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Set-Cookie": buildSessionCookie(accessToken, expiresIn),
       });
+      res.end(JSON.stringify(responseBody));
       return;
     } catch (error) {
       if (error instanceof Error) {

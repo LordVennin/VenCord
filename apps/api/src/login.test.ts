@@ -78,6 +78,9 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
   });
 
   assert.equal(successResponse.status, 200);
+  const sessionCookie = successResponse.headers.get("set-cookie") || "";
+  assert.match(sessionCookie, /session_token=/);
+
   const successBody = (await successResponse.json()) as Record<string, unknown>;
   assert.equal(successBody.tokenType, "Bearer");
   assert.equal(typeof successBody.accessToken, "string");
@@ -109,6 +112,19 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
 
   assert.equal(authMeResponse.status, 200);
   assert.deepEqual(await authMeResponse.json(), {
+    id: (successBody.user as Record<string, string>).id,
+    username: "login_user",
+    displayName: "Login User",
+  });
+
+  const cookieMeResponse = await fetch(`${API_BASE}/auth/me`, {
+    headers: {
+      cookie: sessionCookie,
+    },
+  });
+
+  assert.equal(cookieMeResponse.status, 200);
+  assert.deepEqual(await cookieMeResponse.json(), {
     id: (successBody.user as Record<string, string>).id,
     username: "login_user",
     displayName: "Login User",
