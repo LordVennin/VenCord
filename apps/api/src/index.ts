@@ -770,16 +770,27 @@ const server = createServer(async (req, res) => {
 
     const userCache = new Map<string, { userId: string; username: string; displayName: string } | null>();
 
-    const conversations = rows
-      .map((row) => {
-        const canonicalConversationId = (row.conversationId ?? "").trim().toLowerCase();
+    const canonicalRows = new Map<string, { updatedAt: string }>();
 
-        if (!canonicalConversationId) {
-          return null;
-        }
+    for (const row of rows) {
+      const canonicalConversationId = (row.conversationId ?? "").trim().toLowerCase();
 
+      if (!canonicalConversationId) {
+        continue;
+      }
+
+      const previous = canonicalRows.get(canonicalConversationId);
+      const normalizedUpdatedAt = typeof row.updatedAt === "string" && row.updatedAt ? row.updatedAt : new Date().toISOString();
+
+      if (!previous || normalizedUpdatedAt > previous.updatedAt) {
+        canonicalRows.set(canonicalConversationId, { updatedAt: normalizedUpdatedAt });
+      }
+    }
+
+    const conversations = Array.from(canonicalRows.entries())
+      .map(([canonicalConversationId, row]) => {
         let username = "";
-        let displayName: string | undefined;
+        let displayName = "";
         let presence: ReturnType<typeof calculateUserPresenceFromDevices> | undefined;
 
         if (canonicalConversationId.startsWith("dm:")) {
@@ -809,7 +820,7 @@ const server = createServer(async (req, res) => {
             const remoteUser = userCache.get(remoteUsername);
 
             username = remoteUser?.username || remoteUsername;
-            displayName = remoteUser?.displayName;
+            displayName = remoteUser?.displayName || remoteUsername;
 
             if (remoteUser?.userId) {
               presence = calculateUserPresenceFromDevices(deviceRepository.listActiveByUserId(remoteUser.userId));
@@ -817,23 +828,15 @@ const server = createServer(async (req, res) => {
           }
         }
 
-        const conversation = {
+        return {
           conversationId: canonicalConversationId,
-          updatedAt: typeof row.updatedAt === "string" && row.updatedAt ? row.updatedAt : new Date().toISOString(),
+          updatedAt: row.updatedAt,
           username,
+          displayName,
+          ...(presence ? { presence } : {}),
         };
-
-        if (displayName) {
-          Object.assign(conversation, { displayName });
-        }
-
-        if (presence) {
-          Object.assign(conversation, { presence });
-        }
-
-        return conversation;
       })
-      .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
+      .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
 
     sendJson(res, 200, {
       conversations,

@@ -113,7 +113,7 @@ async function postEnvelope(sender: RegisteredUser, receiver: RegisteredUser, co
   assert.equal(response.status, 201);
 }
 
-test("GET /conversations/summaries returns canonicalized authenticated conversation summaries", async (t) => {
+test("GET /conversations/summaries returns 200 and canonicalized summaries for authenticated users", async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
   const databasePath = join(tempDir, "api.sqlite");
 
@@ -137,37 +137,60 @@ test("GET /conversations/summaries returns canonicalized authenticated conversat
 
   const alice = await registerUser("alice_summaries");
   const bob = await registerUser("bob_summaries");
-  const charlie = await registerUser("charlie_summaries");
 
   await postEnvelope(alice, bob, " DM:Alice_Summaries:Bob_Summaries ", "msg-alice-bob");
-  await postEnvelope(charlie, bob, " DM:Charlie_Summaries:Bob_Summaries ", "msg-charlie-bob");
 
-  const aliceSummariesResponse = await fetch(`${API_BASE}/conversations/summaries`, {
+  const summariesResponse = await fetch(`${API_BASE}/conversations/summaries`, {
     headers: { Authorization: `Bearer ${alice.token}` },
   });
 
-  assert.equal(aliceSummariesResponse.status, 200);
-  const aliceSummariesBody = (await aliceSummariesResponse.json()) as {
+  assert.equal(summariesResponse.status, 200);
+
+  const summariesBody = (await summariesResponse.json()) as {
     conversations: Array<{
       conversationId: string;
       username: string;
-      displayName?: string;
+      displayName: string;
       updatedAt: string;
       presence?: string;
     }>;
   };
 
-  assert.ok(Array.isArray(aliceSummariesBody.conversations));
-  assert.equal(aliceSummariesBody.conversations.length, 1);
-  assert.equal(aliceSummariesBody.conversations[0]?.conversationId, "dm:alice_summaries:bob_summaries");
-  assert.equal(aliceSummariesBody.conversations[0]?.username, "bob_summaries");
-  assert.equal(typeof aliceSummariesBody.conversations[0]?.updatedAt, "string");
-  assert.ok(!aliceSummariesBody.conversations.some((entry) => entry.conversationId.includes("charlie_summaries")));
+  assert.ok(Array.isArray(summariesBody.conversations));
+  assert.equal(summariesBody.conversations.length, 1);
+  assert.equal(summariesBody.conversations[0]?.conversationId, "dm:alice_summaries:bob_summaries");
+  assert.equal(summariesBody.conversations[0]?.username, "bob_summaries");
+  assert.equal(summariesBody.conversations[0]?.displayName, "bob_summaries display");
+  assert.equal(typeof summariesBody.conversations[0]?.updatedAt, "string");
 
-  const canonicalized = aliceSummariesBody.conversations[0]?.conversationId ?? "";
-  assert.equal(canonicalized, canonicalized.trim().toLowerCase());
+  const canonicalizedId = summariesBody.conversations[0]?.conversationId ?? "";
+  assert.equal(canonicalizedId, canonicalizedId.trim().toLowerCase());
+});
+
+test("GET /conversations/summaries returns empty list when user has no server conversations", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
 
   const emptyUser = await registerUser("empty_summaries");
+
   const emptySummariesResponse = await fetch(`${API_BASE}/conversations/summaries`, {
     headers: { Authorization: `Bearer ${emptyUser.token}` },
   });
@@ -175,4 +198,47 @@ test("GET /conversations/summaries returns canonicalized authenticated conversat
   assert.equal(emptySummariesResponse.status, 200);
   const emptySummariesBody = (await emptySummariesResponse.json()) as { conversations: unknown[] };
   assert.deepEqual(emptySummariesBody, { conversations: [] });
+});
+
+test("GET /conversations/summaries does not leak other users conversations", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const alice = await registerUser("alice_private");
+  const bob = await registerUser("bob_private");
+  const charlie = await registerUser("charlie_private");
+
+  await postEnvelope(alice, bob, "DM:ALICE_PRIVATE:BOB_PRIVATE", "msg-ab");
+  await postEnvelope(charlie, bob, "DM:CHARLIE_PRIVATE:BOB_PRIVATE", "msg-cb");
+
+  const aliceSummariesResponse = await fetch(`${API_BASE}/conversations/summaries`, {
+    headers: { Authorization: `Bearer ${alice.token}` },
+  });
+
+  assert.equal(aliceSummariesResponse.status, 200);
+  const aliceSummariesBody = (await aliceSummariesResponse.json()) as {
+    conversations: Array<{ conversationId: string }>;
+  };
+
+  assert.equal(aliceSummariesBody.conversations.length, 1);
+  assert.equal(aliceSummariesBody.conversations[0]?.conversationId, "dm:alice_private:bob_private");
+  assert.ok(!aliceSummariesBody.conversations.some((entry) => entry.conversationId.includes("charlie_private")));
 });
