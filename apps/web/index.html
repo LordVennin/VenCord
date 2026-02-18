@@ -433,6 +433,8 @@
       const DEVICE_NAME_STORAGE_KEY = "device_name";
       const INSTALLATION_STORAGE_KEY = "installation_id";
       const CONVERSATION_SYNC_STORAGE_PREFIX = "conversation_sync_v1";
+      const CONVERSATION_CACHE_TOKEN_STORAGE_PREFIX = "conversation_cache_token_v1";
+      const CONVERSATION_CACHE_MIGRATION_STORAGE_PREFIX = "conversation_cache_migrated_v1";
       const DEVICE_KEYPAIR_STORAGE_PREFIX = "device_keypair_v1";
       const DEVICE_KEYPAIR_DB_NAME = "auth_app_device_keys";
       const DEVICE_KEYPAIR_DB_VERSION = 1;
@@ -1769,6 +1771,14 @@
         return `${CONVERSATION_SYNC_STORAGE_PREFIX}:${(localUsername || "").trim().toLowerCase()}`;
       }
 
+      function buildConversationCacheTokenStorageKey(localUsername) {
+        return `${CONVERSATION_CACHE_TOKEN_STORAGE_PREFIX}:${(localUsername || "").trim().toLowerCase()}`;
+      }
+
+      function buildConversationCacheMigrationStorageKey(localUsername) {
+        return `${CONVERSATION_CACHE_MIGRATION_STORAGE_PREFIX}:${(localUsername || "").trim().toLowerCase()}`;
+      }
+
       function readStoredServerCacheIdentity() {
         if (typeof window === "undefined") {
           return "";
@@ -1947,6 +1957,155 @@
         } catch {
           // noop
         }
+      }
+
+      function clearStoredConversationList(localUsername) {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        const key = buildConversationListStorageKey(localUsername);
+
+        if (key.endsWith(":")) {
+          return;
+        }
+
+        try {
+          window.localStorage.removeItem(key);
+        } catch {
+          // noop
+        }
+      }
+
+      function readStoredConversationCacheToken(localUsername) {
+        if (typeof window === "undefined") {
+          return "";
+        }
+
+        const key = buildConversationCacheTokenStorageKey(localUsername);
+
+        if (key.endsWith(":")) {
+          return "";
+        }
+
+        try {
+          const value = window.localStorage.getItem(key);
+          return typeof value === "string" ? value : "";
+        } catch {
+          return "";
+        }
+      }
+
+      function saveStoredConversationCacheToken(localUsername, token) {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        const key = buildConversationCacheTokenStorageKey(localUsername);
+
+        if (key.endsWith(":")) {
+          return;
+        }
+
+        try {
+          window.localStorage.setItem(key, typeof token === "string" ? token : "");
+        } catch {
+          // noop
+        }
+      }
+
+      function extractConversationCacheToken(payload) {
+        const cache = payload && typeof payload.cache === "object" ? payload.cache : null;
+        const pieces = [
+          typeof payload?.cacheToken === "string"
+            ? payload.cacheToken
+            : typeof payload?.conversationCacheToken === "string"
+              ? payload.conversationCacheToken
+              : typeof payload?.serverCacheToken === "string"
+                ? payload.serverCacheToken
+                : "",
+          typeof payload?.serverId === "string"
+            ? payload.serverId
+            : typeof payload?.instanceId === "string"
+              ? payload.instanceId
+              : typeof cache?.serverId === "string"
+                ? cache.serverId
+                : typeof cache?.instanceId === "string"
+                  ? cache.instanceId
+                  : "",
+          typeof payload?.version === "string"
+            ? payload.version
+            : typeof payload?.buildVersion === "string"
+              ? payload.buildVersion
+              : typeof cache?.version === "string"
+                ? cache.version
+                : "",
+          typeof payload?.resetId === "string"
+            ? payload.resetId
+            : typeof cache?.resetId === "string"
+              ? cache.resetId
+              : "",
+        ]
+          .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
+          .filter(Boolean);
+
+        return pieces.join("|");
+      }
+
+      function migrateLegacyConversationCache(localUsername) {
+        const existing = readStoredConversations(localUsername).map(normalizeConversationRecord).filter(Boolean);
+
+        if (typeof window === "undefined") {
+          return existing;
+        }
+
+        const migrationKey = buildConversationCacheMigrationStorageKey(localUsername);
+
+        if (migrationKey.endsWith(":")) {
+          return existing;
+        }
+
+        try {
+          if (window.localStorage.getItem(migrationKey) === "1") {
+            return existing;
+          }
+        } catch {
+          return existing;
+        }
+
+        const dedupedById = new Map();
+
+        for (const entry of existing) {
+          const normalizedUsername = normalizeUsername(entry.username);
+          const canonicalByUsername = deriveConversationIdFromUsernames(localUsername, normalizedUsername);
+          const canonicalConversationId = canonicalByUsername || entry.conversationId;
+
+          if (!canonicalConversationId || !canonicalConversationId.startsWith("dm:")) {
+            continue;
+          }
+
+          const candidate = {
+            ...entry,
+            conversationId: canonicalConversationId,
+            username: normalizedUsername,
+          };
+          const current = dedupedById.get(canonicalConversationId);
+
+          if (!current || String(candidate.updatedAt || "").localeCompare(String(current.updatedAt || "")) > 0) {
+            dedupedById.set(canonicalConversationId, candidate);
+          }
+        }
+
+        const migrated = [...dedupedById.values()].sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+        saveStoredConversations(localUsername, migrated);
+
+        try {
+          window.localStorage.setItem(migrationKey, "1");
+        } catch {
+          // noop
+        }
+
+        return migrated;
       }
 
       function deriveConversationIdFromUsernames(localUsername, remoteUsername) {
@@ -3120,6 +3279,7 @@
         React.useEffect(() => {
           if (!localUsername) {
             clearStoredConversationSync(localUsername);
+            clearStoredConversationList(localUsername);
             setConversationList([]);
             setConversationListStatus("");
             setSelectedConversationId("");
@@ -3137,25 +3297,46 @@
               // Ignore cache invalidation failures and continue with existing cache.
             }
 
-            const localOnly = readStoredConversations(localUsername).map(normalizeConversationRecord).filter(Boolean);
+            let localOnly = migrateLegacyConversationCache(localUsername);
+
+            if (cacheInvalidated) {
+              clearStoredConversationList(localUsername);
+              clearStoredConversationSync(localUsername);
+              localOnly = [];
+            }
+
             const localById = new Map(localOnly.map((entry) => [entry.conversationId, entry]));
+            const syncState = readStoredConversationSync(localUsername);
+            const search = new URLSearchParams();
+
+            if (syncState.cursor) {
+              search.set("since", syncState.cursor);
+            }
+
+            let syncFailed = false;
 
             try {
-              const syncState = readStoredConversationSync(localUsername);
-              const search = new URLSearchParams();
-
-              if (syncState.cursor) {
-                search.set("since", syncState.cursor);
-              }
-
               const response = await fetch(`/conversations/summaries${search.toString() ? `?${search.toString()}` : ""}`);
+              const body = await response.json().catch(() => ({}));
 
               if (!response.ok) {
-                const body = await response.json().catch(() => ({}));
+                syncFailed = true;
                 throw new Error(typeof body?.message === "string" ? body.message : "Unable to load conversation summaries.");
               }
 
-              const body = await response.json().catch(() => ({}));
+              const incomingToken = extractConversationCacheToken(body);
+              const storedToken = readStoredConversationCacheToken(localUsername);
+
+              if (incomingToken && storedToken && incomingToken !== storedToken) {
+                clearStoredConversationList(localUsername);
+                clearStoredConversationSync(localUsername);
+                localOnly = [];
+                localById.clear();
+              }
+
+              if (incomingToken) {
+                saveStoredConversationCacheToken(localUsername, incomingToken);
+              }
 
               const summaries = Array.isArray(body?.conversations) ? body.conversations : [];
               const serverById = new Map();
@@ -3225,15 +3406,24 @@
               );
               return;
             } catch {
-              const cached = localOnly.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+              const cachedDrafts = localOnly
+                .filter((entry) => entry.isLocalDraft)
+                .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+              saveStoredConversations(localUsername, cachedDrafts);
 
               if (!isActive) {
                 return;
               }
 
-              setConversationListStatus("Offline cache: showing locally stored conversations until sync resumes.");
-              setConversationList(cached);
-              setSelectedConversationId((current) => (current && cached.some((entry) => entry.conversationId === current) ? current : cached[0]?.conversationId || ""));
+              setConversationListStatus(
+                syncFailed
+                  ? "Conversation sync failed. Showing local drafts only until server summaries are available."
+                  : "Offline cache: showing local drafts only until sync resumes."
+              );
+              setConversationList(cachedDrafts);
+              setSelectedConversationId((current) =>
+                current && cachedDrafts.some((entry) => entry.conversationId === current) ? current : cachedDrafts[0]?.conversationId || ""
+              );
             }
           }
 
