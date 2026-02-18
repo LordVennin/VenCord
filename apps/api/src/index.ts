@@ -14,6 +14,7 @@ import { calculateUserPresenceFromDevices } from "./presence.ts";
 const rawHost = (process.env.API_HOST ?? process.env.HOST ?? "0.0.0.0").trim();
 const host = rawHost || "0.0.0.0";
 const port = Number((process.env.API_PORT ?? process.env.PORT ?? "3001").trim());
+const webBaseUrl = process.env.WEB_BASE_URL ?? `http://localhost:${process.env.WEB_PORT ?? "3000"}`;
 const db = createDatabase();
 const userRepository = new UserRepository(db);
 const deviceRepository = new DeviceRepository(db);
@@ -79,6 +80,13 @@ type RequestAuditFields = {
 };
 
 type RouteOutcome = "success" | "invalid_input" | "invalid_credentials" | "device_context_mismatch" | "internal_error";
+
+type ConversationSummaryRow = {
+  conversationId: string;
+  username: string | null;
+  displayName: string | null;
+  updatedAt: string;
+};
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "Content-Type": "application/json" });
@@ -297,6 +305,51 @@ function parseUserSearchParams(requestUrl: URL): { query: string; limit: number;
   const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.trunc(rawLimit))) : 10;
 
   return { query, limit, cursor };
+}
+
+function listConversationSummariesForUser(userId: string): ConversationSummaryRow[] {
+  return db.prepare(
+    `
+      SELECT
+        interactions.conversation_id AS conversationId,
+        MIN(peer_users.username) AS username,
+        MIN(peer_users.display_name) AS displayName,
+        MAX(interactions.created_at) AS updatedAt
+      FROM (
+        SELECT e.conversation_id, e.receiver_device_id AS peer_device_id, e.created_at
+        FROM message_envelopes e
+        INNER JOIN devices sender_devices ON sender_devices.id = e.sender_device_id
+        WHERE sender_devices.user_id = ?
+
+        UNION ALL
+
+        SELECT e.conversation_id, e.sender_device_id AS peer_device_id, e.created_at
+        FROM message_envelopes e
+        INNER JOIN devices receiver_devices ON receiver_devices.id = e.receiver_device_id
+        WHERE receiver_devices.user_id = ?
+
+        UNION ALL
+
+        SELECT h.conversation_id, h.recipient_device_id AS peer_device_id, h.created_at
+        FROM handshake_events h
+        INNER JOIN devices sender_devices ON sender_devices.id = h.sender_device_id
+        WHERE sender_devices.user_id = ?
+
+        UNION ALL
+
+        SELECT h.conversation_id, h.sender_device_id AS peer_device_id, h.created_at
+        FROM handshake_events h
+        INNER JOIN devices recipient_devices ON recipient_devices.id = h.recipient_device_id
+        WHERE recipient_devices.user_id = ?
+      ) interactions
+      LEFT JOIN devices peer_devices ON peer_devices.id = interactions.peer_device_id
+      LEFT JOIN users peer_users ON peer_users.id = peer_devices.user_id
+      WHERE interactions.conversation_id IS NOT NULL
+        AND TRIM(interactions.conversation_id) <> ''
+      GROUP BY interactions.conversation_id
+      ORDER BY datetime(updatedAt) DESC, interactions.conversation_id ASC
+    `,
+  ).all(userId, userId, userId, userId) as ConversationSummaryRow[];
 }
 
 function validateDeviceRegisterPayload(body: unknown): { deviceName: string; installationId: string } {
@@ -568,6 +621,15 @@ function serializeDevice(device: {
 const server = createServer(async (req, res) => {
   const requestUrl = new URL(req.url ?? "/", `http://localhost:${port}`);
 
+  const webAppPaths = new Set(["/", "/login", "/register", "/app", "/device-setup"]);
+
+  if (req.method === "GET" && webAppPaths.has(requestUrl.pathname)) {
+    const location = `${webBaseUrl}${requestUrl.pathname}${requestUrl.search || ""}`;
+    res.writeHead(302, { Location: location });
+    res.end();
+    return;
+  }
+
   if (req.method === "GET" && requestUrl.pathname === "/health") {
     sendJson(res, 200, { status: "ok" });
     return;
@@ -724,7 +786,36 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  if (req.method === "GET" && requestUrl.pathname === "/me") {
+  if (req.method === "GET" && requestUrl.pathname === "/conversations/summaries") {
+    const session = requireAuth(req, res);
+
+    if (!session) {
+      return;
+    }
+
+    const conversations = listConversationSummariesForUser(session.userId)
+      .map((summary) => {
+        const conversationId = summary.conversationId.trim().toLowerCase();
+        const username = typeof summary.username === "string" ? summary.username.trim().toLowerCase() : "";
+        const displayName = typeof summary.displayName === "string" && summary.displayName.trim() ? summary.displayName.trim() : username;
+        const updatedAt = typeof summary.updatedAt === "string" && summary.updatedAt.trim() ? summary.updatedAt : new Date().toISOString();
+
+        return {
+          conversationId,
+          username,
+          displayName,
+          updatedAt,
+        };
+      })
+      .filter((entry) => entry.conversationId);
+
+    sendJson(res, 200, {
+      conversations,
+    });
+    return;
+  }
+
+  if (req.method === "GET" && (requestUrl.pathname === "/me" || requestUrl.pathname === "/auth/me")) {
     const session = requireAuth(req, res);
 
     if (!session) {
