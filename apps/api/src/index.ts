@@ -568,6 +568,27 @@ function serializeDevice(device: {
   };
 }
 
+function canonicalizeConversationId(rawConversationId: string): string {
+  const trimmed = rawConversationId.trim().toLowerCase();
+
+  if (!trimmed.startsWith("dm:")) {
+    return trimmed;
+  }
+
+  const participants = trimmed
+    .slice(3)
+    .split(":")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .sort();
+
+  if (participants.length === 0) {
+    return "";
+  }
+
+  return `dm:${participants.join(":")}`;
+}
+
 
 const server = createServer(async (req, res) => {
   const requestUrl = new URL(req.url ?? "/", `http://localhost:${port}`);
@@ -773,7 +794,7 @@ const server = createServer(async (req, res) => {
     const canonicalRows = new Map<string, { updatedAt: string }>();
 
     for (const row of rows) {
-      const canonicalConversationId = (row.conversationId ?? "").trim().toLowerCase();
+      const canonicalConversationId = canonicalizeConversationId(row.conversationId ?? "");
 
       if (!canonicalConversationId) {
         continue;
