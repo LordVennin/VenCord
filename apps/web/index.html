@@ -432,8 +432,6 @@
       const DEVICE_BINDING_STORAGE_KEY = "device_binding";
       const DEVICE_NAME_STORAGE_KEY = "device_name";
       const INSTALLATION_STORAGE_KEY = "installation_id";
-      const CONVERSATION_SYNC_STORAGE_PREFIX = "conversation_sync_v1";
-      const CONVERSATION_CACHE_TOKEN_STORAGE_PREFIX = "conversation_cache_token_v1";
       const DEVICE_KEYPAIR_STORAGE_PREFIX = "device_keypair_v1";
       const DEVICE_KEYPAIR_DB_NAME = "auth_app_device_keys";
       const DEVICE_KEYPAIR_DB_VERSION = 1;
@@ -443,7 +441,6 @@
       const HANDSHAKE_SESSION_DB_NAME = "auth_app_handshake_sessions";
       const HANDSHAKE_SESSION_DB_VERSION = 1;
       const HANDSHAKE_SESSION_STORE_NAME = "sessions";
-      const SERVER_CACHE_IDENTITY_STORAGE_KEY = "server_cache_identity_v1";
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
 
@@ -1762,246 +1759,6 @@
         }
       }
 
-      function buildConversationSyncStorageKey(localUsername) {
-        return `${CONVERSATION_SYNC_STORAGE_PREFIX}:${(localUsername || "").trim().toLowerCase()}`;
-      }
-
-      function buildConversationCacheTokenStorageKey(localUsername) {
-        return `${CONVERSATION_CACHE_TOKEN_STORAGE_PREFIX}:${(localUsername || "").trim().toLowerCase()}`;
-      }
-
-      function readStoredServerCacheIdentity() {
-        if (typeof window === "undefined") {
-          return "";
-        }
-
-        try {
-          const value = window.localStorage.getItem(SERVER_CACHE_IDENTITY_STORAGE_KEY);
-          return typeof value === "string" ? value : "";
-        } catch {
-          return "";
-        }
-      }
-
-      function saveStoredServerCacheIdentity(identity) {
-        if (typeof window === "undefined") {
-          return;
-        }
-
-        try {
-          window.localStorage.setItem(SERVER_CACHE_IDENTITY_STORAGE_KEY, typeof identity === "string" ? identity : "");
-        } catch {
-          // noop
-        }
-      }
-
-      function clearConversationAndSessionCaches() {
-        if (typeof window === "undefined") {
-          return;
-        }
-
-        try {
-          for (const key of Object.keys(window.localStorage)) {
-            if (
-              key.startsWith("conversation_list_v1:") ||
-              key.startsWith(`${CONVERSATION_SYNC_STORAGE_PREFIX}:`) ||
-              key.startsWith(`${HANDSHAKE_SESSION_STORAGE_PREFIX}:`)
-            ) {
-              window.localStorage.removeItem(key);
-            }
-          }
-        } catch {
-          // noop
-        }
-
-        if (!window.indexedDB) {
-          return;
-        }
-
-        try {
-          window.indexedDB.deleteDatabase(HANDSHAKE_SESSION_DB_NAME);
-        } catch {
-          // noop
-        }
-      }
-
-      async function fetchServerCacheIdentity() {
-        const response = await fetch("/health");
-        const payload = await response.json().catch(() => ({}));
-
-        if (!response.ok) {
-          throw new Error("Unable to resolve server cache identity.");
-        }
-
-        const metadata = {
-          serverId:
-            typeof payload?.serverId === "string"
-              ? payload.serverId
-              : typeof payload?.instanceId === "string"
-                ? payload.instanceId
-                : typeof payload?.deploymentId === "string"
-                  ? payload.deploymentId
-                  : "",
-          dbId:
-            typeof payload?.dbId === "string"
-              ? payload.dbId
-              : typeof payload?.databaseId === "string"
-                ? payload.databaseId
-                : typeof payload?.resetId === "string"
-                  ? payload.resetId
-                  : "",
-          version:
-            typeof payload?.version === "string"
-              ? payload.version
-              : typeof payload?.buildVersion === "string"
-                ? payload.buildVersion
-                : "",
-          environment:
-            typeof payload?.environment === "string"
-              ? payload.environment
-              : typeof payload?.env === "string"
-                ? payload.env
-                : "",
-        };
-
-        return JSON.stringify(metadata);
-      }
-
-      async function invalidateConversationCacheOnServerMismatch() {
-        const resolvedIdentity = await fetchServerCacheIdentity();
-        const previousIdentity = readStoredServerCacheIdentity();
-
-        if (!previousIdentity) {
-          saveStoredServerCacheIdentity(resolvedIdentity);
-          return false;
-        }
-
-        if (previousIdentity === resolvedIdentity) {
-          return false;
-        }
-
-        clearConversationAndSessionCaches();
-        saveStoredServerCacheIdentity(resolvedIdentity);
-        return true;
-      }
-
-      function saveStoredConversationSync(localUsername, sync) {
-        if (typeof window === "undefined") {
-          return;
-        }
-
-        const key = buildConversationSyncStorageKey(localUsername);
-
-        if (key.endsWith(":")) {
-          return;
-        }
-
-        try {
-          window.localStorage.setItem(
-            key,
-            JSON.stringify({
-              cursor: typeof sync?.cursor === "string" ? sync.cursor : "",
-              version: typeof sync?.version === "number" ? sync.version : 0,
-            })
-          );
-        } catch {
-          // noop
-        }
-      }
-
-      function clearStoredConversationSync(localUsername) {
-        if (typeof window === "undefined") {
-          return;
-        }
-
-        const key = buildConversationSyncStorageKey(localUsername);
-
-        if (key.endsWith(":")) {
-          return;
-        }
-
-        try {
-          window.localStorage.removeItem(key);
-        } catch {
-          // noop
-        }
-      }
-
-      function readStoredConversationCacheToken(localUsername) {
-        if (typeof window === "undefined") {
-          return "";
-        }
-
-        const key = buildConversationCacheTokenStorageKey(localUsername);
-
-        if (key.endsWith(":")) {
-          return "";
-        }
-
-        try {
-          const value = window.localStorage.getItem(key);
-          return typeof value === "string" ? value : "";
-        } catch {
-          return "";
-        }
-      }
-
-      function saveStoredConversationCacheToken(localUsername, token) {
-        if (typeof window === "undefined") {
-          return;
-        }
-
-        const key = buildConversationCacheTokenStorageKey(localUsername);
-
-        if (key.endsWith(":")) {
-          return;
-        }
-
-        try {
-          window.localStorage.setItem(key, typeof token === "string" ? token : "");
-        } catch {
-          // noop
-        }
-      }
-
-      function extractConversationCacheToken(payload) {
-        const cache = payload && typeof payload.cache === "object" ? payload.cache : null;
-        const pieces = [
-          typeof payload?.cacheToken === "string"
-            ? payload.cacheToken
-            : typeof payload?.conversationCacheToken === "string"
-              ? payload.conversationCacheToken
-              : typeof payload?.serverCacheToken === "string"
-                ? payload.serverCacheToken
-                : "",
-          typeof payload?.serverId === "string"
-            ? payload.serverId
-            : typeof payload?.instanceId === "string"
-              ? payload.instanceId
-              : typeof cache?.serverId === "string"
-                ? cache.serverId
-                : typeof cache?.instanceId === "string"
-                  ? cache.instanceId
-                  : "",
-          typeof payload?.version === "string"
-            ? payload.version
-            : typeof payload?.buildVersion === "string"
-              ? payload.buildVersion
-              : typeof cache?.version === "string"
-                ? cache.version
-                : "",
-          typeof payload?.resetId === "string"
-            ? payload.resetId
-            : typeof cache?.resetId === "string"
-              ? cache.resetId
-              : "",
-        ]
-          .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
-          .filter(Boolean);
-
-        return pieces.join("|");
-      }
-
       function deriveConversationIdFromUsernames(localUsername, remoteUsername) {
         const normalizedLocal = (localUsername || "").trim().toLowerCase();
         const normalizedRemote = (remoteUsername || "").trim().toLowerCase();
@@ -3120,7 +2877,6 @@
 
         React.useEffect(() => {
           if (!localUsername) {
-            clearStoredConversationSync(localUsername);
             setConversationList([]);
             setConversationListStatus("");
             setActiveConversationId("");
@@ -3131,35 +2887,12 @@
           let isActive = true;
 
           async function loadConversations() {
-            let cacheInvalidated = false;
-
-            try {
-              cacheInvalidated = await invalidateConversationCacheOnServerMismatch();
-            } catch {
-              // Ignore cache invalidation failures and continue with existing cache.
-            }
-
-            if (cacheInvalidated) {
-              clearStoredConversationSync(localUsername);
-            }
-
             try {
               const response = await fetch("/conversations/summaries");
               const body = await response.json().catch(() => ({}));
 
               if (!response.ok) {
                 throw new Error(typeof body?.message === "string" ? body.message : "Unable to load conversation summaries.");
-              }
-
-              const incomingToken = extractConversationCacheToken(body);
-              const storedToken = readStoredConversationCacheToken(localUsername);
-
-              if (incomingToken && storedToken && incomingToken !== storedToken) {
-                clearStoredConversationSync(localUsername);
-              }
-
-              if (incomingToken) {
-                saveStoredConversationCacheToken(localUsername, incomingToken);
               }
 
               const summaries = Array.isArray(body?.conversations) ? body.conversations : [];
@@ -3187,26 +2920,11 @@
                 .filter(Boolean)
                 .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
 
-              saveStoredConversationSync(localUsername, {
-                cursor:
-                  typeof body?.syncCursor === "string"
-                    ? body.syncCursor
-                    : typeof body?.sync?.cursor === "string"
-                      ? body.sync.cursor
-                      : "",
-                version:
-                  typeof body?.syncVersion === "number"
-                    ? body.syncVersion
-                    : typeof body?.sync?.version === "number"
-                      ? body.sync.version
-                      : 0,
-              });
-
               if (!isActive) {
                 return;
               }
 
-              setConversationListStatus(cacheInvalidated ? "Conversation cache reset after server identity change." : "");
+              setConversationListStatus("");
               setConversationList(normalizedSummaries);
               setActiveConversationId((current) => current || normalizedSummaries[0]?.conversationId || "");
               setActiveChatContext((current) => {
