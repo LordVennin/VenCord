@@ -779,9 +779,8 @@ const server = createServer(async (req, res) => {
         }
 
         let username = "";
-        let displayName = "";
-        let userId = "";
-        let presence = null;
+        let displayName: string | undefined;
+        let presence: ReturnType<typeof calculateUserPresenceFromDevices> | undefined;
 
         if (canonicalConversationId.startsWith("dm:")) {
           const participants = canonicalConversationId
@@ -810,8 +809,7 @@ const server = createServer(async (req, res) => {
             const remoteUser = userCache.get(remoteUsername);
 
             username = remoteUser?.username || remoteUsername;
-            displayName = remoteUser?.displayName || remoteUsername;
-            userId = remoteUser?.userId || "";
+            displayName = remoteUser?.displayName;
 
             if (remoteUser?.userId) {
               presence = calculateUserPresenceFromDevices(deviceRepository.listActiveByUserId(remoteUser.userId));
@@ -819,30 +817,26 @@ const server = createServer(async (req, res) => {
           }
         }
 
-        return {
+        const conversation = {
           conversationId: canonicalConversationId,
           updatedAt: typeof row.updatedAt === "string" && row.updatedAt ? row.updatedAt : new Date().toISOString(),
-          userId,
           username,
-          displayName,
-          presence,
         };
+
+        if (displayName) {
+          Object.assign(conversation, { displayName });
+        }
+
+        if (presence) {
+          Object.assign(conversation, { presence });
+        }
+
+        return conversation;
       })
       .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
 
-    const latestUpdatedAt = conversations[0]?.updatedAt || new Date(0).toISOString();
-    const syncVersion = 1;
-    const syncCursor = `v${syncVersion}:${latestUpdatedAt}:${conversations.length}`;
-
     sendJson(res, 200, {
       conversations,
-      count: conversations.length,
-      syncVersion,
-      syncCursor,
-      sync: {
-        version: syncVersion,
-        cursor: syncCursor,
-      },
     });
     return;
   }
