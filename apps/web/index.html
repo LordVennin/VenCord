@@ -2859,7 +2859,7 @@
         const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
         const canShowPrivateKeyDebug = true;
         const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
-        const activeConversation = conversationList.find((entry) => entry && entry.conversationId === selectedConversationId) || null;
+        const activeConversation = conversationList.find((entry) => entry && entry.conversationId === activeConversationId) || null;
         const normalizedRecipientUsername = typeof activeConversation?.username === "string" ? activeConversation.username.trim().toLowerCase() : "";
         const conversationId = typeof activeConversation?.conversationId === "string" ? activeConversation.conversationId : "";
 
@@ -3107,7 +3107,7 @@
 
           const next = upsertStoredConversation(localUsername, normalizeConversationRecord(record) || record);
           setConversationList(next);
-          setSelectedConversationId(conversationId);
+          setActiveConversationId(conversationId);
           setMessages([]);
           setChatError("");
           setChatStatus("Conversation ready. You can send a message when recipient keys are available.");
