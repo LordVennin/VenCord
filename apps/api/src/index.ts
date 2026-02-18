@@ -15,6 +15,7 @@ import { calculateUserPresenceFromDevices } from "./presence.ts";
 const rawHost = (process.env.API_HOST ?? process.env.HOST ?? "0.0.0.0").trim();
 const host = rawHost || "0.0.0.0";
 const port = Number((process.env.API_PORT ?? process.env.PORT ?? "3001").trim());
+const webBaseUrl = process.env.WEB_BASE_URL ?? `http://localhost:${process.env.WEB_PORT ?? "3000"}`;
 const db = createDatabase();
 const userRepository = new UserRepository(db);
 const deviceRepository = new DeviceRepository(db);
@@ -476,6 +477,7 @@ function validateHandshakeEventPayload(body: unknown): {
 
 type ConversationMessagePostBody = {
   receiverDeviceId?: unknown;
+  recipientDeviceId?: unknown;
   envelope?: unknown;
   plaintext?: unknown;
   message?: unknown;
@@ -515,11 +517,15 @@ function validateEncryptedEnvelopePayload(body: unknown): {
 } {
   const payload = assertObject(body, "body") as ConversationMessagePostBody;
 
+  // DEPRECATED: accept `recipientDeviceId` as a backward-compatible alias during client rollout.
+  // Remove this fallback once all clients have migrated to `receiverDeviceId`.
+  const normalizedReceiverDeviceId = payload.receiverDeviceId === undefined ? payload.recipientDeviceId : payload.receiverDeviceId;
+
   if (payload.plaintext !== undefined || payload.message !== undefined || payload.text !== undefined) {
     throw new BadRequestError("plaintext fields are not allowed for encrypted message envelopes");
   }
 
-  const receiverDeviceId = assertString(payload.receiverDeviceId, "receiverDeviceId");
+  const receiverDeviceId = assertString(normalizedReceiverDeviceId, "receiverDeviceId");
   const envelopeObj = assertObject(payload.envelope, "envelope");
 
   const aad = assertObject(envelopeObj.aad, "envelope.aad");
@@ -649,6 +655,26 @@ function serializeDevice(device: {
   };
 }
 
+function canonicalizeConversationId(rawConversationId: string): string {
+  const trimmed = rawConversationId.trim().toLowerCase();
+
+  if (!trimmed.startsWith("dm:")) {
+    return trimmed;
+  }
+
+  const participants = trimmed
+    .slice(3)
+    .split(":")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .sort();
+
+  if (participants.length === 0) {
+    return "";
+  }
+
+  return `dm:${participants.join(":")}`;
+}
 
 const server = createServer(async (req, res) => {
   const requestUrl = new URL(req.url ?? "/", `http://localhost:${port}`);
