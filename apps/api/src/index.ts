@@ -795,7 +795,6 @@ const server = createServer(async (req, res) => {
         updatedAt: string;
         username: string;
         displayName: string;
-        presence?: ReturnType<typeof calculateUserPresenceFromDevices>;
       }
     >();
 
@@ -837,7 +836,6 @@ const server = createServer(async (req, res) => {
         updatedAt,
         username: counterpartUser.username,
         displayName: counterpartUser.displayName,
-        presence: calculateUserPresenceFromDevices(deviceRepository.listActiveByUserId(counterpartUser.id)),
       });
     }
 
@@ -848,7 +846,6 @@ const server = createServer(async (req, res) => {
           updatedAt: row.updatedAt,
           username: row.username,
           displayName: row.displayName,
-          presence: row.presence,
         };
       })
       .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));

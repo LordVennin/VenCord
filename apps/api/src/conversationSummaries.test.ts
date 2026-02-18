@@ -172,7 +172,6 @@ test("GET /conversations/summaries returns 200 and canonicalized summaries for a
       username: string;
       displayName: string;
       updatedAt: string;
-      presence?: string;
     }>;
   };
 
@@ -187,7 +186,7 @@ test("GET /conversations/summaries returns 200 and canonicalized summaries for a
   assert.equal(typeof summary.username, "string");
   assert.equal(typeof summary.displayName, "string");
   assert.equal(typeof summary.updatedAt, "string");
-  assert.deepEqual(Object.keys(summary).sort(), ["conversationId", "displayName", "presence", "updatedAt", "username"]);
+  assert.deepEqual(Object.keys(summary).sort(), ["conversationId", "displayName", "updatedAt", "username"]);
 
   const canonicalizedId = summariesBody.conversations[0]?.conversationId ?? "";
   assert.equal(canonicalizedId, canonicalizedId.trim().toLowerCase());
