@@ -890,9 +890,11 @@ const server = createServer(async (req, res) => {
     }
 
     sendJson(res, 200, {
-      id: user.id,
-      username: user.username,
-      displayName: user.displayName,
+      user: {
+        id: user.id,
+        username: user.username,
+        displayName: user.displayName,
+      },
     });
     return;
   }
