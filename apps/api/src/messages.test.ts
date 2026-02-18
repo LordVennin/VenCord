@@ -1,0 +1,226 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+const API_PORT = 3904;
+const API_BASE = `http://127.0.0.1:${API_PORT}`;
+
+async function waitForServer(timeoutMs = 5000): Promise<void> {
+  const started = Date.now();
+
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const response = await fetch(`${API_BASE}/health`);
+      if (response.ok) {
+        return;
+      }
+    } catch {
+      // server not up yet
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
+  throw new Error("timed out waiting for API server");
+}
+
+test("message envelope ingest and inbox retrieval enforce metadata, auth/device checks, and deterministic ack", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const registerUser = async (username: string) => {
+    const registerResponse = await fetch(`${API_BASE}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, displayName: username, password: "supersecret" }),
+    });
+
+    assert.equal(registerResponse.status, 201);
+
+    const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password: "supersecret", installationId: `${username}-install-1` }),
+    });
+
+    assert.equal(loginResponse.status, 200);
+    const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
+
+    const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ deviceName: `${username}-device`, installationId: `${username}-install-1` }),
+    });
+
+    assert.equal(deviceResponse.status, 201);
+    const device = (await deviceResponse.json()) as { deviceId: string };
+
+    return { token, deviceId: device.deviceId, installationId: `${username}-install-1` };
+  };
+
+  const sender = await registerUser("sender_user");
+  const receiver = await registerUser("receiver_user");
+
+  const invalidPlaintextResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({ plaintext: "nope", receiverDeviceId: receiver.deviceId, envelope: {} }),
+  });
+
+  assert.equal(invalidPlaintextResponse.status, 400);
+
+  const missingReceiverResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({
+      envelope: {
+        envelopeVersion: "v1",
+        algorithmVersion: "aead-aes-256-gcm-v1",
+        senderDeviceId: sender.deviceId,
+        keySessionRef: "session-a:epoch:0",
+        nonce: "bm9uY2Utb25l",
+        ciphertext: "Y2lwaGVydGV4dC1vbmU=",
+        authTag: "YXV0aC10YWctb25l",
+        aad: {
+          conversationId: "conv-1",
+          senderId: sender.deviceId,
+          messageId: "msg-missing-receiver",
+          timestampBucket: "2026-03-06T12:00Z",
+        },
+        ratchet: {
+          messageCounter: 1,
+          receiveCounterHint: 0,
+          keyEpoch: 0,
+        },
+      },
+    }),
+  });
+
+  assert.equal(missingReceiverResponse.status, 400);
+
+  const envelopeBody = {
+    receiverDeviceId: receiver.deviceId,
+    envelope: {
+      envelopeVersion: "v1",
+      algorithmVersion: "aead-aes-256-gcm-v1",
+      senderDeviceId: sender.deviceId,
+      keySessionRef: "session-a:epoch:0",
+      nonce: "bm9uY2Utb25l",
+      ciphertext: "Y2lwaGVydGV4dC1vbmU=",
+      authTag: "YXV0aC10YWctb25l",
+      aad: {
+        conversationId: "conv-1",
+        senderId: sender.deviceId,
+        messageId: "msg-1",
+        timestampBucket: "2026-03-06T12:00Z",
+      },
+      ratchet: {
+        messageCounter: 1,
+        receiveCounterHint: 0,
+        keyEpoch: 0,
+      },
+    },
+  };
+
+  const firstStoreResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify(envelopeBody),
+  });
+
+  assert.equal(firstStoreResponse.status, 201);
+  const firstStoreBody = (await firstStoreResponse.json()) as { storedMessageId: string; serverTimestamp: string; idempotent: boolean };
+  assert.equal(firstStoreBody.storedMessageId, "msg-1");
+  assert.equal(firstStoreBody.idempotent, false);
+
+  const retryStoreResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify(envelopeBody),
+  });
+
+  assert.equal(retryStoreResponse.status, 200);
+  const retryStoreBody = (await retryStoreResponse.json()) as { storedMessageId: string; serverTimestamp: string; idempotent: boolean };
+  assert.equal(retryStoreBody.storedMessageId, "msg-1");
+  assert.equal(retryStoreBody.idempotent, true);
+  assert.equal(retryStoreBody.serverTimestamp, firstStoreBody.serverTimestamp);
+
+  const conversationInboxResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(receiver.installationId)}`, {
+    headers: {
+      Authorization: `Bearer ${receiver.token}`,
+      "x-device-id": receiver.deviceId,
+    },
+  });
+
+  assert.equal(conversationInboxResponse.status, 200);
+  const conversationInboxBody = (await conversationInboxResponse.json()) as {
+    count: number;
+    envelopes: Array<{ messageId: string; envelope: { aad: { messageId: string } } }>;
+  };
+  assert.equal(conversationInboxBody.count, 1);
+  assert.equal(conversationInboxBody.envelopes[0]?.messageId, "msg-1");
+  assert.equal(conversationInboxBody.envelopes[0]?.envelope.aad.messageId, "msg-1");
+
+  const deviceInboxResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}`, {
+    headers: {
+      Authorization: `Bearer ${receiver.token}`,
+      "x-device-id": receiver.deviceId,
+    },
+  });
+
+  assert.equal(deviceInboxResponse.status, 200);
+  const deviceInboxBody = (await deviceInboxResponse.json()) as { count: number };
+  assert.equal(deviceInboxBody.count, 1);
+
+  const wrongMetadataResponse = await fetch(`${API_BASE}/conversations/conv-2/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify(envelopeBody),
+  });
+
+  assert.equal(wrongMetadataResponse.status, 400);
+});
