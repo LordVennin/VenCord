@@ -49,6 +49,14 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
     rmSync(tempDir, { recursive: true, force: true });
   });
 
+
+  const webRouteRedirectResponse = await fetch(`${API_BASE}/login?next=%2Fapp`, {
+    redirect: "manual",
+  });
+
+  assert.equal(webRouteRedirectResponse.status, 302);
+  assert.equal(webRouteRedirectResponse.headers.get("location"), "http://localhost:3000/login?next=%2Fapp");
+
   const registerResponse = await fetch(`${API_BASE}/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

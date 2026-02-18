@@ -14,6 +14,7 @@ import { calculateUserPresenceFromDevices } from "./presence.ts";
 const rawHost = (process.env.API_HOST ?? process.env.HOST ?? "0.0.0.0").trim();
 const host = rawHost || "0.0.0.0";
 const port = Number((process.env.API_PORT ?? process.env.PORT ?? "3001").trim());
+const webBaseUrl = process.env.WEB_BASE_URL ?? `http://localhost:${process.env.WEB_PORT ?? "3000"}`;
 const db = createDatabase();
 const userRepository = new UserRepository(db);
 const deviceRepository = new DeviceRepository(db);
@@ -644,6 +645,15 @@ function canonicalizeConversationId(rawConversationId: string): string {
 
 const server = createServer(async (req, res) => {
   const requestUrl = new URL(req.url ?? "/", `http://localhost:${port}`);
+
+  const webAppPaths = new Set(["/", "/login", "/register", "/app", "/device-setup"]);
+
+  if (req.method === "GET" && webAppPaths.has(requestUrl.pathname)) {
+    const location = `${webBaseUrl}${requestUrl.pathname}${requestUrl.search || ""}`;
+    res.writeHead(302, { Location: location });
+    res.end();
+    return;
+  }
 
   if (req.method === "GET" && requestUrl.pathname === "/health") {
     sendJson(res, 200, { status: "ok" });
