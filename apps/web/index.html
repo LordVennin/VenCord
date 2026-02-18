@@ -2642,6 +2642,11 @@
         const [isSendingMessage, setIsSendingMessage] = useState(false);
         const [deliveryBadges, setDeliveryBadges] = useState([]);
         const inboundSyncInFlightRef = React.useRef(false);
+        const conversationRefreshTimeoutRef = React.useRef(null);
+        const conversationRefreshLastRunAtRef = React.useRef(0);
+        const conversationRefreshInFlightRef = React.useRef(false);
+        const conversationRefreshQueuedRef = React.useRef(false);
+        const conversationRefreshTokenRef = React.useRef(0);
 
         React.useEffect(() => {
           let isActive = true;
@@ -2871,16 +2876,43 @@
           }
         }
 
-        React.useEffect(() => {
-          if (!localUsername) {
-            setConversationList([]);
-            setSelectedConversationId("");
-            return;
-          }
+        const refreshConversationSummaries = React.useCallback(
+          async (options = {}) => {
+            const refreshDelayMs = 350;
+            const immediate = Boolean(options && options.immediate);
 
-          let isActive = true;
+            if (!localUsername) {
+              return false;
+            }
 
-          async function loadConversations() {
+            const now = Date.now();
+            const elapsed = now - conversationRefreshLastRunAtRef.current;
+
+            if (!immediate && elapsed < refreshDelayMs) {
+              if (!conversationRefreshTimeoutRef.current) {
+                conversationRefreshTimeoutRef.current = setTimeout(() => {
+                  conversationRefreshTimeoutRef.current = null;
+                  refreshConversationSummaries();
+                }, refreshDelayMs - elapsed);
+              }
+
+              return false;
+            }
+
+            if (conversationRefreshInFlightRef.current) {
+              conversationRefreshQueuedRef.current = true;
+              return false;
+            }
+
+            if (conversationRefreshTimeoutRef.current) {
+              clearTimeout(conversationRefreshTimeoutRef.current);
+              conversationRefreshTimeoutRef.current = null;
+            }
+
+            conversationRefreshInFlightRef.current = true;
+            conversationRefreshLastRunAtRef.current = Date.now();
+            const token = conversationRefreshTokenRef.current;
+
             try {
               const response = await fetch("/conversations/summaries");
               const body = await response.json().catch(() => ({}));
@@ -2895,8 +2927,8 @@
                 .filter((entry) => entry !== null)
                 .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
 
-              if (!isActive) {
-                return;
+              if (token !== conversationRefreshTokenRef.current || !localUsername) {
+                return false;
               }
 
               setConversationList(normalized);
@@ -2912,24 +2944,50 @@
                   return current;
                 }
 
-                return normalized[0]?.conversationId || current || "";
+                return normalized[0]?.conversationId || "";
               });
-            } catch {
-              if (!isActive) {
-                return;
-              }
 
-              setConversationList([]);
-              setSelectedConversationId((current) => current || "");
+              return true;
+            } catch {
+              return false;
+            } finally {
+              conversationRefreshInFlightRef.current = false;
+
+              if (conversationRefreshQueuedRef.current) {
+                conversationRefreshQueuedRef.current = false;
+                refreshConversationSummaries();
+              }
             }
+          },
+          [localUsername]
+        );
+
+        React.useEffect(() => {
+          conversationRefreshTokenRef.current += 1;
+          conversationRefreshQueuedRef.current = false;
+
+          if (conversationRefreshTimeoutRef.current) {
+            clearTimeout(conversationRefreshTimeoutRef.current);
+            conversationRefreshTimeoutRef.current = null;
           }
 
-          loadConversations();
+          if (!localUsername) {
+            setConversationList([]);
+            setSelectedConversationId("");
+            return;
+          }
+
+          refreshConversationSummaries({ immediate: true });
 
           return () => {
-            isActive = false;
+            conversationRefreshTokenRef.current += 1;
+
+            if (conversationRefreshTimeoutRef.current) {
+              clearTimeout(conversationRefreshTimeoutRef.current);
+              conversationRefreshTimeoutRef.current = null;
+            }
           };
-        }, [localUsername]);
+        }, [localUsername, refreshConversationSummaries]);
 
         async function searchRecipients() {
           const query = recipientSearchQuery.trim();
@@ -2992,6 +3050,7 @@
           setMessages([]);
           setChatError("");
           setChatStatus("Conversation ready. You can send a message when recipient keys are available.");
+          refreshConversationSummaries();
         }
 
         React.useEffect(() => {
@@ -3212,6 +3271,7 @@
             setComposerText("");
             setMessages((current) => [...current, { id: encrypted.messageId, sender: "me", text: trimmed, counter: encrypted.ratchet.nextCounter }]);
             setChatStatus("Encrypted message delivered to server.");
+            await refreshConversationSummaries();
             await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
           } catch (error) {
             setChatError(error instanceof Error ? error.message : "Unable to send message.");
@@ -3336,6 +3396,7 @@
               await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, session);
               setMessages((current) => [...current, ...nextMessages]);
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
+              await refreshConversationSummaries();
             }
           } catch (error) {
             const message = error instanceof Error ? error.message : "Unable to sync messages.";
