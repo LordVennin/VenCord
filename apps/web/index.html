@@ -2954,6 +2954,12 @@
                   continue;
                 }
 
+                const summaryConversationId = summary.conversationId.trim().toLowerCase();
+
+                if (!summaryConversationId) {
+                  continue;
+                }
+
                 const existing = byId.get(summaryConversationId) || {};
                 byId.set(summaryConversationId, {
                   ...existing,

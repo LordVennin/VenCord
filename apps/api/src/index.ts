@@ -830,7 +830,7 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  if (req.method === "GET" && requestUrl.pathname === "/me") {
+  if (req.method === "GET" && (requestUrl.pathname === "/me" || requestUrl.pathname === "/auth/me")) {
     const session = requireAuth(req, res);
 
     if (!session) {
