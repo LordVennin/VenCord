@@ -49,6 +49,13 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
     rmSync(tempDir, { recursive: true, force: true });
   });
 
+
+  const embeddedLoginResponse = await fetch(`${API_BASE}/login`);
+  assert.equal(embeddedLoginResponse.status, 200);
+  const embeddedLoginHtml = await embeddedLoginResponse.text();
+  assert.match(embeddedLoginHtml, /<title>Auth App<\/title>/);
+  assert.match(embeddedLoginHtml, /id="root"/);
+
   const registerResponse = await fetch(`${API_BASE}/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -89,6 +96,19 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
 
   assert.equal(meResponse.status, 200);
   assert.deepEqual(await meResponse.json(), {
+    id: (successBody.user as Record<string, string>).id,
+    username: "login_user",
+    displayName: "Login User",
+  });
+
+  const authMeResponse = await fetch(`${API_BASE}/auth/me`, {
+    headers: {
+      Authorization: `Bearer ${successBody.accessToken as string}`,
+    },
+  });
+
+  assert.equal(authMeResponse.status, 200);
+  assert.deepEqual(await authMeResponse.json(), {
     id: (successBody.user as Record<string, string>).id,
     username: "login_user",
     displayName: "Login User",

@@ -912,7 +912,7 @@
             method: "POST",
             headers: { "Content-Type": "application/json", "x-device-id": localDeviceId },
             body: JSON.stringify({
-              recipientDeviceId: remoteDeviceId,
+              receiverDeviceId: remoteDeviceId,
               envelope: encrypted.envelope,
             }),
           });
@@ -1774,6 +1774,32 @@
         return `dm:${[normalizedLocal, normalizedRemote].sort().join(":")}`;
       }
 
+      function normalizeConversationRecord(entry) {
+        if (!entry || typeof entry !== "object") {
+          return null;
+        }
+
+        const conversationId = typeof entry.conversationId === "string" ? entry.conversationId.trim().toLowerCase() : "";
+
+        if (!conversationId) {
+          return null;
+        }
+
+        const username = typeof entry.username === "string" ? entry.username.trim().toLowerCase() : "";
+        const displayName = typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName.trim() : username;
+        const updatedAt = typeof entry.updatedAt === "string" && entry.updatedAt.trim() ? entry.updatedAt : new Date().toISOString();
+        const createdAt = typeof entry.createdAt === "string" && entry.createdAt.trim() ? entry.createdAt : updatedAt;
+
+        return {
+          ...entry,
+          conversationId,
+          username,
+          displayName,
+          updatedAt,
+          createdAt,
+        };
+      }
+
       function readStoredConversations(localUsername) {
         if (typeof window === "undefined") {
           return [];
@@ -1790,7 +1816,7 @@
               return [];
             }
 
-            return parsed.filter((entry) => entry && typeof entry === "object" && typeof entry.conversationId === "string");
+            return parsed.map((entry) => normalizeConversationRecord(entry)).filter((entry) => entry !== null);
           } catch {
             return [];
           }
@@ -1819,7 +1845,9 @@
 
       function upsertStoredConversation(localUsername, record) {
         const existing = readStoredConversations(localUsername);
-        const deduped = existing.filter((entry) => entry.conversationId !== record.conversationId);
+        const canonicalConversationId =
+          typeof record?.conversationId === "string" ? record.conversationId.trim().toLowerCase() : "";
+        const deduped = existing.filter((entry) => String(entry?.conversationId || "").trim().toLowerCase() !== canonicalConversationId);
         const next = [record, ...deduped].sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
         saveStoredConversations(localUsername, next);
         return next;
@@ -2838,9 +2866,9 @@
         const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
         const canShowPrivateKeyDebug = true;
         const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
-        const activeConversation = conversationList.find((entry) => entry.conversationId === selectedConversationId) || null;
-        const normalizedRecipientUsername = activeConversation?.username ? activeConversation.username.trim().toLowerCase() : "";
-        const conversationId = activeConversation?.conversationId || "";
+        const activeConversation = conversationList.find((entry) => entry && entry.conversationId === selectedConversationId) || null;
+        const normalizedRecipientUsername = typeof activeConversation?.username === "string" ? activeConversation.username.trim().toLowerCase() : "";
+        const conversationId = typeof activeConversation?.conversationId === "string" ? activeConversation.conversationId : "";
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -2909,7 +2937,11 @@
 
           async function loadConversations() {
             const localOnly = readStoredConversations(localUsername);
-            const byId = new Map(localOnly.map((entry) => [entry.conversationId, entry]));
+            const byId = new Map(
+              localOnly
+                .filter((entry) => entry && typeof entry.conversationId === "string")
+                .map((entry) => [entry.conversationId.trim().toLowerCase(), entry])
+            );
 
             try {
               const response = await fetch("/conversations/summaries");
@@ -2921,12 +2953,25 @@
                   continue;
                 }
 
-                const existing = byId.get(summary.conversationId) || {};
-                byId.set(summary.conversationId, {
+                const summaryConversationId = summary.conversationId.trim().toLowerCase();
+
+                if (!summaryConversationId) {
+                  continue;
+                }
+
+                const existing = byId.get(summaryConversationId) || {};
+                const normalizedSummary = normalizeConversationRecord({
                   ...existing,
                   ...summary,
+                  conversationId: summaryConversationId,
                   updatedAt: typeof summary.updatedAt === "string" ? summary.updatedAt : existing.updatedAt || new Date().toISOString(),
                 });
+
+                if (!normalizedSummary) {
+                  continue;
+                }
+
+                byId.set(summaryConversationId, normalizedSummary);
               }
             } catch {
               // offline or endpoint unavailable: keep local-only entries
@@ -3000,7 +3045,7 @@
             createdAt: nowIso,
           };
 
-          const next = upsertStoredConversation(localUsername, record);
+          const next = upsertStoredConversation(localUsername, normalizeConversationRecord(record) || record);
           setConversationList(next);
           setSelectedConversationId(conversationId);
           setMessages([]);
@@ -3201,7 +3246,7 @@
               method: "POST",
               headers: { "Content-Type": "application/json", "x-device-id": localDeviceId },
               body: JSON.stringify({
-                recipientDeviceId: selectedRecipientDeviceId,
+                receiverDeviceId: selectedRecipientDeviceId,
                 envelope: encrypted.envelope,
               }),
             });
@@ -3492,7 +3537,7 @@
                     { className: "conversation-list" },
                     React.createElement("strong", null, "Conversations"),
                     conversationList.length === 0 && React.createElement("div", { className: "muted" }, "No conversations yet."),
-                    conversationList.map((entry) =>
+                    conversationList.filter((entry) => entry && typeof entry.conversationId === "string").map((entry) =>
                       React.createElement(
                         "button",
                         {
