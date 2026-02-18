@@ -130,6 +130,75 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
 
   assert.equal(missingReceiverResponse.status, 400);
 
+  const emptyLegacyAliasReceiverResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({
+      recipientDeviceId: "   ",
+      envelope: {
+        envelopeVersion: "v1",
+        algorithmVersion: "aead-aes-256-gcm-v1",
+        senderDeviceId: sender.deviceId,
+        keySessionRef: "session-a:epoch:0",
+        nonce: "bm9uY2UtZW1wdHktYWxpYXM=",
+        ciphertext: "Y2lwaGVydGV4dC1lbXB0eS1hbGlhcw==",
+        authTag: "YXV0aC10YWctZW1wdHktYWxpYXM=",
+        aad: {
+          conversationId: "conv-1",
+          senderId: sender.deviceId,
+          messageId: "msg-empty-alias",
+          timestampBucket: "2026-03-06T12:00Z",
+        },
+        ratchet: {
+          messageCounter: 1,
+          receiveCounterHint: 0,
+          keyEpoch: 0,
+        },
+      },
+    }),
+  });
+
+  assert.equal(emptyLegacyAliasReceiverResponse.status, 400);
+
+  const invalidPrimaryReceiverWithAliasResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({
+      receiverDeviceId: "   ",
+      recipientDeviceId: receiver.deviceId,
+      envelope: {
+        envelopeVersion: "v1",
+        algorithmVersion: "aead-aes-256-gcm-v1",
+        senderDeviceId: sender.deviceId,
+        keySessionRef: "session-a:epoch:0",
+        nonce: "bm9uY2UtaW52YWxpZC1wcmltYXJ5",
+        ciphertext: "Y2lwaGVydGV4dC1pbnZhbGlkLXByaW1hcnk=",
+        authTag: "YXV0aC10YWctaW52YWxpZC1wcmltYXJ5",
+        aad: {
+          conversationId: "conv-1",
+          senderId: sender.deviceId,
+          messageId: "msg-invalid-primary",
+          timestampBucket: "2026-03-06T12:00Z",
+        },
+        ratchet: {
+          messageCounter: 1,
+          receiveCounterHint: 0,
+          keyEpoch: 0,
+        },
+      },
+    }),
+  });
+
+  assert.equal(invalidPrimaryReceiverWithAliasResponse.status, 400);
+
   const envelopeBody = {
     receiverDeviceId: receiver.deviceId,
     envelope: {
