@@ -759,13 +759,6 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    const currentUser = userRepository.getById(session.userId);
-
-    if (!currentUser) {
-      sendJson(res, 404, { error: "USER_NOT_FOUND" });
-      return;
-    }
-
     const rows = db
       .prepare(
         `
@@ -824,7 +817,7 @@ const server = createServer(async (req, res) => {
             .map((value) => value.trim().toLowerCase())
             .filter(Boolean);
 
-          const remoteUsername = participants.find((entry) => entry !== currentUser.username.toLowerCase()) || "";
+          const remoteUsername = participants.find((entry) => entry !== session.username.toLowerCase()) || "";
 
           if (remoteUsername) {
             if (!userCache.has(remoteUsername)) {
