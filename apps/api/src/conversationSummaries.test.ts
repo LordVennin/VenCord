@@ -1,0 +1,178 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+const API_PORT = 3905;
+const API_BASE = `http://127.0.0.1:${API_PORT}`;
+
+async function waitForServer(timeoutMs = 5000): Promise<void> {
+  const started = Date.now();
+
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const response = await fetch(`${API_BASE}/health`);
+      if (response.ok) {
+        return;
+      }
+    } catch {
+      // server not ready yet
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
+  throw new Error("timed out waiting for API server");
+}
+
+type RegisteredUser = {
+  userId: string;
+  username: string;
+  token: string;
+  deviceId: string;
+  installationId: string;
+};
+
+async function registerUser(username: string): Promise<RegisteredUser> {
+  const installationId = `${username}-install-1`;
+
+  const registerResponse = await fetch(`${API_BASE}/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, displayName: `${username} display`, password: "supersecret" }),
+  });
+
+  assert.equal(registerResponse.status, 201);
+  const registerBody = (await registerResponse.json()) as { id: string; username: string };
+
+  const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password: "supersecret", installationId }),
+  });
+
+  assert.equal(loginResponse.status, 200);
+  const loginBody = (await loginResponse.json()) as { accessToken: string };
+
+  const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${loginBody.accessToken}`,
+    },
+    body: JSON.stringify({ deviceName: `${username}-device`, installationId }),
+  });
+
+  assert.equal(deviceResponse.status, 201);
+  const deviceBody = (await deviceResponse.json()) as { deviceId: string };
+
+  return {
+    userId: registerBody.id,
+    username: registerBody.username,
+    token: loginBody.accessToken,
+    deviceId: deviceBody.deviceId,
+    installationId,
+  };
+}
+
+async function postEnvelope(sender: RegisteredUser, receiver: RegisteredUser, conversationId: string, messageId: string): Promise<void> {
+  const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({
+      receiverDeviceId: receiver.deviceId,
+      envelope: {
+        envelopeVersion: "v1",
+        algorithmVersion: "aead-aes-256-gcm-v1",
+        senderDeviceId: sender.deviceId,
+        keySessionRef: `${sender.deviceId}:0`,
+        nonce: "bm9uY2U=",
+        ciphertext: "Y2lwaGVydGV4dA==",
+        authTag: "YXV0aA==",
+        aad: {
+          conversationId,
+          senderId: sender.deviceId,
+          messageId,
+          timestampBucket: "2026-03-06T12:00Z",
+        },
+        ratchet: {
+          messageCounter: 1,
+          receiveCounterHint: 0,
+          keyEpoch: 0,
+        },
+      },
+    }),
+  });
+
+  assert.equal(response.status, 201);
+}
+
+test("GET /conversations/summaries returns canonicalized authenticated conversation summaries", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const alice = await registerUser("alice_summaries");
+  const bob = await registerUser("bob_summaries");
+  const charlie = await registerUser("charlie_summaries");
+
+  await postEnvelope(alice, bob, " DM:Alice_Summaries:Bob_Summaries ", "msg-alice-bob");
+  await postEnvelope(charlie, bob, " DM:Charlie_Summaries:Bob_Summaries ", "msg-charlie-bob");
+
+  const aliceSummariesResponse = await fetch(`${API_BASE}/conversations/summaries`, {
+    headers: { Authorization: `Bearer ${alice.token}` },
+  });
+
+  assert.equal(aliceSummariesResponse.status, 200);
+  const aliceSummariesBody = (await aliceSummariesResponse.json()) as {
+    conversations: Array<{
+      conversationId: string;
+      username: string;
+      displayName?: string;
+      updatedAt: string;
+      presence?: string;
+    }>;
+  };
+
+  assert.ok(Array.isArray(aliceSummariesBody.conversations));
+  assert.equal(aliceSummariesBody.conversations.length, 1);
+  assert.equal(aliceSummariesBody.conversations[0]?.conversationId, "dm:alice_summaries:bob_summaries");
+  assert.equal(aliceSummariesBody.conversations[0]?.username, "bob_summaries");
+  assert.equal(typeof aliceSummariesBody.conversations[0]?.updatedAt, "string");
+  assert.ok(!aliceSummariesBody.conversations.some((entry) => entry.conversationId.includes("charlie_summaries")));
+
+  const canonicalized = aliceSummariesBody.conversations[0]?.conversationId ?? "";
+  assert.equal(canonicalized, canonicalized.trim().toLowerCase());
+
+  const emptyUser = await registerUser("empty_summaries");
+  const emptySummariesResponse = await fetch(`${API_BASE}/conversations/summaries`, {
+    headers: { Authorization: `Bearer ${emptyUser.token}` },
+  });
+
+  assert.equal(emptySummariesResponse.status, 200);
+  const emptySummariesBody = (await emptySummariesResponse.json()) as { conversations: unknown[] };
+  assert.deepEqual(emptySummariesBody, { conversations: [] });
+});
