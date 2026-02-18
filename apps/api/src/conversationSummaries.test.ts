@@ -77,6 +77,25 @@ async function registerUser(username: string): Promise<RegisteredUser> {
   };
 }
 
+
+async function postHandshake(sender: RegisteredUser, receiver: RegisteredUser, conversationId: string, handshakeId: string): Promise<void> {
+  const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}/handshake?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({
+      recipientDeviceId: receiver.deviceId,
+      handshakeId,
+      stage: "offer",
+      payload: { identityKey: "abc" },
+    }),
+  });
+
+  assert.equal(response.status, 201);
+}
 async function postEnvelope(sender: RegisteredUser, receiver: RegisteredUser, conversationId: string, messageId: string): Promise<void> {
   const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
     method: "POST",
@@ -167,6 +186,34 @@ test("GET /conversations/summaries returns 200 and canonicalized summaries for a
   assert.equal(canonicalizedId, canonicalizedId.trim().toLowerCase());
 });
 
+test("GET /conversations/summaries requires authentication", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const response = await fetch(`${API_BASE}/conversations/summaries`);
+
+  assert.equal(response.status, 401);
+  assert.deepEqual(await response.json(), { error: "UNAUTHORIZED" });
+});
+
 test("GET /conversations/summaries returns empty list when user has no server conversations", async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
   const databasePath = join(tempDir, "api.sqlite");
@@ -227,6 +274,8 @@ test("GET /conversations/summaries does not leak other users conversations", asy
   const charlie = await registerUser("charlie_private");
 
   await postEnvelope(alice, bob, "DM:ALICE_PRIVATE:BOB_PRIVATE", "msg-ab");
+  await postEnvelope(bob, alice, " dm:bob_private:alice_private ", "msg-ba");
+  await postHandshake(alice, bob, "DM:ALICE_PRIVATE:BOB_PRIVATE", "hs-ab");
   await postEnvelope(charlie, bob, "DM:CHARLIE_PRIVATE:BOB_PRIVATE", "msg-cb");
 
   const aliceSummariesResponse = await fetch(`${API_BASE}/conversations/summaries`, {
