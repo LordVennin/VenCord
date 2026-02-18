@@ -2878,8 +2878,8 @@
         const [isSearchingRecipients, setIsSearchingRecipients] = useState(false);
         const [conversationList, setConversationList] = useState([]);
         const [conversationListStatus, setConversationListStatus] = useState("");
-        const [selectedConversationId, setSelectedConversationId] = useState("");
-        const [selectedChatUser, setSelectedChatUser] = useState(null);
+        const [activeConversationId, setActiveConversationId] = useState("");
+        const [activeChatUser, setActiveChatUser] = useState(null);
         const [recipientDevices, setRecipientDevices] = useState([]);
         const [recipientError, setRecipientError] = useState("");
         const [selectedRecipientDeviceId, setSelectedRecipientDeviceId] = useState("");
@@ -3058,11 +3058,11 @@
         const algorithmRows = buildAlgorithmMetadataRows(keyStatus.algorithm);
         const canShowPrivateKeyDebug = true;
         const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
-        const activeConversation = conversationList.find((entry) => entry.conversationId === selectedConversationId) || null;
+        const activeConversation = conversationList.find((entry) => entry.conversationId === activeConversationId) || null;
         const normalizedRecipientUsername =
-          (activeConversation?.username ? activeConversation.username.trim().toLowerCase() : "") ||
-          (selectedChatUser?.username ? selectedChatUser.username.trim().toLowerCase() : "");
-        const conversationId = selectedConversationId || activeConversation?.conversationId || "";
+          (activeChatUser?.username ? activeChatUser.username.trim().toLowerCase() : "") ||
+          (activeConversation?.username ? activeConversation.username.trim().toLowerCase() : "");
+        const conversationId = activeConversationId || activeConversation?.conversationId || "";
 
         async function handleRenameDevice(entry) {
           const nextName = window.prompt("Rename device", entry?.deviceName || "");
@@ -3125,7 +3125,8 @@
             clearStoredConversationSync(localUsername);
             setConversationList([]);
             setConversationListStatus("");
-            setSelectedConversationId("");
+            setActiveConversationId("");
+            setActiveChatUser(null);
             return;
           }
 
@@ -3209,7 +3210,7 @@
 
               setConversationListStatus(cacheInvalidated ? "Conversation cache reset after server identity change." : "");
               setConversationList(normalizedSummaries);
-              setSelectedConversationId((current) =>
+              setActiveConversationId((current) =>
                 current || normalizedSummaries[0]?.conversationId || ""
               );
               return;
@@ -3270,14 +3271,14 @@
             return;
           }
 
-          setSelectedChatUser({
+          setActiveChatUser({
             username: normalizedTargetUsername,
             displayName: typeof entry.displayName === "string" ? entry.displayName : "",
             userId: typeof entry.userId === "string" ? entry.userId : "",
             presence: entry?.presence,
             conversationId,
           });
-          setSelectedConversationId(conversationId);
+          setActiveConversationId(conversationId);
           setMessages([]);
           setChatError("");
           setChatStatus("Conversation ready. You can send a message when recipient keys are available.");
@@ -3774,16 +3775,16 @@
                         {
                           key: entry.conversationId,
                           type: "button",
-                          className: `conversation-list-item ${selectedConversationId === entry.conversationId ? "active" : ""}`,
+                          className: `conversation-list-item ${activeConversationId === entry.conversationId ? "active" : ""}`,
                           onClick: () => {
-                            setSelectedChatUser({
+                            setActiveChatUser({
                               username: typeof entry.username === "string" ? entry.username : "",
                               displayName: typeof entry.displayName === "string" ? entry.displayName : "",
                               userId: typeof entry.userId === "string" ? entry.userId : "",
                               presence: entry?.presence,
                               conversationId: entry.conversationId,
                             });
-                            setSelectedConversationId(entry.conversationId);
+                            setActiveConversationId(entry.conversationId);
                             setMessages([]);
                             setChatStatus("");
                             setChatError("");
