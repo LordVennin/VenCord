@@ -113,6 +113,28 @@ export function verifySessionToken(token: string, nowSeconds = Math.floor(Date.n
   }
 }
 
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  if (!cookieHeader) {
+    return {};
+  }
+
+  return cookieHeader.split(";").reduce<Record<string, string>>((cookies, part) => {
+    const [name, ...valueParts] = part.trim().split("=");
+
+    if (!name || valueParts.length === 0) {
+      return cookies;
+    }
+
+    cookies[name] = decodeURIComponent(valueParts.join("="));
+    return cookies;
+  }, {});
+}
+
+function getSessionCookieName(): string {
+  return process.env.SESSION_COOKIE_NAME?.trim() || "session_token";
+}
+
 function extractBearerToken(req: IncomingMessage): string | null {
   const authorization = req.headers.authorization;
 
@@ -125,8 +147,16 @@ function extractBearerToken(req: IncomingMessage): string | null {
 }
 
 export function authenticateRequest(req: IncomingMessage): AuthenticatedSession | null {
-  const token = extractBearerToken(req);
-  return token ? verifySessionToken(token) : null;
+  const bearerToken = extractBearerToken(req);
+
+  if (bearerToken) {
+    return verifySessionToken(bearerToken);
+  }
+
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[getSessionCookieName()] ?? "";
+
+  return cookieToken ? verifySessionToken(cookieToken) : null;
 }
 
 export function requireAuth(req: IncomingMessage, res: ServerResponse): AuthenticatedSession | null {
