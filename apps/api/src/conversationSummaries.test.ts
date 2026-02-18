@@ -164,6 +164,7 @@ test("GET /conversations/summaries returns 200 and canonicalized summaries for a
   });
 
   assert.equal(summariesResponse.status, 200);
+  assert.match(summariesResponse.headers.get("content-type") ?? "", /application\/json/);
 
   const summariesBody = (await summariesResponse.json()) as {
     conversations: Array<{
@@ -181,6 +182,10 @@ test("GET /conversations/summaries returns 200 and canonicalized summaries for a
   assert.equal(summariesBody.conversations[0]?.username, "bob_summaries");
   assert.equal(summariesBody.conversations[0]?.displayName, "bob_summaries display");
   assert.equal(typeof summariesBody.conversations[0]?.updatedAt, "string");
+  assert.deepEqual(
+    Object.keys(summariesBody.conversations[0] ?? {}).sort(),
+    ["conversationId", "displayName", "presence", "updatedAt", "username"].sort(),
+  );
 
   const canonicalizedId = summariesBody.conversations[0]?.conversationId ?? "";
   assert.equal(canonicalizedId, canonicalizedId.trim().toLowerCase());
