@@ -442,6 +442,7 @@
       const HANDSHAKE_SESSION_DB_NAME = "auth_app_handshake_sessions";
       const HANDSHAKE_SESSION_DB_VERSION = 1;
       const HANDSHAKE_SESSION_STORE_NAME = "sessions";
+      const SERVER_CACHE_IDENTITY_STORAGE_KEY = "server_cache_identity_v1";
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
 
@@ -1768,6 +1769,121 @@
         return `${CONVERSATION_SYNC_STORAGE_PREFIX}:${(localUsername || "").trim().toLowerCase()}`;
       }
 
+      function readStoredServerCacheIdentity() {
+        if (typeof window === "undefined") {
+          return "";
+        }
+
+        try {
+          const value = window.localStorage.getItem(SERVER_CACHE_IDENTITY_STORAGE_KEY);
+          return typeof value === "string" ? value : "";
+        } catch {
+          return "";
+        }
+      }
+
+      function saveStoredServerCacheIdentity(identity) {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        try {
+          window.localStorage.setItem(SERVER_CACHE_IDENTITY_STORAGE_KEY, typeof identity === "string" ? identity : "");
+        } catch {
+          // noop
+        }
+      }
+
+      function clearConversationAndSessionCaches() {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        try {
+          for (const key of Object.keys(window.localStorage)) {
+            if (
+              key.startsWith("conversation_list_v1:") ||
+              key.startsWith(`${CONVERSATION_SYNC_STORAGE_PREFIX}:`) ||
+              key.startsWith(`${HANDSHAKE_SESSION_STORAGE_PREFIX}:`)
+            ) {
+              window.localStorage.removeItem(key);
+            }
+          }
+        } catch {
+          // noop
+        }
+
+        if (!window.indexedDB) {
+          return;
+        }
+
+        try {
+          window.indexedDB.deleteDatabase(HANDSHAKE_SESSION_DB_NAME);
+        } catch {
+          // noop
+        }
+      }
+
+      async function fetchServerCacheIdentity() {
+        const response = await fetch("/health");
+        const payload = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error("Unable to resolve server cache identity.");
+        }
+
+        const metadata = {
+          serverId:
+            typeof payload?.serverId === "string"
+              ? payload.serverId
+              : typeof payload?.instanceId === "string"
+                ? payload.instanceId
+                : typeof payload?.deploymentId === "string"
+                  ? payload.deploymentId
+                  : "",
+          dbId:
+            typeof payload?.dbId === "string"
+              ? payload.dbId
+              : typeof payload?.databaseId === "string"
+                ? payload.databaseId
+                : typeof payload?.resetId === "string"
+                  ? payload.resetId
+                  : "",
+          version:
+            typeof payload?.version === "string"
+              ? payload.version
+              : typeof payload?.buildVersion === "string"
+                ? payload.buildVersion
+                : "",
+          environment:
+            typeof payload?.environment === "string"
+              ? payload.environment
+              : typeof payload?.env === "string"
+                ? payload.env
+                : "",
+        };
+
+        return JSON.stringify(metadata);
+      }
+
+      async function invalidateConversationCacheOnServerMismatch() {
+        const resolvedIdentity = await fetchServerCacheIdentity();
+        const previousIdentity = readStoredServerCacheIdentity();
+
+        if (!previousIdentity) {
+          saveStoredServerCacheIdentity(resolvedIdentity);
+          return false;
+        }
+
+        if (previousIdentity === resolvedIdentity) {
+          return false;
+        }
+
+        clearConversationAndSessionCaches();
+        saveStoredServerCacheIdentity(resolvedIdentity);
+        return true;
+      }
+
       function readStoredConversationSync(localUsername) {
         if (typeof window === "undefined") {
           return { cursor: "", version: 0 };
@@ -2983,6 +3099,14 @@
           let isActive = true;
 
           async function loadConversations() {
+            let cacheInvalidated = false;
+
+            try {
+              cacheInvalidated = await invalidateConversationCacheOnServerMismatch();
+            } catch {
+              // Ignore cache invalidation failures and continue with existing cache.
+            }
+
             const localOnly = readStoredConversations(localUsername)
               .filter((entry) => entry && typeof entry.conversationId === "string")
               .map((entry) => ({
@@ -3065,7 +3189,7 @@
                 return;
               }
 
-              setConversationListStatus("");
+              setConversationListStatus(cacheInvalidated ? "Conversation cache reset after server identity change." : "");
               setConversationList(reconciled);
               setSelectedConversationId((current) =>
                 current && reconciled.some((entry) => entry.conversationId === current) ? current : reconciled[0]?.conversationId || ""
