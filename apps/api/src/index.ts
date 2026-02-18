@@ -590,20 +590,6 @@ function canonicalizeConversationId(rawConversationId: string): string {
   return `dm:${participants.join(":")}`;
 }
 
-function buildCanonicalDmConversationId(usernames: [string, string]): string {
-  const participants = usernames
-    .map((entry) => entry.trim().toLowerCase())
-    .filter(Boolean)
-    .sort();
-
-  if (participants.length < 2) {
-    return "";
-  }
-
-  return `dm:${participants.join(":")}`;
-}
-
-
 const server = createServer(async (req, res) => {
   const requestUrl = new URL(req.url ?? "/", `http://localhost:${port}`);
 
@@ -774,66 +760,97 @@ const server = createServer(async (req, res) => {
       .prepare(
         `
           SELECT
-            counterpart.id AS counterpartUserId,
-            counterpart.username AS counterpartUsername,
-            counterpart.display_name AS counterpartDisplayName,
+            events.conversation_id AS conversationId,
             MAX(events.created_at) AS updatedAt
           FROM (
             SELECT
-              me.created_at,
-              CASE
-                WHEN sender_device.user_id = ? THEN receiver_device.user_id
-                ELSE sender_device.user_id
-              END AS counterpart_user_id
+              me.conversation_id,
+              me.created_at
             FROM message_envelopes me
             INNER JOIN devices sender_device ON sender_device.id = me.sender_device_id
             INNER JOIN devices receiver_device ON receiver_device.id = me.receiver_device_id
             WHERE sender_device.user_id = ? OR receiver_device.user_id = ?
             UNION ALL
             SELECT
-              he.created_at,
-              CASE
-                WHEN sender_device.user_id = ? THEN receiver_device.user_id
-                ELSE sender_device.user_id
-              END AS counterpart_user_id
+              he.conversation_id,
+              he.created_at
             FROM handshake_events he
             INNER JOIN devices sender_device ON sender_device.id = he.sender_device_id
             INNER JOIN devices receiver_device ON receiver_device.id = he.recipient_device_id
             WHERE sender_device.user_id = ? OR receiver_device.user_id = ?
           ) events
-          INNER JOIN users counterpart ON counterpart.id = events.counterpart_user_id
-          GROUP BY counterpart.id, counterpart.username, counterpart.display_name
+          GROUP BY events.conversation_id
           ORDER BY updatedAt DESC
         `,
       )
-      .all(session.userId, session.userId, session.userId, session.userId, session.userId, session.userId) as Array<{
-      counterpartUserId: string;
-      counterpartUsername: string;
-      counterpartDisplayName: string;
+      .all(session.userId, session.userId, session.userId, session.userId) as Array<{
+      conversationId: string;
       updatedAt: string;
     }>;
 
-    const conversations = rows
+    const summariesByConversationId = new Map<
+      string,
+      {
+        conversationId: string;
+        updatedAt: string;
+        username: string;
+        displayName: string;
+        presence?: ReturnType<typeof calculateUserPresenceFromDevices>;
+      }
+    >();
+
+    for (const row of rows) {
+      const canonicalConversationId = canonicalizeConversationId(row.conversationId);
+
+      if (!canonicalConversationId) {
+        continue;
+      }
+
+      const participants = canonicalConversationId.startsWith("dm:")
+        ? canonicalConversationId
+            .slice(3)
+            .split(":")
+            .map((entry) => entry.trim().toLowerCase())
+            .filter(Boolean)
+        : [];
+      const counterpartUsername = participants.find((entry) => entry !== session.username) ?? participants[0] ?? "";
+
+      if (!counterpartUsername) {
+        continue;
+      }
+
+      const counterpartUser = userRepository.getByUsername(counterpartUsername);
+
+      if (!counterpartUser) {
+        continue;
+      }
+
+      const existing = summariesByConversationId.get(canonicalConversationId);
+      const updatedAt = typeof row.updatedAt === "string" && row.updatedAt ? row.updatedAt : new Date().toISOString();
+
+      if (existing && existing.updatedAt >= updatedAt) {
+        continue;
+      }
+
+      summariesByConversationId.set(canonicalConversationId, {
+        conversationId: canonicalConversationId,
+        updatedAt,
+        username: counterpartUser.username,
+        displayName: counterpartUser.displayName,
+        presence: calculateUserPresenceFromDevices(deviceRepository.listActiveByUserId(counterpartUser.id)),
+      });
+    }
+
+    const conversations = Array.from(summariesByConversationId.values())
       .map((row) => {
-        const canonicalConversationId =
-          canonicalizeConversationId(buildCanonicalDmConversationId([session.username, row.counterpartUsername])) ||
-          buildCanonicalDmConversationId([session.username, row.counterpartUsername]);
-
-        if (!canonicalConversationId) {
-          return null;
-        }
-
-        const presence = calculateUserPresenceFromDevices(deviceRepository.listActiveByUserId(row.counterpartUserId));
-
         return {
-          conversationId: canonicalConversationId,
-          updatedAt: typeof row.updatedAt === "string" && row.updatedAt ? row.updatedAt : new Date().toISOString(),
-          username: row.counterpartUsername,
-          displayName: row.counterpartDisplayName,
-          presence,
+          conversationId: row.conversationId,
+          updatedAt: row.updatedAt,
+          username: row.username,
+          displayName: row.displayName,
+          presence: row.presence,
         };
       })
-      .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry))
       .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
 
     sendJson(res, 200, {
