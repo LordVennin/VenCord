@@ -728,6 +728,125 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === "GET" && requestUrl.pathname === "/conversations/summaries") {
+    const session = requireAuth(req, res);
+
+    if (!session) {
+      return;
+    }
+
+    const currentUser = userRepository.getById(session.userId);
+
+    if (!currentUser) {
+      sendJson(res, 404, { error: "USER_NOT_FOUND" });
+      return;
+    }
+
+    const rows = db
+      .prepare(
+        `
+          SELECT conversation_id as conversationId, MAX(created_at) as updatedAt
+          FROM (
+            SELECT me.conversation_id, me.created_at
+            FROM message_envelopes me
+            INNER JOIN devices sender_device ON sender_device.id = me.sender_device_id
+            INNER JOIN devices receiver_device ON receiver_device.id = me.receiver_device_id
+            WHERE sender_device.user_id = ? OR receiver_device.user_id = ?
+            UNION ALL
+            SELECT he.conversation_id, he.created_at
+            FROM handshake_events he
+            INNER JOIN devices sender_device ON sender_device.id = he.sender_device_id
+            INNER JOIN devices receiver_device ON receiver_device.id = he.recipient_device_id
+            WHERE sender_device.user_id = ? OR receiver_device.user_id = ?
+          )
+          GROUP BY conversation_id
+          ORDER BY updatedAt DESC
+        `,
+      )
+      .all(session.userId, session.userId, session.userId, session.userId) as Array<{
+      conversationId: string;
+      updatedAt: string;
+    }>;
+
+    const userCache = new Map<string, { userId: string; username: string; displayName: string } | null>();
+
+    const conversations = rows
+      .map((row) => {
+        const canonicalConversationId = (row.conversationId ?? "").trim().toLowerCase();
+
+        if (!canonicalConversationId) {
+          return null;
+        }
+
+        let username = "";
+        let displayName = "";
+        let userId = "";
+        let presence = null;
+
+        if (canonicalConversationId.startsWith("dm:")) {
+          const participants = canonicalConversationId
+            .slice(3)
+            .split(":")
+            .map((value) => value.trim().toLowerCase())
+            .filter(Boolean);
+
+          const remoteUsername = participants.find((entry) => entry !== currentUser.username.toLowerCase()) || "";
+
+          if (remoteUsername) {
+            if (!userCache.has(remoteUsername)) {
+              const remoteUser = userRepository.getByUsername(remoteUsername);
+              userCache.set(
+                remoteUsername,
+                remoteUser
+                  ? {
+                      userId: remoteUser.id,
+                      username: remoteUser.username,
+                      displayName: remoteUser.displayName,
+                    }
+                  : null,
+              );
+            }
+
+            const remoteUser = userCache.get(remoteUsername);
+
+            username = remoteUser?.username || remoteUsername;
+            displayName = remoteUser?.displayName || remoteUsername;
+            userId = remoteUser?.userId || "";
+
+            if (remoteUser?.userId) {
+              presence = calculateUserPresenceFromDevices(deviceRepository.listActiveByUserId(remoteUser.userId));
+            }
+          }
+        }
+
+        return {
+          conversationId: canonicalConversationId,
+          updatedAt: typeof row.updatedAt === "string" && row.updatedAt ? row.updatedAt : new Date().toISOString(),
+          userId,
+          username,
+          displayName,
+          presence,
+        };
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
+
+    const latestUpdatedAt = conversations[0]?.updatedAt || new Date(0).toISOString();
+    const syncVersion = 1;
+    const syncCursor = `v${syncVersion}:${latestUpdatedAt}:${conversations.length}`;
+
+    sendJson(res, 200, {
+      conversations,
+      count: conversations.length,
+      syncVersion,
+      syncCursor,
+      sync: {
+        version: syncVersion,
+        cursor: syncCursor,
+      },
+    });
+    return;
+  }
+
   if (req.method === "GET" && requestUrl.pathname === "/me") {
     const session = requireAuth(req, res);
 

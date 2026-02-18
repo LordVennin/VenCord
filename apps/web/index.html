@@ -432,6 +432,7 @@
       const DEVICE_BINDING_STORAGE_KEY = "device_binding";
       const DEVICE_NAME_STORAGE_KEY = "device_name";
       const INSTALLATION_STORAGE_KEY = "installation_id";
+      const CONVERSATION_SYNC_STORAGE_PREFIX = "conversation_sync_v1";
       const DEVICE_KEYPAIR_STORAGE_PREFIX = "device_keypair_v1";
       const DEVICE_KEYPAIR_DB_NAME = "auth_app_device_keys";
       const DEVICE_KEYPAIR_DB_VERSION = 1;
@@ -1763,6 +1764,75 @@
         return `conversation_list_v1:${(localUsername || "").trim().toLowerCase()}`;
       }
 
+      function buildConversationSyncStorageKey(localUsername) {
+        return `${CONVERSATION_SYNC_STORAGE_PREFIX}:${(localUsername || "").trim().toLowerCase()}`;
+      }
+
+      function readStoredConversationSync(localUsername) {
+        if (typeof window === "undefined") {
+          return { cursor: "", version: 0 };
+        }
+
+        const key = buildConversationSyncStorageKey(localUsername);
+
+        if (key.endsWith(":")) {
+          return { cursor: "", version: 0 };
+        }
+
+        try {
+          const raw = window.localStorage.getItem(key);
+          const parsed = raw ? JSON.parse(raw) : null;
+          return {
+            cursor: typeof parsed?.cursor === "string" ? parsed.cursor : "",
+            version: typeof parsed?.version === "number" ? parsed.version : 0,
+          };
+        } catch {
+          return { cursor: "", version: 0 };
+        }
+      }
+
+      function saveStoredConversationSync(localUsername, sync) {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        const key = buildConversationSyncStorageKey(localUsername);
+
+        if (key.endsWith(":")) {
+          return;
+        }
+
+        try {
+          window.localStorage.setItem(
+            key,
+            JSON.stringify({
+              cursor: typeof sync?.cursor === "string" ? sync.cursor : "",
+              version: typeof sync?.version === "number" ? sync.version : 0,
+            })
+          );
+        } catch {
+          // noop
+        }
+      }
+
+      function clearStoredConversationSync(localUsername) {
+        if (typeof window === "undefined") {
+          return;
+        }
+
+        const key = buildConversationSyncStorageKey(localUsername);
+
+        if (key.endsWith(":")) {
+          return;
+        }
+
+        try {
+          window.localStorage.removeItem(key);
+        } catch {
+          // noop
+        }
+      }
+
       function deriveConversationIdFromUsernames(localUsername, remoteUsername) {
         const normalizedLocal = (localUsername || "").trim().toLowerCase();
         const normalizedRemote = (remoteUsername || "").trim().toLowerCase();
@@ -2661,6 +2731,7 @@
         const [recipientSearchError, setRecipientSearchError] = useState("");
         const [isSearchingRecipients, setIsSearchingRecipients] = useState(false);
         const [conversationList, setConversationList] = useState([]);
+        const [conversationListStatus, setConversationListStatus] = useState("");
         const [selectedConversationId, setSelectedConversationId] = useState("");
         const [recipientDevices, setRecipientDevices] = useState([]);
         const [recipientError, setRecipientError] = useState("");
@@ -2902,7 +2973,9 @@
 
         React.useEffect(() => {
           if (!localUsername) {
+            clearStoredConversationSync(localUsername);
             setConversationList([]);
+            setConversationListStatus("");
             setSelectedConversationId("");
             return;
           }
@@ -2910,17 +2983,33 @@
           let isActive = true;
 
           async function loadConversations() {
-            const localOnly = readStoredConversations(localUsername);
-            const byId = new Map(
-              localOnly
-                .filter((entry) => entry && typeof entry.conversationId === "string")
-                .map((entry) => [entry.conversationId.trim().toLowerCase(), entry])
-            );
+            const localOnly = readStoredConversations(localUsername)
+              .filter((entry) => entry && typeof entry.conversationId === "string")
+              .map((entry) => ({
+                ...entry,
+                conversationId: entry.conversationId.trim().toLowerCase(),
+                isLocalDraft: Boolean(entry?.isLocalDraft),
+              }))
+              .filter((entry) => entry.conversationId);
+            const localById = new Map(localOnly.map((entry) => [entry.conversationId, entry]));
 
             try {
-              const response = await fetch("/conversations/summaries");
+              const syncState = readStoredConversationSync(localUsername);
+              const search = new URLSearchParams();
+
+              if (syncState.cursor) {
+                search.set("since", syncState.cursor);
+              }
+
+              const response = await fetch(`/conversations/summaries${search.toString() ? `?${search.toString()}` : ""}`);
               const body = await response.json().catch(() => ({}));
+
+              if (!response.ok) {
+                throw new Error(typeof body?.message === "string" ? body.message : "Unable to load conversation summaries.");
+              }
+
               const summaries = Array.isArray(body?.conversations) ? body.conversations : [];
+              const serverById = new Map();
 
               for (const summary of summaries) {
                 if (!summary || typeof summary !== "object" || typeof summary.conversationId !== "string") {
@@ -2933,27 +3022,66 @@
                   continue;
                 }
 
-                const existing = byId.get(summaryConversationId) || {};
-                byId.set(summaryConversationId, {
-                  ...existing,
+                const localExisting = localById.get(summaryConversationId) || {};
+                serverById.set(summaryConversationId, {
+                  ...localExisting,
                   ...summary,
                   conversationId: summaryConversationId,
-                  updatedAt: typeof summary.updatedAt === "string" ? summary.updatedAt : existing.updatedAt || new Date().toISOString(),
+                  updatedAt:
+                    typeof summary.updatedAt === "string" && summary.updatedAt
+                      ? summary.updatedAt
+                      : typeof localExisting.updatedAt === "string" && localExisting.updatedAt
+                        ? localExisting.updatedAt
+                        : new Date().toISOString(),
+                  isLocalDraft: false,
                 });
               }
-            } catch {
-              // offline or endpoint unavailable: keep local-only entries
-            }
 
-            const merged = Array.from(byId.values()).sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
-            saveStoredConversations(localUsername, merged);
+              const localDrafts = localOnly
+                .filter((entry) => entry.isLocalDraft && !serverById.has(entry.conversationId))
+                .map((entry) => ({ ...entry, isLocalDraft: true }));
 
-            if (!isActive) {
+              const reconciled = [...serverById.values(), ...localDrafts].sort((a, b) =>
+                String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
+              );
+
+              saveStoredConversations(localUsername, reconciled);
+              saveStoredConversationSync(localUsername, {
+                cursor:
+                  typeof body?.syncCursor === "string"
+                    ? body.syncCursor
+                    : typeof body?.sync?.cursor === "string"
+                      ? body.sync.cursor
+                      : "",
+                version:
+                  typeof body?.syncVersion === "number"
+                    ? body.syncVersion
+                    : typeof body?.sync?.version === "number"
+                      ? body.sync.version
+                      : 0,
+              });
+
+              if (!isActive) {
+                return;
+              }
+
+              setConversationListStatus("");
+              setConversationList(reconciled);
+              setSelectedConversationId((current) =>
+                current && reconciled.some((entry) => entry.conversationId === current) ? current : reconciled[0]?.conversationId || ""
+              );
               return;
-            }
+            } catch {
+              const cached = localOnly.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
 
-            setConversationList(merged);
-            setSelectedConversationId((current) => (current && merged.some((entry) => entry.conversationId === current) ? current : merged[0]?.conversationId || ""));
+              if (!isActive) {
+                return;
+              }
+
+              setConversationListStatus("Offline cache: showing locally stored conversations until sync resumes.");
+              setConversationList(cached);
+              setSelectedConversationId((current) => (current && cached.some((entry) => entry.conversationId === current) ? current : cached[0]?.conversationId || ""));
+            }
           }
 
           loadConversations();
@@ -3011,6 +3139,7 @@
             presence: entry && typeof entry === "object" ? entry.presence || null : null,
             updatedAt: nowIso,
             createdAt: nowIso,
+            isLocalDraft: true,
           };
 
           const next = upsertStoredConversation(localUsername, record);
@@ -3504,6 +3633,7 @@
                     "div",
                     { className: "conversation-list" },
                     React.createElement("strong", null, "Conversations"),
+                    conversationListStatus && React.createElement("div", { className: "warning-box" }, conversationListStatus),
                     conversationList.length === 0 && React.createElement("div", { className: "muted" }, "No conversations yet."),
                     conversationList.map((entry) =>
                       React.createElement(
