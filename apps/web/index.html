@@ -1960,6 +1960,36 @@
         return `dm:${[normalizedLocal, normalizedRemote].sort().join(":")}`;
       }
 
+      function normalizeConversationId(value) {
+        return typeof value === "string" ? value.trim().toLowerCase() : "";
+      }
+
+      function normalizeUsername(value) {
+        return typeof value === "string" ? value.trim().toLowerCase() : "";
+      }
+
+      function normalizeConversationRecord(entry) {
+        const normalizedConversationId = normalizeConversationId(entry?.conversationId);
+
+        if (!normalizedConversationId) {
+          return null;
+        }
+
+        const normalizedUsername = normalizeUsername(entry?.username);
+
+        return {
+          ...entry,
+          conversationId: normalizedConversationId,
+          userId: typeof entry?.userId === "string" ? entry.userId.trim() : "",
+          username: normalizedUsername,
+          displayName:
+            typeof entry?.displayName === "string" && entry.displayName.trim()
+              ? entry.displayName.trim()
+              : normalizedUsername,
+          isLocalDraft: entry?.isLocalDraft === true,
+        };
+      }
+
       function readStoredConversations(localUsername) {
         if (typeof window === "undefined") {
           return [];
@@ -3107,14 +3137,7 @@
               // Ignore cache invalidation failures and continue with existing cache.
             }
 
-            const localOnly = readStoredConversations(localUsername)
-              .filter((entry) => entry && typeof entry.conversationId === "string")
-              .map((entry) => ({
-                ...entry,
-                conversationId: entry.conversationId.trim().toLowerCase(),
-                isLocalDraft: Boolean(entry?.isLocalDraft),
-              }))
-              .filter((entry) => entry.conversationId);
+            const localOnly = readStoredConversations(localUsername).map(normalizeConversationRecord).filter(Boolean);
             const localById = new Map(localOnly.map((entry) => [entry.conversationId, entry]));
 
             try {
@@ -3126,11 +3149,13 @@
               }
 
               const response = await fetch(`/conversations/summaries${search.toString() ? `?${search.toString()}` : ""}`);
-              const body = await response.json().catch(() => ({}));
 
               if (!response.ok) {
+                const body = await response.json().catch(() => ({}));
                 throw new Error(typeof body?.message === "string" ? body.message : "Unable to load conversation summaries.");
               }
+
+              const body = await response.json().catch(() => ({}));
 
               const summaries = Array.isArray(body?.conversations) ? body.conversations : [];
               const serverById = new Map();
@@ -3140,17 +3165,21 @@
                   continue;
                 }
 
-                const summaryConversationId = summary.conversationId.trim().toLowerCase();
+                const summaryConversationId = normalizeConversationId(summary.conversationId);
 
                 if (!summaryConversationId) {
                   continue;
                 }
 
                 const localExisting = localById.get(summaryConversationId) || {};
+                const normalizedSummaryUsername = normalizeUsername(summary.username);
+                const normalizedLocalUsername = normalizeUsername(localExisting.username);
                 serverById.set(summaryConversationId, {
                   ...localExisting,
                   ...summary,
                   conversationId: summaryConversationId,
+                  username: normalizedSummaryUsername || normalizedLocalUsername,
+                  userId: typeof summary.userId === "string" ? summary.userId.trim() : typeof localExisting.userId === "string" ? localExisting.userId.trim() : "",
                   updatedAt:
                     typeof summary.updatedAt === "string" && summary.updatedAt
                       ? summary.updatedAt
@@ -3248,7 +3277,8 @@
             return;
           }
 
-          const conversationId = deriveConversationIdFromUsernames(localUsername, entry.username);
+          const normalizedTargetUsername = normalizeUsername(entry.username);
+          const conversationId = deriveConversationIdFromUsernames(localUsername, normalizedTargetUsername);
 
           if (!conversationId) {
             return;
@@ -3257,8 +3287,8 @@
           const nowIso = new Date().toISOString();
           const record = {
             conversationId,
-            userId: typeof entry.userId === "string" ? entry.userId : "",
-            username: entry.username.trim().toLowerCase(),
+            userId: typeof entry.userId === "string" ? entry.userId.trim() : "",
+            username: normalizedTargetUsername,
             displayName: typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName.trim() : entry.username,
             presence: entry && typeof entry === "object" ? entry.presence || null : null,
             updatedAt: nowIso,
