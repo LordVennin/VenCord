@@ -1787,17 +1787,14 @@
 
         const normalizedUsername = normalizeUsername(entry?.username);
 
-        return {
-          ...entry,
-          conversationId: normalizedConversationId,
-          userId: typeof entry?.userId === "string" ? entry.userId.trim() : "",
-          username: normalizedUsername,
-          displayName:
-            typeof entry?.displayName === "string" && entry.displayName.trim()
-              ? entry.displayName.trim()
-              : normalizedUsername,
-          isLocalDraft: entry?.isLocalDraft === true,
-        };
+      function upsertStoredConversation(localUsername, record) {
+        const existing = readStoredConversations(localUsername);
+        const canonicalConversationId =
+          typeof record?.conversationId === "string" ? record.conversationId.trim().toLowerCase() : "";
+        const deduped = existing.filter((entry) => String(entry?.conversationId || "").trim().toLowerCase() !== canonicalConversationId);
+        const next = [record, ...deduped].sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+        saveStoredConversations(localUsername, next);
+        return next;
       }
 
       function clearStoredDeviceId() {
@@ -2887,6 +2884,13 @@
           let isActive = true;
 
           async function loadConversations() {
+            const localOnly = readStoredConversations(localUsername);
+            const byId = new Map(
+              localOnly
+                .filter((entry) => entry && typeof entry.conversationId === "string")
+                .map((entry) => [entry.conversationId.trim().toLowerCase(), entry])
+            );
+
             try {
               const response = await fetch("/conversations/summaries");
               const body = await response.json().catch(() => ({}));
@@ -2944,7 +2948,23 @@
                   };
                 }
 
-                const firstSummary = normalizedSummaries[0];
+                const summaryConversationId = summary.conversationId.trim().toLowerCase();
+
+                if (!summaryConversationId) {
+                  continue;
+                }
+
+                const existing = byId.get(summaryConversationId) || {};
+                byId.set(summaryConversationId, {
+                  ...existing,
+                  ...summary,
+                  conversationId: summaryConversationId,
+                  updatedAt: typeof summary.updatedAt === "string" ? summary.updatedAt : existing.updatedAt || new Date().toISOString(),
+                });
+              }
+            } catch {
+              // offline or endpoint unavailable: keep local-only entries
+            }
 
                 if (!firstSummary) {
                   return null;

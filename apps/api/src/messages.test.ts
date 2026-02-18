@@ -334,3 +334,151 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
 
   assert.equal(wrongMetadataResponse.status, 400);
 });
+
+
+test("conversation summaries endpoint returns canonical conversation rows for authenticated user", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const registerUser = async (username: string, installationSuffix: string) => {
+    const registerResponse = await fetch(`${API_BASE}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, displayName: username, password: "supersecret" }),
+    });
+
+    assert.equal(registerResponse.status, 201);
+
+    const installationId = `${username}-${installationSuffix}`;
+    const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password: "supersecret", installationId }),
+    });
+
+    assert.equal(loginResponse.status, 200);
+    const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
+
+    const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ deviceName: `${username}-device`, installationId }),
+    });
+
+    assert.equal(deviceResponse.status, 201);
+    const device = (await deviceResponse.json()) as { deviceId: string };
+
+    return { token, deviceId: device.deviceId, installationId };
+  };
+
+  const alpha = await registerUser("alpha_user", "install-1");
+  const beta = await registerUser("beta_user", "install-1");
+  const gamma = await registerUser("gamma_user", "install-1");
+
+  const envelopeToBeta = {
+    receiverDeviceId: beta.deviceId,
+    envelope: {
+      envelopeVersion: "v1",
+      algorithmVersion: "aead-aes-256-gcm-v1",
+      senderDeviceId: alpha.deviceId,
+      keySessionRef: "session-ab:epoch:0",
+      nonce: "bm9uY2UtYWI=",
+      ciphertext: "Y2lwaGVydGV4dC1hYg==",
+      authTag: "YXV0aC10YWctYWI=",
+      aad: {
+        conversationId: "DM:Alpha_User:Beta_User",
+        senderId: alpha.deviceId,
+        messageId: "ab-1",
+        timestampBucket: "2026-03-06T13:00Z",
+      },
+      ratchet: {
+        messageCounter: 1,
+        receiveCounterHint: 0,
+        keyEpoch: 0,
+      },
+    },
+  };
+
+  const storeResponse = await fetch(`${API_BASE}/conversations/${encodeURIComponent("DM:Alpha_User:Beta_User")}/messages?installationId=${encodeURIComponent(alpha.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${alpha.token}`,
+      "x-device-id": alpha.deviceId,
+    },
+    body: JSON.stringify(envelopeToBeta),
+  });
+
+  assert.equal(storeResponse.status, 201);
+
+  const handshakeResponse = await fetch(`${API_BASE}/conversations/${encodeURIComponent("DM:alpha_user:gamma_user")}/handshake?installationId=${encodeURIComponent(alpha.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${alpha.token}`,
+      "x-device-id": alpha.deviceId,
+    },
+    body: JSON.stringify({
+      recipientDeviceId: gamma.deviceId,
+      handshakeId: "hs-alpha-gamma",
+      stage: "init",
+      payload: {
+        version: 1,
+      },
+    }),
+  });
+
+  assert.equal(handshakeResponse.status, 201);
+
+  const unauthenticatedResponse = await fetch(`${API_BASE}/conversations/summaries`);
+  assert.equal(unauthenticatedResponse.status, 401);
+
+  const summariesResponse = await fetch(`${API_BASE}/conversations/summaries`, {
+    headers: {
+      Authorization: `Bearer ${alpha.token}`,
+    },
+  });
+
+  assert.equal(summariesResponse.status, 200);
+  const summariesBody = (await summariesResponse.json()) as {
+    conversations: Array<{ conversationId: string; username: string; displayName: string; updatedAt: string }>;
+  };
+
+  assert.equal(Array.isArray(summariesBody.conversations), true);
+  assert.equal(summariesBody.conversations.length, 2);
+
+  for (const row of summariesBody.conversations) {
+    assert.equal(row.conversationId, row.conversationId.trim().toLowerCase());
+    assert.match(row.updatedAt, /^\d{4}-\d{2}-\d{2}T/);
+  }
+
+  const ids = summariesBody.conversations.map((row) => row.conversationId);
+  assert.deepEqual(ids.sort(), ["dm:alpha_user:beta_user", "dm:alpha_user:gamma_user"]);
+
+  const betaSummary = summariesBody.conversations.find((row) => row.conversationId === "dm:alpha_user:beta_user");
+  assert.equal(betaSummary?.username, "beta_user");
+
+  const gammaSummary = summariesBody.conversations.find((row) => row.conversationId === "dm:alpha_user:gamma_user");
+  assert.equal(gammaSummary?.username, "gamma_user");
+});
