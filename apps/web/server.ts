@@ -485,7 +485,7 @@ const server = createServer(async (req, res) => {
   if (req.method === "GET" && req.url) {
     const pathname = new URL(req.url, `http://localhost:${port}`).pathname;
 
-    if (pathname === "/users" || pathname === "/users/search") {
+    if (pathname === "/users" || pathname === "/users/search" || pathname === "/conversations/summaries") {
       const token = getSessionToken(req);
 
       if (!token) {
@@ -505,7 +505,12 @@ const server = createServer(async (req, res) => {
         res.end(body);
       } catch {
         res.writeHead(502, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "upstream_error", message: "failed to search users" }));
+        res.end(
+          JSON.stringify({
+            error: "upstream_error",
+            message: pathname === "/conversations/summaries" ? "failed to load conversation summaries" : "failed to search users",
+          })
+        );
       }
 
       return;
