@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { readFile } from "node:fs/promises";
 
 import { createSessionToken, requireAuth } from "./auth.ts";
 import { createDatabase } from "./db.ts";
@@ -23,6 +24,24 @@ const ratchetSessionRepository = new RatchetSessionRepository(db);
 const PASSWORD_HASHING_ALGORITHM = "scrypt";
 const SALT_BYTES = 16;
 const KEY_BYTES = 64;
+
+const webAppPaths = new Set(["/", "/login", "/register", "/app", "/device-setup"]);
+
+async function serveEmbeddedWebApp(res: ServerResponse): Promise<boolean> {
+  try {
+    const htmlTemplate = await readFile(new URL("../../web/index.html", import.meta.url), "utf-8");
+    const html = htmlTemplate
+      .replace("__NODE_ENV__", String(process.env.NODE_ENV ?? "production"))
+      .replace("__SHOW_PRIVATE_KEY_DEBUG__", String(process.env.VITE_SHOW_PRIVATE_KEY_DEBUG ?? "false"));
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(html);
+    return true;
+  } catch (error) {
+    console.error("Unable to serve embedded web app", error);
+    sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Unable to load web app shell." });
+    return false;
+  }
+}
 
 class PasswordHashingError extends Error {
   constructor() {
@@ -80,9 +99,30 @@ type RequestAuditFields = {
 
 type RouteOutcome = "success" | "invalid_input" | "invalid_credentials" | "device_context_mismatch" | "internal_error";
 
+type ConversationSummaryRow = {
+  conversationId: string;
+  username: string | null;
+  displayName: string | null;
+  updatedAt: string;
+};
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify(body));
+}
+
+
+function buildSessionCookie(accessToken: string, expiresIn: number): string {
+  const maxAge = Number.isFinite(expiresIn) && expiresIn > 0 ? Math.floor(expiresIn) : 3600;
+  const cookieName = process.env.SESSION_COOKIE_NAME?.trim() || "session_token";
+
+  return [
+    `${cookieName}=${encodeURIComponent(accessToken)}`,
+    "HttpOnly",
+    "SameSite=Strict",
+    "Path=/",
+    `Max-Age=${maxAge}`,
+  ].join("; ");
 }
 
 function hashPassword(password: string): string {
@@ -297,6 +337,51 @@ function parseUserSearchParams(requestUrl: URL): { query: string; limit: number;
   const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.trunc(rawLimit))) : 10;
 
   return { query, limit, cursor };
+}
+
+function listConversationSummariesForUser(userId: string): ConversationSummaryRow[] {
+  return db.prepare(
+    `
+      SELECT
+        interactions.conversation_id AS conversationId,
+        MIN(peer_users.username) AS username,
+        MIN(peer_users.display_name) AS displayName,
+        MAX(interactions.created_at) AS updatedAt
+      FROM (
+        SELECT e.conversation_id, e.receiver_device_id AS peer_device_id, e.created_at
+        FROM message_envelopes e
+        INNER JOIN devices sender_devices ON sender_devices.id = e.sender_device_id
+        WHERE sender_devices.user_id = ?
+
+        UNION ALL
+
+        SELECT e.conversation_id, e.sender_device_id AS peer_device_id, e.created_at
+        FROM message_envelopes e
+        INNER JOIN devices receiver_devices ON receiver_devices.id = e.receiver_device_id
+        WHERE receiver_devices.user_id = ?
+
+        UNION ALL
+
+        SELECT h.conversation_id, h.recipient_device_id AS peer_device_id, h.created_at
+        FROM handshake_events h
+        INNER JOIN devices sender_devices ON sender_devices.id = h.sender_device_id
+        WHERE sender_devices.user_id = ?
+
+        UNION ALL
+
+        SELECT h.conversation_id, h.sender_device_id AS peer_device_id, h.created_at
+        FROM handshake_events h
+        INNER JOIN devices recipient_devices ON recipient_devices.id = h.recipient_device_id
+        WHERE recipient_devices.user_id = ?
+      ) interactions
+      LEFT JOIN devices peer_devices ON peer_devices.id = interactions.peer_device_id
+      LEFT JOIN users peer_users ON peer_users.id = peer_devices.user_id
+      WHERE interactions.conversation_id IS NOT NULL
+        AND TRIM(interactions.conversation_id) <> ''
+      GROUP BY interactions.conversation_id
+      ORDER BY datetime(updatedAt) DESC, interactions.conversation_id ASC
+    `,
+  ).all(userId, userId, userId, userId) as ConversationSummaryRow[];
 }
 
 function validateDeviceRegisterPayload(body: unknown): { deviceName: string; installationId: string } {
@@ -568,6 +653,11 @@ function serializeDevice(device: {
 const server = createServer(async (req, res) => {
   const requestUrl = new URL(req.url ?? "/", `http://localhost:${port}`);
 
+  if (req.method === "GET" && webAppPaths.has(requestUrl.pathname)) {
+    await serveEmbeddedWebApp(res);
+    return;
+  }
+
   if (req.method === "GET" && requestUrl.pathname === "/health") {
     sendJson(res, 200, { status: "ok" });
     return;
@@ -654,7 +744,7 @@ const server = createServer(async (req, res) => {
 
       const { accessToken, expiresIn } = createSessionToken(user);
 
-      sendJson(res, 200, {
+      const responseBody = {
         tokenType: "Bearer",
         accessToken,
         expiresIn,
@@ -663,7 +753,13 @@ const server = createServer(async (req, res) => {
           username: user.username,
           displayName: user.displayName,
         },
+      };
+
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Set-Cookie": buildSessionCookie(accessToken, expiresIn),
       });
+      res.end(JSON.stringify(responseBody));
       return;
     } catch (error) {
       if (error instanceof Error) {
@@ -724,7 +820,36 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  if (req.method === "GET" && requestUrl.pathname === "/me") {
+  if (req.method === "GET" && requestUrl.pathname === "/conversations/summaries") {
+    const session = requireAuth(req, res);
+
+    if (!session) {
+      return;
+    }
+
+    const conversations = listConversationSummariesForUser(session.userId)
+      .map((summary) => {
+        const conversationId = summary.conversationId.trim().toLowerCase();
+        const username = typeof summary.username === "string" ? summary.username.trim().toLowerCase() : "";
+        const displayName = typeof summary.displayName === "string" && summary.displayName.trim() ? summary.displayName.trim() : username;
+        const updatedAt = typeof summary.updatedAt === "string" && summary.updatedAt.trim() ? summary.updatedAt : new Date().toISOString();
+
+        return {
+          conversationId,
+          username,
+          displayName,
+          updatedAt,
+        };
+      })
+      .filter((entry) => entry.conversationId);
+
+    sendJson(res, 200, {
+      conversations,
+    });
+    return;
+  }
+
+  if (req.method === "GET" && (requestUrl.pathname === "/me" || requestUrl.pathname === "/auth/me")) {
     const session = requireAuth(req, res);
 
     if (!session) {
