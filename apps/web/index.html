@@ -2642,6 +2642,11 @@
         const [isSendingMessage, setIsSendingMessage] = useState(false);
         const [deliveryBadges, setDeliveryBadges] = useState([]);
         const inboundSyncInFlightRef = React.useRef(false);
+        const conversationRefreshTimeoutRef = React.useRef(null);
+        const conversationRefreshLastRunAtRef = React.useRef(0);
+        const conversationRefreshInFlightRef = React.useRef(false);
+        const conversationRefreshQueuedRef = React.useRef(false);
+        const conversationRefreshTokenRef = React.useRef(0);
 
         React.useEffect(() => {
           let isActive = true;
@@ -2884,14 +2889,14 @@
           }
         }
 
-        React.useEffect(() => {
-          if (!localUsername) {
-            setConversationList([]);
-            setSelectedConversationId("");
-            return;
-          }
+        const refreshConversationSummaries = React.useCallback(
+          async (options = {}) => {
+            const refreshDelayMs = 350;
+            const immediate = Boolean(options && options.immediate);
 
-          let isActive = true;
+            if (!localUsername) {
+              return false;
+            }
 
           async function loadConversations() {
             try {
@@ -2937,12 +2942,19 @@
             }
           }
 
-          loadConversations();
+          refreshConversationSummaries({ immediate: true });
 
           return () => {
-            isActive = false;
+            conversationRefreshTokenRef.current += 1;
+            conversationRefreshQueuedRef.current = false;
+            conversationRefreshInFlightRef.current = false;
+
+            if (conversationRefreshTimeoutRef.current) {
+              clearTimeout(conversationRefreshTimeoutRef.current);
+              conversationRefreshTimeoutRef.current = null;
+            }
           };
-        }, [localUsername]);
+        }, [localUsername, refreshConversationSummaries]);
 
         async function searchRecipients() {
           const query = recipientSearchQuery.trim();
@@ -3005,6 +3017,7 @@
           setMessages([]);
           setChatError("");
           setChatStatus("Conversation ready. You can send a message when recipient keys are available.");
+          refreshConversationSummaries();
         }
 
         React.useEffect(() => {
@@ -3225,6 +3238,7 @@
             setComposerText("");
             setMessages((current) => [...current, { id: encrypted.messageId, sender: "me", text: trimmed, counter: encrypted.ratchet.nextCounter }]);
             setChatStatus("Encrypted message delivered to server.");
+            await refreshConversationSummaries();
             await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
           } catch (error) {
             setChatError(error instanceof Error ? error.message : "Unable to send message.");
@@ -3349,6 +3363,7 @@
               await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, session);
               setMessages((current) => [...current, ...nextMessages]);
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
+              await refreshConversationSummaries();
             }
           } catch (error) {
             const message = error instanceof Error ? error.message : "Unable to sync messages.";
