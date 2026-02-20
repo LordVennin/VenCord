@@ -3015,7 +3015,7 @@
         const [isSearchingRecipients, setIsSearchingRecipients] = useState(false);
         const [conversationList, setConversationList] = useState([]);
         const [selectedConversationId, setSelectedConversationId] = useState("");
-        const [directConversationTarget, setDirectConversationTarget] = useState(null);
+        const [pendingConversationTargets, setPendingConversationTargets] = useState([]);
         const [recipientDevices, setRecipientDevices] = useState([]);
         const [recipientError, setRecipientError] = useState("");
         const [selectedRecipientDeviceId, setSelectedRecipientDeviceId] = useState("");
@@ -3212,7 +3212,9 @@
         const canShowPrivateKeyDebug = true;
         const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
         const selectedConversationEntry = conversationList.find((entry) => entry && entry.conversationId === selectedConversationId) || null;
-        const activeConversation = selectedConversationEntry || (directConversationTarget && directConversationTarget.conversationId === selectedConversationId ? directConversationTarget : null);
+        const selectedPendingConversation =
+          pendingConversationTargets.find((entry) => entry && entry.conversationId === selectedConversationId) || null;
+        const activeConversation = selectedConversationEntry || selectedPendingConversation;
         const sidebarConversations = (() => {
           const byId = new Map(
             conversationList
@@ -3220,9 +3222,9 @@
               .map((entry) => [entry.conversationId, entry])
           );
 
-          if (directConversationTarget && typeof directConversationTarget.conversationId === "string") {
-            byId.set(directConversationTarget.conversationId, directConversationTarget);
-          }
+          pendingConversationTargets
+            .filter((entry) => entry && typeof entry.conversationId === "string")
+            .forEach((entry) => byId.set(entry.conversationId, entry));
 
           return Array.from(byId.values()).sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
         })();
@@ -3338,13 +3340,9 @@
                 .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
 
               setConversationList(normalized);
-              setDirectConversationTarget((current) => {
-                if (!current) {
-                  return null;
-                }
-
-                return normalized.some((entry) => entry.conversationId === current.conversationId) ? null : current;
-              });
+              setPendingConversationTargets((current) =>
+                current.filter((entry) => !normalized.some((summary) => summary.conversationId === entry.conversationId))
+              );
               setSelectedConversationId((current) => {
                 if (current && normalized.some((entry) => entry.conversationId === current)) {
                   return current;
@@ -3377,7 +3375,7 @@
           if (!localUsername) {
             setConversationList([]);
             setSelectedConversationId("");
-            setDirectConversationTarget(null);
+            setPendingConversationTargets([]);
             return;
           }
 
@@ -3449,7 +3447,21 @@
 
           if (normalizedRecord) {
             const existingConversation = conversationList.find((entry) => entry?.conversationId === normalizedRecord.conversationId) || null;
-            setDirectConversationTarget(existingConversation ? null : normalizedRecord);
+            setPendingConversationTargets((current) => {
+              const byId = new Map(
+                current
+                  .filter((item) => item && typeof item.conversationId === "string")
+                  .map((item) => [item.conversationId, item])
+              );
+
+              if (existingConversation) {
+                byId.delete(normalizedRecord.conversationId);
+              } else {
+                byId.set(normalizedRecord.conversationId, normalizedRecord);
+              }
+
+              return Array.from(byId.values());
+            });
           }
 
           setSelectedConversationId(conversationId);
@@ -3492,6 +3504,16 @@
             setRecipientError(error instanceof Error ? error.message : "Unable to load recipient devices.");
           }
         }
+
+        React.useEffect(() => {
+          if (!selectedConversationEntry?.conversationId) {
+            return;
+          }
+
+          setPendingConversationTargets((current) =>
+            current.filter((entry) => entry?.conversationId !== selectedConversationEntry.conversationId)
+          );
+        }, [selectedConversationEntry?.conversationId]);
 
         React.useEffect(() => {
           loadRecipientDevices();
@@ -4129,7 +4151,6 @@
                           type: "button",
                           className: `conversation-list-item ${selectedConversationId === entry.conversationId ? "active" : ""}`,
                           onClick: () => {
-                            setDirectConversationTarget(null);
                             setSelectedConversationId(entry.conversationId);
                             setMessages([]);
                             setChatStatus("");

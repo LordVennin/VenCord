@@ -48,6 +48,32 @@ function summarizeFirstException(exceptions) {
   return `${first.route} :: ${first.message}`;
 }
 
+async function registerUserViaApi({ username, displayName, password }) {
+  const response = await fetch(`${apiBaseUrl}/auth/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username, displayName, password }),
+  });
+
+  const body = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(body?.message || `Unable to register user ${username}.`);
+  }
+}
+
+async function ensureOnAppHome(page) {
+  await page.goto(`${webBaseUrl}/app`, { waitUntil: "networkidle" });
+  await page.waitForTimeout(1000);
+
+  if (page.url().endsWith("/device-setup")) {
+    await page.fill('input[name="deviceName"]', "Smoke Device");
+    await page.click('button[type="submit"]');
+    await page.waitForURL("**/app", { timeout: 15_000 });
+    await page.waitForTimeout(500);
+  }
+}
+
 async function runSmokeCheck() {
   const apiProcess = spawnServer("node", ["--experimental-strip-types", "apps/api/src/index.ts"], {
     HOST: "127.0.0.1",
@@ -65,6 +91,16 @@ async function runSmokeCheck() {
   try {
     await waitForOk(`${apiBaseUrl}/health`, "api");
     await waitForOk(`${webBaseUrl}/login`, "web");
+
+    const timestamp = Date.now();
+    const password = "smoke-pass-123";
+    const primaryUser = { username: `smoke_${timestamp}`, displayName: "Smoke Primary", password };
+    const userA = { username: `smoke_a_${timestamp}`, displayName: "Smoke User A", password };
+    const userB = { username: `smoke_b_${timestamp}`, displayName: "Smoke User B", password };
+
+    await registerUserViaApi(primaryUser);
+    await registerUserViaApi(userA);
+    await registerUserViaApi(userB);
 
     const browser = await chromium.launch({ headless: true });
 
@@ -92,18 +128,9 @@ async function runSmokeCheck() {
         exceptions.push(item);
       });
 
-      const username = `smoke_${Date.now()}`;
-      const password = "smoke-pass-123";
-
-      await page.goto(`${webBaseUrl}/register`, { waitUntil: "domcontentloaded" });
-      await page.fill('input[name="username"]', username);
-      await page.fill('input[name="displayName"]', "Smoke Test");
-      await page.fill('input[name="password"]', password);
-      await page.click('button[type="submit"]');
-      await page.waitForURL("**/login**", { timeout: 15_000 });
-
-      await page.fill('input[name="username"]', username);
-      await page.fill('input[name="password"]', password);
+      await page.goto(`${webBaseUrl}/login`, { waitUntil: "domcontentloaded" });
+      await page.fill('input[name="username"]', primaryUser.username);
+      await page.fill('input[name="password"]', primaryUser.password);
       await page.click('button[type="submit"]');
 
       await page.waitForURL((url) => {
@@ -111,15 +138,27 @@ async function runSmokeCheck() {
         return path === "/app" || path === "/device-setup";
       });
 
-      await page.goto(`${webBaseUrl}/app`, { waitUntil: "networkidle" });
-      await page.waitForTimeout(1000);
+      await ensureOnAppHome(page);
 
-      if (page.url().endsWith("/device-setup")) {
-        await page.fill('input[name="deviceName"]', "Smoke Device");
-        await page.click('button[type="submit"]');
-        await page.waitForURL("**/app", { timeout: 15_000 });
-        await page.waitForTimeout(500);
-      }
+      const searchInput = page.getByLabel("Search users");
+      await searchInput.fill(userA.username);
+      await page.waitForSelector(`.search-result-item:has-text("@${userA.username}")`);
+      await page.locator(`.search-result-item:has-text("@${userA.username}") button:has-text("Start conversation")`).click();
+
+      await searchInput.fill(userB.username);
+      await page.waitForSelector(`.search-result-item:has-text("@${userB.username}")`);
+      await page.locator(`.search-result-item:has-text("@${userB.username}") button:has-text("Start conversation")`).click();
+
+      const sidebarA = page.locator(`.conversation-list-item:has-text("@${userA.username}")`);
+      const sidebarB = page.locator(`.conversation-list-item:has-text("@${userB.username}")`);
+      await sidebarA.waitFor();
+      await sidebarB.waitFor();
+
+      await sidebarA.click();
+      await page.waitForSelector(`.conversation-list-item.active:has-text("@${userA.username}")`);
+      await sidebarB.click();
+      await page.waitForSelector(`.conversation-list-item.active:has-text("@${userB.username}")`);
+      await sidebarA.waitFor();
 
       const lexicalDeclarationError = consoleErrors.find((entry) =>
         entry.message.toLowerCase().includes(forbiddenConsoleFragment)
@@ -135,7 +174,7 @@ async function runSmokeCheck() {
         throw new Error(`[smoke:/app] first exception: ${summarizeFirstException(exceptions)}`);
       }
 
-      console.log("Smoke check passed: /app loaded after login with no page-level exceptions.");
+      console.log("Smoke check passed: /app loaded with stable pending sidebar conversations.");
     } finally {
       await browser.close();
     }
