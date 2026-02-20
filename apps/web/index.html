@@ -441,9 +441,28 @@
       const HANDSHAKE_SESSION_DB_NAME = "auth_app_handshake_sessions";
       const HANDSHAKE_SESSION_DB_VERSION = 1;
       const HANDSHAKE_SESSION_STORE_NAME = "sessions";
+      const QUEUE_MAX_DELIVERY_RETRIES = 4;
+      const QUEUE_RETRY_BASE_DELAY_MS = 1500;
+      const LEGACY_SESSION_MIGRATION_NOTICE_KEY = "handoff_migration_note_v2_shown";
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
       const PREKEY_SESSION_FEATURE_FLAG = parseBooleanRuntimeFlag(RUNTIME_ENV.enablePrekeySessions, false);
+
+      function hasSeenLegacySessionMigrationNotice() {
+        try {
+          return window.localStorage.getItem(LEGACY_SESSION_MIGRATION_NOTICE_KEY) === "1";
+        } catch {
+          return true;
+        }
+      }
+
+      function markLegacySessionMigrationNoticeSeen() {
+        try {
+          window.localStorage.setItem(LEGACY_SESSION_MIGRATION_NOTICE_KEY, "1");
+        } catch {
+          // Ignore storage write failures in private browsing environments.
+        }
+      }
 
       function parseBooleanRuntimeFlag(value, fallback = false) {
         if (typeof value === "boolean") {
@@ -939,10 +958,16 @@
         const outboundQueue = normalizeOutboundQueue(session);
         const deduped = outboundQueue.filter((entry) => entry.messageId !== messageIntent.messageId);
 
+        const existing = outboundQueue.find((entry) => entry.messageId === messageIntent.messageId);
+
         deduped.push({
           ...messageIntent,
           state: "queued",
-          queuedAt: new Date().toISOString(),
+          queuedAt: existing?.queuedAt || new Date().toISOString(),
+          retryCount: Number.isSafeInteger(existing?.retryCount) ? existing.retryCount : 0,
+          lastAttemptAt: typeof existing?.lastAttemptAt === "string" ? existing.lastAttemptAt : "",
+          nextRetryAt: typeof existing?.nextRetryAt === "string" ? existing.nextRetryAt : "",
+          lastError: typeof existing?.lastError === "string" ? existing.lastError : "",
         });
 
         await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
@@ -951,60 +976,198 @@
         });
       }
 
+      function normalizeQueuedRetryMetadata(entry) {
+        if (!entry || typeof entry !== "object") {
+          return null;
+        }
+
+        return {
+          ...entry,
+          retryCount: Number.isSafeInteger(entry.retryCount) ? Math.max(0, entry.retryCount) : 0,
+          lastAttemptAt: typeof entry.lastAttemptAt === "string" ? entry.lastAttemptAt : "",
+          nextRetryAt: typeof entry.nextRetryAt === "string" ? entry.nextRetryAt : "",
+          lastError: typeof entry.lastError === "string" ? entry.lastError : "",
+        };
+      }
+
+      function shouldAttemptQueueDelivery(entry, now) {
+        if (!entry || entry.state === "delivered" || entry.state === "failed") {
+          return false;
+        }
+
+        if (!entry.nextRetryAt) {
+          return true;
+        }
+
+        const nextRetryAt = Date.parse(entry.nextRetryAt);
+        if (!Number.isFinite(nextRetryAt)) {
+          return true;
+        }
+
+        return nextRetryAt <= now;
+      }
+
+      async function reconcileOutboundQueue(conversationId, localDeviceId, remoteDeviceId, options = {}) {
+        const session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+
+        if (!session) {
+          return { session: null, updated: false, resetCount: 0, failedCount: 0 };
+        }
+
+        const nowIso = new Date().toISOString();
+        let updated = false;
+        let resetCount = 0;
+        let failedCount = 0;
+        const resetFailed = Boolean(options.resetFailed);
+        const nextQueue = normalizeOutboundQueue(session).map((entry) => {
+          const normalized = normalizeQueuedRetryMetadata(entry);
+
+          if (!normalized) {
+            return normalized;
+          }
+
+          if (!Number.isSafeInteger(entry.retryCount) || typeof entry.lastAttemptAt !== "string" || typeof entry.nextRetryAt !== "string") {
+            updated = true;
+          }
+
+          if (normalized.retryCount >= QUEUE_MAX_DELIVERY_RETRIES && normalized.state !== "delivered") {
+            if (resetFailed) {
+              updated = true;
+              resetCount += 1;
+              return {
+                ...normalized,
+                state: "queued",
+                retryCount: 0,
+                lastAttemptAt: "",
+                nextRetryAt: "",
+                lastError: "",
+              };
+            }
+
+            if (normalized.state !== "failed") {
+              updated = true;
+              failedCount += 1;
+            }
+
+            return {
+              ...normalized,
+              state: "failed",
+              nextRetryAt: "",
+              lastAttemptAt: normalized.lastAttemptAt || nowIso,
+            };
+          }
+
+          return normalized;
+        });
+
+        if (!updated) {
+          return { session: { ...session, outboundQueue: nextQueue }, updated: false, resetCount: 0, failedCount: 0 };
+        }
+
+        const nextSession = {
+          ...session,
+          outboundQueue: nextQueue.filter(Boolean),
+        };
+        await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, nextSession);
+        return { session: nextSession, updated: true, resetCount, failedCount };
+      }
+
       async function flushQueuedOutboundMessages(conversationId, localDeviceId, remoteDeviceId, installationId, session) {
         if (!session || session.stage !== "established") {
-          return { delivered: 0, session };
+          return { delivered: 0, failed: 0, pending: 0, session };
         }
 
         let workingSession = session;
         const outboundQueue = normalizeOutboundQueue(workingSession);
 
         if (outboundQueue.length === 0) {
-          return { delivered: 0, session: workingSession };
+          return { delivered: 0, failed: 0, pending: 0, session: workingSession };
         }
 
         let delivered = 0;
+        let failed = 0;
+        let pending = 0;
         const nextQueue = [];
+        const now = Date.now();
 
         for (const queued of outboundQueue) {
-          if (queued.state === "delivered") {
-            nextQueue.push(queued);
+          const normalized = normalizeQueuedRetryMetadata(queued);
+
+          if (!normalized) {
             continue;
           }
 
-          const encrypted = await encryptConversationMessage(workingSession, queued.plaintext, localDeviceId, conversationId, {
-            messageId: queued.messageId,
-          });
-          const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(installationId)}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "x-device-id": localDeviceId },
-            body: JSON.stringify({
-              receiverDeviceId: remoteDeviceId,
-              envelope: encrypted.envelope,
-            }),
-          });
-          const body = await response.json().catch(() => ({}));
-
-          if (!response.ok) {
-            throw new Error(getApiErrorMessage(body, "Unable to flush queued encrypted message."));
+          if (normalized.state === "delivered" || normalized.state === "failed") {
+            nextQueue.push(normalized);
+            continue;
           }
 
-          delivered += 1;
-          nextQueue.push({
-            ...queued,
-            state: "delivered",
-            deliveredAt: new Date().toISOString(),
-          });
-          workingSession = {
-            ...workingSession,
-            ratchet: {
-              ...(workingSession.ratchet || {}),
-              sendCounter: encrypted.ratchet.nextCounter,
-              receiveCounter: Number(workingSession?.ratchet?.receiveCounter || 0),
-              keyEpoch: encrypted.ratchet.keyEpoch,
-              skippedMessageKeys: workingSession?.ratchet?.skippedMessageKeys || {},
-            },
-          };
+          if (!shouldAttemptQueueDelivery(normalized, now)) {
+            pending += 1;
+            nextQueue.push(normalized);
+            continue;
+          }
+
+          const attemptCount = normalized.retryCount + 1;
+
+          try {
+            const encrypted = await encryptConversationMessage(workingSession, normalized.plaintext, localDeviceId, conversationId, {
+              messageId: normalized.messageId,
+            });
+            const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(installationId)}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "x-device-id": localDeviceId },
+              body: JSON.stringify({
+                receiverDeviceId: remoteDeviceId,
+                envelope: encrypted.envelope,
+              }),
+            });
+            const body = await response.json().catch(() => ({}));
+
+            if (!response.ok) {
+              throw new Error(getApiErrorMessage(body, "Unable to flush queued encrypted message."));
+            }
+
+            delivered += 1;
+            nextQueue.push({
+              ...normalized,
+              state: "delivered",
+              retryCount: attemptCount,
+              lastAttemptAt: new Date().toISOString(),
+              nextRetryAt: "",
+              lastError: "",
+              deliveredAt: new Date().toISOString(),
+            });
+            workingSession = {
+              ...workingSession,
+              ratchet: {
+                ...(workingSession.ratchet || {}),
+                sendCounter: encrypted.ratchet.nextCounter,
+                receiveCounter: Number(workingSession?.ratchet?.receiveCounter || 0),
+                keyEpoch: encrypted.ratchet.keyEpoch,
+                skippedMessageKeys: workingSession?.ratchet?.skippedMessageKeys || {},
+              },
+            };
+          } catch (error) {
+            const message = error instanceof Error ? error.message : "Unable to flush queued encrypted message.";
+            const retryDelay = QUEUE_RETRY_BASE_DELAY_MS * Math.pow(2, Math.min(attemptCount - 1, 5));
+            const exhausted = attemptCount >= QUEUE_MAX_DELIVERY_RETRIES;
+
+            nextQueue.push({
+              ...normalized,
+              state: exhausted ? "failed" : "queued",
+              retryCount: attemptCount,
+              lastAttemptAt: new Date().toISOString(),
+              nextRetryAt: exhausted ? "" : new Date(Date.now() + retryDelay).toISOString(),
+              lastError: message,
+            });
+
+            if (exhausted) {
+              failed += 1;
+            } else {
+              pending += 1;
+            }
+          }
         }
 
         workingSession = {
@@ -1012,7 +1175,7 @@
           outboundQueue: nextQueue,
         };
         await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, workingSession);
-        return { delivered, session: workingSession };
+        return { delivered, failed, pending, session: workingSession };
       }
 
       function isRecoverableSessionErrorMessage(message) {
@@ -2811,6 +2974,8 @@
         const [showSessionResetHint, setShowSessionResetHint] = useState(false);
         const [isSendingMessage, setIsSendingMessage] = useState(false);
         const [deliveryBadges, setDeliveryBadges] = useState([]);
+        const [queueFailureCount, setQueueFailureCount] = useState(0);
+        const [showMigrationNote] = useState(() => !hasSeenLegacySessionMigrationNotice());
         const inboundSyncInFlightRef = React.useRef(false);
         const conversationRefreshTimeoutRef = React.useRef(null);
         const conversationRefreshLastRunAtRef = React.useRef(0);
@@ -2872,6 +3037,14 @@
         React.useEffect(() => {
           setDeviceId(readStoredDeviceId());
         }, [route.pathname]);
+
+        React.useEffect(() => {
+          if (!showMigrationNote) {
+            return;
+          }
+
+          markLegacySessionMigrationNoticeSeen();
+        }, [showMigrationNote]);
 
         React.useEffect(() => {
           let isActive = true;
@@ -3275,20 +3448,24 @@
         async function refreshConversationDeliveryBadges(localDeviceId, remoteDeviceId) {
           if (!conversationId || !localDeviceId || !remoteDeviceId) {
             setDeliveryBadges([]);
+            setQueueFailureCount(0);
             return;
           }
 
-          const session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+          const reconciled = await reconcileOutboundQueue(conversationId, localDeviceId, remoteDeviceId);
+          const session = reconciled.session;
 
           if (!session) {
             setDeliveryBadges([]);
+            setQueueFailureCount(0);
             return;
           }
 
           const nextBadges = [];
           const stage = session.stage;
           const queue = normalizeOutboundQueue(session);
-          const queuedCount = queue.filter((entry) => entry.state !== "delivered").length;
+          const queuedCount = queue.filter((entry) => entry.state === "queued").length;
+          const failedCount = queue.filter((entry) => entry.state === "failed").length;
           const deliveredCount = queue.filter((entry) => entry.state === "delivered").length;
 
           if (stage === "pending_init" || stage === "awaiting_response") {
@@ -3299,22 +3476,25 @@
             nextBadges.push({ key: "queued", className: "queued", label: `Queued (${queuedCount})` });
           }
 
+          if (failedCount > 0) {
+            nextBadges.push({ key: "failed", className: "waiting", label: `Needs retry (${failedCount})` });
+          }
+
           if (deliveredCount > 0) {
             nextBadges.push({ key: "delivered", className: "delivered", label: `Delivered to server (${deliveredCount})` });
           }
 
+          setQueueFailureCount(failedCount);
           setDeliveryBadges(nextBadges);
         }
 
         async function ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId, options = {}) {
-          const HANDSHAKE_RESPONSE_WAIT_MS = 10000;
-          const HANDSHAKE_POLL_INTERVAL_MS = 500;
           const recipientUsername = typeof options.recipientUsername === "string" ? options.recipientUsername.trim().toLowerCase() : "";
           const messageId = typeof options.messageId === "string" ? options.messageId : "";
           let session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
           if (session?.stage === "established" && session?.keys?.sendKey && session?.keys?.receiveKey) {
-            return { session, timedOut: false };
+            return { session };
           }
 
           if (PREKEY_SESSION_FEATURE_FLAG && recipientUsername && messageId) {
@@ -3330,7 +3510,7 @@
                 await saveStoredPrekeyRecord(conversationId, localDeviceId, remoteDeviceId, prekeySession.prekeyRecord);
                 const established = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
                 if (established?.stage === "established") {
-                  return { session: established, timedOut: false };
+                  return { session: established };
                 }
               }
             } catch {
@@ -3359,34 +3539,23 @@
             session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
           }
 
-          let matched = null;
-          const startedAt = Date.now();
+          const responseEvents = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "response");
+          const matched = responseEvents
+            .map((entry) => (entry && typeof entry === "object" ? entry : null))
+            .find((entry) => entry && entry.handshakeId === handshakeId && entry.payload);
 
-          while (!matched && Date.now() - startedAt < HANDSHAKE_RESPONSE_WAIT_MS) {
-            const responseEvents = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "response");
-            matched = responseEvents
-              .map((entry) => (entry && typeof entry === "object" ? entry : null))
-              .find((entry) => entry && entry.handshakeId === handshakeId);
+          if (matched?.payload && typeof matched.payload === "object") {
+            await completeHandshakeWithResponse(matched.payload, localDeviceId, remotePublicJwk);
+            const established = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
-            if (matched) {
-              break;
+            if (!established || established.stage !== "established") {
+              throw new Error("Handshake failure: session was not persisted.");
             }
 
-            await new Promise((resolve) => setTimeout(resolve, HANDSHAKE_POLL_INTERVAL_MS));
+            return { session: established };
           }
 
-          if (!matched || !matched.payload || typeof matched.payload !== "object") {
-            return { session: await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId), timedOut: true };
-          }
-
-          await completeHandshakeWithResponse(matched.payload, localDeviceId, remotePublicJwk);
-          const established = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
-
-          if (!established || established.stage !== "established") {
-            throw new Error("Handshake failure: session was not persisted.");
-          }
-
-          return { session: established, timedOut: false };
+          return { session: await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId) };
         }
 
         function resolveStableMessageIdForRetry(plaintext, remoteDeviceId, activeConversationId) {
@@ -3436,6 +3605,29 @@
           }
         }
 
+        async function handleResetFailedQueueEntries() {
+          if (!conversationId || !selectedRecipientDeviceId) {
+            return;
+          }
+
+          const localDeviceId = readStoredDeviceId();
+
+          if (!localDeviceId) {
+            setChatError("Missing local device id. Re-run device setup.");
+            return;
+          }
+
+          const reconciled = await reconcileOutboundQueue(conversationId, localDeviceId, selectedRecipientDeviceId, { resetFailed: true });
+
+          if (reconciled.resetCount > 0) {
+            setChatStatus(`Reset ${reconciled.resetCount} failed queue entr${reconciled.resetCount === 1 ? "y" : "ies"} for retry.`);
+          } else {
+            setChatStatus("No failed queue entries needed reset.");
+          }
+
+          await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
+        }
+
         async function handleSendMessage() {
           const trimmed = composerText.trim();
 
@@ -3470,70 +3662,40 @@
           try {
             const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
             const messageId = resolveStableMessageIdForRetry(trimmed, selectedRecipientDeviceId, conversationId);
-            setChatStatus("Establishing secure session...");
+            await queueOutboundMessageIntent(conversationId, localDeviceId, selectedRecipientDeviceId, {
+              messageId,
+              plaintext: trimmed,
+            });
+            setComposerText("");
+            stableMessageIntentRef.current = null;
+            setMessages((current) => [...current, { id: messageId, sender: "me", text: trimmed, counter: "queued" }]);
+            setChatStatus("Queued for server delivery");
+
             const ensured = await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId, {
               recipientUsername: normalizedRecipientUsername,
               messageId,
             });
-            let session = ensured.session;
+            const session = ensured.session;
 
             if (!session || session.stage !== "established") {
-              await queueOutboundMessageIntent(conversationId, localDeviceId, selectedRecipientDeviceId, {
-                messageId,
-                plaintext: trimmed,
-              });
-              setComposerText("");
-              stableMessageIntentRef.current = null;
-              setMessages((current) => [...current, { id: messageId, sender: "me", text: trimmed, counter: "queued" }]);
-              setChatStatus("Queued for delivery");
               await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
               return;
             }
 
-            const prekeyRecord = readStoredPrekeyRecord(session);
-            if ((!prekeyRecord || prekeyRecord.mode !== "bundle") && (!session.identity || session.identity.fingerprint !== recipient.fingerprint)) {
-              throw new Error("Stale identity key detected. Refresh recipient keys and re-handshake.");
+            const flushResult = await flushQueuedOutboundMessages(
+              conversationId,
+              localDeviceId,
+              selectedRecipientDeviceId,
+              installationId,
+              session
+            );
+
+            if (flushResult.delivered > 0) {
+              setChatStatus(`Delivered ${flushResult.delivered} queued message(s) to server.`);
+              await refreshConversationSummaries();
+            } else if (flushResult.failed > 0) {
+              setChatStatus(`Queued locally. ${flushResult.failed} message(s) need manual retry.`);
             }
-
-            const encrypted = await encryptConversationMessage(session, trimmed, localDeviceId, conversationId, { messageId });
-            const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(installationId)}`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json", "x-device-id": localDeviceId },
-              body: JSON.stringify({
-                receiverDeviceId: selectedRecipientDeviceId,
-                envelope: encrypted.envelope,
-              }),
-            });
-            const body = await response.json().catch(() => ({}));
-
-            if (!response.ok) {
-              throw new Error(getApiErrorMessage(body, "Unable to send encrypted message."));
-            }
-
-            session = {
-              ...session,
-              stage: "established",
-              ratchet: {
-                ...(session.ratchet || {}),
-                sendCounter: encrypted.ratchet.nextCounter,
-                receiveCounter: Number(session?.ratchet?.receiveCounter || 0),
-                keyEpoch: encrypted.ratchet.keyEpoch,
-                skippedMessageKeys: session?.ratchet?.skippedMessageKeys || {},
-              },
-              prekeyRecord: prekeyRecord
-                ? {
-                    ...prekeyRecord,
-                    firstUseMessageId: prekeyRecord.firstUseMessageId || encrypted.messageId,
-                  }
-                : null,
-            };
-            await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, session);
-            setComposerText("");
-            stableMessageIntentRef.current = null;
-            setMessages((current) => [...current, { id: encrypted.messageId, sender: "me", text: trimmed, counter: encrypted.ratchet.nextCounter }]);
-            setChatStatus("Delivered to server");
-            await refreshConversationSummaries();
-            await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
           } catch (error) {
             const message = error instanceof Error ? error.message : "Unable to send message.";
             const recoverable = isRecoverableSessionErrorMessage(message);
@@ -3572,7 +3734,8 @@
           try {
             setChatError("");
             const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
-            let session = await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
+            const reconciled = await reconcileOutboundQueue(conversationId, localDeviceId, selectedRecipientDeviceId);
+            let session = reconciled.session || (await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId));
 
             const responseEvents = await listConversationHandshakeEvents(conversationId, installationId, selectedRecipientDeviceId, "response");
             const awaitingHandshakeId = typeof session?.handshakeId === "string" ? session.handshakeId : "";
@@ -3609,6 +3772,8 @@
 
               if (flushResult.delivered > 0) {
                 setChatStatus(`Delivered ${flushResult.delivered} queued message(s) to server.`);
+              } else if (flushResult.failed > 0) {
+                setChatStatus(`Queue retry paused for ${flushResult.failed} message(s). Use reset queue retries to re-attempt.`);
               }
             }
 
@@ -3917,6 +4082,12 @@
                       ),
                     chatStatus && React.createElement("div", { className: "success-box" }, chatStatus),
                     chatError && React.createElement("div", { className: "error-box" }, chatError),
+                    showMigrationNote &&
+                      React.createElement(
+                        "div",
+                        { className: "warning-box" },
+                        'Session migration note: existing local encryption keys are preserved. New sends enqueue immediately after local encryption material is ready; if old sessions appear stuck, use "Reset encrypted session" before sending again.'
+                      ),
                     React.createElement(
                       "div",
                       { className: "message-list" },
@@ -3953,7 +4124,7 @@
                       React.createElement(
                         "button",
                         { type: "button", onClick: handleSendMessage, disabled: isSendingMessage || !selectedRecipientDeviceId || !composerText.trim() || !conversationId },
-                        isSendingMessage ? "Sending..." : "Send encrypted"
+                        isSendingMessage ? "Queueing..." : "Queue encrypted"
                       ),
                       React.createElement(
                         "button",
@@ -3964,6 +4135,16 @@
                         "button",
                         { type: "button", className: "secondary-button", onClick: handleResetEncryptedSession, disabled: !selectedRecipientDeviceId || !conversationId },
                         "Reset encrypted session"
+                      ),
+                      React.createElement(
+                        "button",
+                        {
+                          type: "button",
+                          className: "secondary-button",
+                          onClick: handleResetFailedQueueEntries,
+                          disabled: !selectedRecipientDeviceId || !conversationId || queueFailureCount === 0,
+                        },
+                        queueFailureCount > 0 ? `Reset queue retries (${queueFailureCount})` : "Reset queue retries"
                       ),
                       showSessionResetHint &&
                         React.createElement(
