@@ -2898,7 +2898,31 @@
               return false;
             }
 
-          async function loadConversations() {
+            const tokenAtStart = conversationRefreshTokenRef.current;
+
+            if (conversationRefreshInFlightRef.current) {
+              conversationRefreshQueuedRef.current = true;
+              return false;
+            }
+
+            const now = Date.now();
+            const elapsed = now - conversationRefreshLastRunAtRef.current;
+
+            if (!immediate && elapsed < refreshDelayMs) {
+              if (conversationRefreshTimeoutRef.current) {
+                clearTimeout(conversationRefreshTimeoutRef.current);
+              }
+
+              conversationRefreshTimeoutRef.current = setTimeout(() => {
+                conversationRefreshTimeoutRef.current = null;
+                refreshConversationSummaries({ immediate: true });
+              }, refreshDelayMs - elapsed);
+              return false;
+            }
+
+            conversationRefreshInFlightRef.current = true;
+            conversationRefreshLastRunAtRef.current = now;
+
             try {
               const response = await fetch("/conversations/summaries");
               const body = await response.json().catch(() => ({}));
@@ -2907,15 +2931,15 @@
                 throw new Error(body && typeof body.message === "string" ? body.message : "Unable to load conversation summaries.");
               }
 
+              if (conversationRefreshTokenRef.current !== tokenAtStart) {
+                return false;
+              }
+
               const summaries = Array.isArray(body?.conversations) ? body.conversations : [];
               const normalized = summaries
                 .map((entry) => normalizeConversationRecord(entry))
                 .filter((entry) => entry !== null)
                 .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
-
-              if (!isActive) {
-                return;
-              }
 
               setConversationList(normalized);
               setDirectConversationTarget((current) => {
@@ -2932,14 +2956,33 @@
 
                 return normalized[0]?.conversationId || current || "";
               });
+              return true;
             } catch {
-              if (!isActive) {
-                return;
+              if (conversationRefreshTokenRef.current !== tokenAtStart) {
+                return false;
               }
 
               setConversationList([]);
               setSelectedConversationId((current) => current || "");
+              return false;
+            } finally {
+              conversationRefreshInFlightRef.current = false;
+
+              if (conversationRefreshQueuedRef.current) {
+                conversationRefreshQueuedRef.current = false;
+                refreshConversationSummaries();
+              }
             }
+          },
+          [localUsername]
+        );
+
+        React.useEffect(() => {
+          if (!localUsername) {
+            setConversationList([]);
+            setSelectedConversationId("");
+            setDirectConversationTarget(null);
+            return;
           }
 
           refreshConversationSummaries({ immediate: true });
