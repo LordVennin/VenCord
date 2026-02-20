@@ -228,6 +228,69 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
   `);
 
   db.exec(`
+    CREATE TABLE IF NOT EXISTS device_signed_prekeys (
+      id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      key_id INTEGER NOT NULL,
+      public_key TEXT NOT NULL,
+      signature TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      rotated_at TEXT,
+      used_at TEXT,
+      status TEXT NOT NULL,
+      FOREIGN KEY (device_id) REFERENCES devices (id),
+      FOREIGN KEY (user_id) REFERENCES users (id)
+    );
+  `);
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_device_signed_prekeys_device_key
+    ON device_signed_prekeys(device_id, key_id);
+  `);
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_device_signed_prekeys_device_current
+    ON device_signed_prekeys(device_id)
+    WHERE status = 'current';
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS device_one_time_prekeys (
+      id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      key_id INTEGER NOT NULL,
+      public_key TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      reserved_at TEXT,
+      used_at TEXT,
+      status TEXT NOT NULL,
+      reservation_id TEXT,
+      reserved_for_device_id TEXT,
+      FOREIGN KEY (device_id) REFERENCES devices (id),
+      FOREIGN KEY (user_id) REFERENCES users (id),
+      FOREIGN KEY (reserved_for_device_id) REFERENCES devices (id)
+    );
+  `);
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_device_one_time_prekeys_device_key
+    ON device_one_time_prekeys(device_id, key_id);
+  `);
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_device_one_time_prekeys_reservation
+    ON device_one_time_prekeys(reservation_id)
+    WHERE reservation_id IS NOT NULL;
+  `);
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_device_one_time_prekeys_available
+    ON device_one_time_prekeys(device_id, status, created_at);
+  `);
+
+  db.exec(`
     CREATE INDEX IF NOT EXISTS idx_handshake_events_conversation_recipient_created
     ON handshake_events(conversation_id, recipient_device_id, created_at DESC);
   `);
