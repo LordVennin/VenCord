@@ -443,6 +443,25 @@
       const HANDSHAKE_SESSION_STORE_NAME = "sessions";
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
+      const PREKEY_SESSION_FEATURE_FLAG = parseBooleanRuntimeFlag(RUNTIME_ENV.enablePrekeySessions, false);
+
+      function parseBooleanRuntimeFlag(value, fallback = false) {
+        if (typeof value === "boolean") {
+          return value;
+        }
+
+        if (typeof value === "string") {
+          const normalized = value.trim().toLowerCase();
+          if (normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on") {
+            return true;
+          }
+          if (normalized === "false" || normalized === "0" || normalized === "no" || normalized === "off") {
+            return false;
+          }
+        }
+
+        return fallback;
+      }
 
       function getRouteData() {
         const url = new URL(window.location.href);
@@ -884,6 +903,32 @@
         return Array.isArray(session.outboundQueue)
           ? session.outboundQueue.filter((entry) => entry && typeof entry === "object" && typeof entry.messageId === "string")
           : [];
+      }
+
+      function readStoredPrekeyRecord(session) {
+        if (!session || typeof session !== "object" || !session.prekeyRecord || typeof session.prekeyRecord !== "object") {
+          return null;
+        }
+
+        const prekeyRecord = session.prekeyRecord;
+
+        if (!prekeyRecord || typeof prekeyRecord.recipientDeviceId !== "string") {
+          return null;
+        }
+
+        return prekeyRecord;
+      }
+
+      async function saveStoredPrekeyRecord(conversationId, localDeviceId, remoteDeviceId, record) {
+        const session = (await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId)) || {
+          stage: "pending_init",
+          handshakeId: "",
+        };
+
+        await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
+          ...session,
+          prekeyRecord: record && typeof record === "object" ? { ...record, updatedAt: new Date().toISOString() } : null,
+        });
       }
 
       async function queueOutboundMessageIntent(conversationId, localDeviceId, remoteDeviceId, messageIntent) {
@@ -1365,6 +1410,88 @@
         return Array.isArray(body.events) ? body.events : [];
       }
 
+      async function reserveRecipientPrekeyBundle(recipientUsername, localDeviceId, recipientDeviceId, messageId) {
+        const reservationId = `resv-${messageId}`;
+        const response = await fetch(`/users/${encodeURIComponent(recipientUsername)}/prekeys/reserve`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-device-id": localDeviceId },
+          body: JSON.stringify({
+            reservationId,
+            requesterDeviceId: localDeviceId,
+            recipientDeviceIds: [recipientDeviceId],
+          }),
+        });
+        const body = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error(getApiErrorMessage(body, "Failed to reserve recipient prekey bundle."));
+        }
+
+        const bundles = Array.isArray(body.bundles) ? body.bundles : [];
+        const match = bundles.find((entry) => entry && entry.recipientDeviceId === recipientDeviceId) || null;
+
+        if (!match) {
+          throw new Error("Recipient did not return a prekey bundle for this device.");
+        }
+
+        return {
+          ...match,
+          reservationId,
+        };
+      }
+
+      async function deriveSessionFromRecipientPrekeyBundle(bundle, conversationId, localDeviceId) {
+        if (!bundle?.signedPrekey || typeof bundle.signedPrekey.publicKey !== "string") {
+          throw new Error("Recipient prekey bundle is incomplete.");
+        }
+
+        const localDeviceRecord = await readStoredDeviceKeyRecord(localDeviceId);
+
+        if (!localDeviceRecord) {
+          throw new Error("Missing local long-term device key material.");
+        }
+
+        const localAgreement = await generateHandshakeAgreementKeyPair();
+        const remoteSignedPrekey = await crypto.subtle.importKey(
+          "raw",
+          fromBase64(bundle.signedPrekey.publicKey),
+          { name: "ECDH", namedCurve: "P-256" },
+          false,
+          []
+        );
+        const sharedSecret = await crypto.subtle.deriveBits({ name: "ECDH", public: remoteSignedPrekey }, localAgreement.privateKey, 256);
+        const localAgreementPublicRaw = await crypto.subtle.exportKey("raw", localAgreement.publicKey);
+        const bootstrapSalt = await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(`${localDeviceRecord.fingerprint || "unknown"}:${bundle.signedPrekey.keyId}:${conversationId}`)
+        );
+        const keys = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "initiator");
+
+        return {
+          stage: "established",
+          handshakeId: `prekey:${bundle.recipientDeviceId}:${bundle.signedPrekey.keyId}`,
+          identity: {
+            fingerprint: typeof bundle.signedPrekey.signature === "string" ? bundle.signedPrekey.signature : "prekey",
+            publicJwk: null,
+          },
+          keys,
+          ratchet: {
+            sendCounter: 0,
+            receiveCounter: 0,
+            keyEpoch: 0,
+            skippedMessageKeys: {},
+          },
+          prekeyRecord: {
+            mode: "bundle",
+            recipientDeviceId: bundle.recipientDeviceId,
+            signedPrekeyKeyId: bundle.signedPrekey.keyId,
+            oneTimePrekeyKeyId: Number.isSafeInteger(bundle?.oneTimePrekey?.keyId) ? bundle.oneTimePrekey.keyId : null,
+            reservationId: bundle.reservationId,
+            senderEphemeralPublicKey: toBase64(localAgreementPublicRaw),
+          },
+        };
+      }
+
       async function importAesGcmKey(base64Key, usage) {
         return crypto.subtle.importKey("raw", fromBase64(base64Key), { name: "AES-GCM" }, false, [usage]);
       }
@@ -1399,12 +1526,17 @@
         const authTag = cipherBytes.slice(cipherBytes.length - 16);
         const ciphertext = cipherBytes.slice(0, cipherBytes.length - 16);
 
+        const prekeyRecord = readStoredPrekeyRecord(session);
+        const prekeyRefSuffix = Number.isSafeInteger(prekeyRecord?.oneTimePrekeyKeyId)
+          ? `:otpk:${prekeyRecord.oneTimePrekeyKeyId}`
+          : "";
+
         return {
           envelope: {
             envelopeVersion: "v1",
             algorithmVersion: "aead-aes-256-gcm-v1",
             senderDeviceId: localDeviceId,
-            keySessionRef: `${session.handshakeId}:epoch:${keyEpoch}`,
+            keySessionRef: `${session.handshakeId}:epoch:${keyEpoch}${prekeyRefSuffix}`,
             nonce: toBase64(nonce),
             ciphertext: toBase64(ciphertext),
             authTag: toBase64(authTag),
@@ -2685,6 +2817,7 @@
         const conversationRefreshInFlightRef = React.useRef(false);
         const conversationRefreshQueuedRef = React.useRef(false);
         const conversationRefreshTokenRef = React.useRef(0);
+        const stableMessageIntentRef = React.useRef(null);
 
         React.useEffect(() => {
           let isActive = true;
@@ -3173,13 +3306,36 @@
           setDeliveryBadges(nextBadges);
         }
 
-        async function ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId) {
+        async function ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId, options = {}) {
           const HANDSHAKE_RESPONSE_WAIT_MS = 10000;
           const HANDSHAKE_POLL_INTERVAL_MS = 500;
+          const recipientUsername = typeof options.recipientUsername === "string" ? options.recipientUsername.trim().toLowerCase() : "";
+          const messageId = typeof options.messageId === "string" ? options.messageId : "";
           let session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
           if (session?.stage === "established" && session?.keys?.sendKey && session?.keys?.receiveKey) {
             return { session, timedOut: false };
+          }
+
+          if (PREKEY_SESSION_FEATURE_FLAG && recipientUsername && messageId) {
+            try {
+              const reservedBundle = await reserveRecipientPrekeyBundle(recipientUsername, localDeviceId, remoteDeviceId, messageId);
+              if (reservedBundle?.signedPrekey?.publicKey) {
+                const prekeySession = await deriveSessionFromRecipientPrekeyBundle(reservedBundle, conversationId, localDeviceId);
+                await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
+                  ...(session || {}),
+                  ...prekeySession,
+                  outboundQueue: normalizeOutboundQueue(session),
+                });
+                await saveStoredPrekeyRecord(conversationId, localDeviceId, remoteDeviceId, prekeySession.prekeyRecord);
+                const established = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+                if (established?.stage === "established") {
+                  return { session: established, timedOut: false };
+                }
+              }
+            } catch {
+              // Fall through to legacy handshake path while prekey sessions are feature-flagged.
+            }
           }
 
           let handshakeId = typeof session?.handshakeId === "string" ? session.handshakeId : "";
@@ -3231,6 +3387,29 @@
           }
 
           return { session: established, timedOut: false };
+        }
+
+        function resolveStableMessageIdForRetry(plaintext, remoteDeviceId, activeConversationId) {
+          const current = stableMessageIntentRef.current;
+
+          if (
+            current &&
+            current.plaintext === plaintext &&
+            current.remoteDeviceId === remoteDeviceId &&
+            current.conversationId === activeConversationId &&
+            typeof current.messageId === "string"
+          ) {
+            return current.messageId;
+          }
+
+          const messageId = generateMessageId();
+          stableMessageIntentRef.current = {
+            plaintext,
+            remoteDeviceId,
+            conversationId: activeConversationId,
+            messageId,
+          };
+          return messageId;
         }
 
         async function handleResetEncryptedSession() {
@@ -3290,8 +3469,12 @@
 
           try {
             const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
-            const messageId = generateMessageId();
-            const ensured = await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId);
+            const messageId = resolveStableMessageIdForRetry(trimmed, selectedRecipientDeviceId, conversationId);
+            setChatStatus("Establishing secure session...");
+            const ensured = await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId, {
+              recipientUsername: normalizedRecipientUsername,
+              messageId,
+            });
             let session = ensured.session;
 
             if (!session || session.stage !== "established") {
@@ -3300,17 +3483,15 @@
                 plaintext: trimmed,
               });
               setComposerText("");
+              stableMessageIntentRef.current = null;
               setMessages((current) => [...current, { id: messageId, sender: "me", text: trimmed, counter: "queued" }]);
-              setChatStatus(
-                ensured.timedOut
-                  ? "Waiting for recipient. Message queued for delivery when handshake response arrives."
-                  : "Queued for delivery."
-              );
+              setChatStatus("Queued for delivery");
               await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
               return;
             }
 
-            if (!session.identity || session.identity.fingerprint !== recipient.fingerprint) {
+            const prekeyRecord = readStoredPrekeyRecord(session);
+            if ((!prekeyRecord || prekeyRecord.mode !== "bundle") && (!session.identity || session.identity.fingerprint !== recipient.fingerprint)) {
               throw new Error("Stale identity key detected. Refresh recipient keys and re-handshake.");
             }
 
@@ -3339,11 +3520,18 @@
                 keyEpoch: encrypted.ratchet.keyEpoch,
                 skippedMessageKeys: session?.ratchet?.skippedMessageKeys || {},
               },
+              prekeyRecord: prekeyRecord
+                ? {
+                    ...prekeyRecord,
+                    firstUseMessageId: prekeyRecord.firstUseMessageId || encrypted.messageId,
+                  }
+                : null,
             };
             await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, session);
             setComposerText("");
+            stableMessageIntentRef.current = null;
             setMessages((current) => [...current, { id: encrypted.messageId, sender: "me", text: trimmed, counter: encrypted.ratchet.nextCounter }]);
-            setChatStatus("Encrypted message delivered to server.");
+            setChatStatus("Delivered to server");
             await refreshConversationSummaries();
             await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
           } catch (error) {
@@ -3710,6 +3898,7 @@
                             setSelectedRecipientDeviceId(event.target.value);
                             setMessages([]);
                             setChatStatus("");
+                            stableMessageIntentRef.current = null;
                           },
                         },
                         React.createElement("option", { value: "" }, recipientDevices.length > 0 ? "Select device" : "No devices"),
@@ -3749,7 +3938,12 @@
                       React.createElement("textarea", {
                         rows: 3,
                         value: composerText,
-                        onChange: (event) => setComposerText(event.target.value),
+                        onChange: (event) => {
+                          setComposerText(event.target.value);
+                          if (stableMessageIntentRef.current?.plaintext !== event.target.value.trim()) {
+                            stableMessageIntentRef.current = null;
+                          }
+                        },
                         placeholder: "Write encrypted message",
                       })
                     ),
