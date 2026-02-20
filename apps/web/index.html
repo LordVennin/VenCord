@@ -3505,6 +3505,7 @@
           const recipientUsername = typeof options.recipientUsername === "string" ? options.recipientUsername.trim().toLowerCase() : "";
           const messageId = typeof options.messageId === "string" ? options.messageId : "";
           const onStatus = typeof options.onStatus === "function" ? options.onStatus : null;
+          const waitForHandshakeResponse = Boolean(options.waitForHandshakeResponse);
           let session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
           if (session?.stage === "established" && session?.keys?.sendKey && session?.keys?.receiveKey) {
@@ -3566,6 +3567,16 @@
             session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
           }
 
+          if (!waitForHandshakeResponse) {
+            // Legacy handshake response event polling is being de-emphasized as prekey bootstrap rollout stabilizes.
+            return {
+              session: await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId),
+              usedPrekeyBootstrap: false,
+              attemptedPrekeyBootstrap,
+              usedLegacyHandshake: true,
+            };
+          }
+
           const responseEvents = await listConversationHandshakeEvents(conversationId, installationId, remoteDeviceId, "response");
           const matched = responseEvents
             .map((entry) => (entry && typeof entry === "object" ? entry : null))
@@ -3616,6 +3627,58 @@
             messageId,
           };
           return messageId;
+        }
+
+
+        function queueContainsRecoverableFailure(session) {
+          const queue = normalizeOutboundQueue(session);
+          return queue.some((entry) => isRecoverableSessionErrorMessage(typeof entry?.lastError === "string" ? entry.lastError : ""));
+        }
+
+        async function flushQueueWithSessionRecovery(localDeviceId, remoteDeviceId, remotePublicJwk, installationId, options) {
+          const recipientUsername = typeof options?.recipientUsername === "string" ? options.recipientUsername.trim().toLowerCase() : "";
+          const messageId = typeof options?.messageId === "string" ? options.messageId : "";
+          const onStatus = typeof options?.onStatus === "function" ? options.onStatus : null;
+          const initialSession = options?.session;
+          const first = await flushQueuedOutboundMessages(conversationId, localDeviceId, remoteDeviceId, installationId, initialSession);
+
+          if (!queueContainsRecoverableFailure(first.session)) {
+            return first;
+          }
+
+          onStatus?.("Detected stale session/counter mismatch. Rekeying and retrying queued delivery...");
+          await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
+            ...(first.session || {}),
+            stage: "stale",
+            handshakeId: "",
+            ratchet: {
+              sendCounter: 0,
+              receiveCounter: 0,
+              keyEpoch: 0,
+              skippedMessageKeys: {},
+            },
+            outboundQueue: normalizeOutboundQueue(first.session),
+          });
+
+          const ensured = await ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId, {
+            recipientUsername,
+            messageId,
+            onStatus,
+            waitForHandshakeResponse: false,
+          });
+
+          if (!ensured?.session || ensured.session.stage !== "established") {
+            return first;
+          }
+
+          const second = await flushQueuedOutboundMessages(conversationId, localDeviceId, remoteDeviceId, installationId, ensured.session);
+          return {
+            delivered: first.delivered + second.delivered,
+            failed: second.failed,
+            pending: second.pending,
+            session: second.session,
+            recovered: true,
+          };
         }
 
         async function handleResetEncryptedSession() {
@@ -3706,27 +3769,28 @@
             setComposerText("");
             stableMessageIntentRef.current = null;
             setMessages((current) => [...current, { id: messageId, sender: "me", text: trimmed, counter: "queued" }]);
-            setChatStatus("Queued locally. Establishing encrypted session...");
+            setChatStatus("Queued locally. Attempting encrypted session bootstrap...");
 
             const ensured = await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId, {
               recipientUsername: normalizedRecipientUsername,
               messageId,
               onStatus: setChatStatus,
+              waitForHandshakeResponse: false,
             });
             const session = ensured.session;
 
             if (!session || session.stage !== "established") {
+              setChatStatus("Message queued. Waiting for recipient session establishment; delivery will retry automatically.");
               await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
               return;
             }
 
-            const flushResult = await flushQueuedOutboundMessages(
-              conversationId,
-              localDeviceId,
-              selectedRecipientDeviceId,
-              installationId,
-              session
-            );
+            const flushResult = await flushQueueWithSessionRecovery(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId, {
+              recipientUsername: normalizedRecipientUsername,
+              messageId,
+              onStatus: setChatStatus,
+              session,
+            });
 
             if (flushResult.delivered > 0) {
               if (ensured.usedPrekeyBootstrap) {
@@ -3739,7 +3803,7 @@
               const modeLabel = ensured.usedPrekeyBootstrap ? "prekey bootstrap" : "handshake";
               setChatStatus(`Session via ${modeLabel} is ready. ${flushResult.failed} queued message(s) need manual retry.`);
             } else {
-              setChatStatus("Session established. Queue is waiting for next delivery attempt.");
+              setChatStatus("Message remains queued. Delivery will continue asynchronously even if recipient is offline.");
             }
           } catch (error) {
             const message = error instanceof Error ? error.message : "Unable to send message.";
@@ -3806,13 +3870,11 @@
             }
 
             if (session?.stage === "established") {
-              const flushResult = await flushQueuedOutboundMessages(
-                conversationId,
-                localDeviceId,
-                selectedRecipientDeviceId,
-                installationId,
-                session
-              );
+              const flushResult = await flushQueueWithSessionRecovery(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId, {
+                recipientUsername: normalizedRecipientUsername,
+                onStatus: setChatStatus,
+                session,
+              });
               session = flushResult.session;
 
               if (flushResult.delivered > 0) {

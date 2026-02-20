@@ -226,6 +226,126 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
 });
 
 
+test("sender can store encrypted message while recipient is offline and recipient receives after next login", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const registerUser = async (username: string, installationId: string) => {
+    const registerResponse = await fetch(`${API_BASE}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, displayName: username, password: "supersecret" }),
+    });
+
+    assert.equal(registerResponse.status, 201);
+
+    const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password: "supersecret", installationId }),
+    });
+
+    assert.equal(loginResponse.status, 200);
+    const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
+
+    const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ deviceName: `${username}-device`, installationId }),
+    });
+
+    assert.equal(deviceResponse.status, 201);
+    const device = (await deviceResponse.json()) as { deviceId: string };
+
+    return { token, deviceId: device.deviceId, installationId };
+  };
+
+  const sender = await registerUser("offline_sender", "sender-install-1");
+  const receiver = await registerUser("offline_receiver", "receiver-install-1");
+
+  const sendWhileOfflineResponse = await fetch(`${API_BASE}/conversations/offline-conv/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({
+      receiverDeviceId: receiver.deviceId,
+      envelope: {
+        envelopeVersion: "v1",
+        algorithmVersion: "aead-aes-256-gcm-v1",
+        senderDeviceId: sender.deviceId,
+        keySessionRef: "session-offline:epoch:0",
+        nonce: "bm9uY2Utb2ZmbGluZS0x",
+        ciphertext: "Y2lwaGVydGV4dC1vZmZsaW5lLTE=",
+        authTag: "YXV0aC10YWctb2ZmbGluZS0x",
+        aad: {
+          conversationId: "offline-conv",
+          senderId: sender.deviceId,
+          messageId: "offline-msg-1",
+          timestampBucket: "2026-03-06T12:10Z",
+        },
+        ratchet: {
+          messageCounter: 1,
+          receiveCounterHint: 0,
+          keyEpoch: 0,
+        },
+      },
+    }),
+  });
+
+  assert.equal(sendWhileOfflineResponse.status, 201);
+
+  // Recipient comes back online later and logs in again with the same installation/device.
+  const reloginResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "offline_receiver", password: "supersecret", installationId: receiver.installationId }),
+  });
+  assert.equal(reloginResponse.status, 200);
+  const reloginToken = ((await reloginResponse.json()) as { accessToken: string }).accessToken;
+
+  const inboxResponse = await fetch(`${API_BASE}/conversations/offline-conv/messages?installationId=${encodeURIComponent(receiver.installationId)}&senderDeviceId=${encodeURIComponent(sender.deviceId)}`, {
+    headers: {
+      Authorization: `Bearer ${reloginToken}`,
+      "x-device-id": receiver.deviceId,
+    },
+  });
+
+  assert.equal(inboxResponse.status, 200);
+  const inboxBody = (await inboxResponse.json()) as {
+    count: number;
+    envelopes: Array<{ messageId: string; envelope: { aad: { messageId: string } } }>;
+  };
+
+  assert.equal(inboxBody.count, 1);
+  assert.equal(inboxBody.envelopes[0]?.messageId, "offline-msg-1");
+  assert.equal(inboxBody.envelopes[0]?.envelope.aad.messageId, "offline-msg-1");
+});
+
+
 test("conversation summaries endpoint returns canonical conversation rows for authenticated user", async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
   const databasePath = join(tempDir, "api.sqlite");
