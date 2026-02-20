@@ -6,7 +6,8 @@ Existing users do **not** need to wipe local keys.
 
 - Legacy handshake/session records are kept in IndexedDB.
 - Outbound sends now enqueue immediately after local encryption material is available.
-- If an old session is stale (counter mismatch / out-of-sync), use **Reset encrypted session** once.
+- Stale session/counter mismatch errors now trigger an automatic local rekey + resend attempt before surfacing manual recovery actions.
+- If recovery still fails, use **Reset encrypted session** once.
 - If queue retries were exhausted, use **Reset queue retries** to re-attempt bounded delivery attempts.
 
 ## End-to-end scenario: recipient offline, sender queues, recipient receives later
@@ -22,6 +23,7 @@ Existing users do **not** need to wipe local keys.
 
 ## Expected behavior
 
-- Outbound enqueue is decoupled from recipient online state.
+- Outbound enqueue is decoupled from recipient online state and no longer blocks send UX on waiting for handshake response events.
+- Legacy handshake event polling remains only as a compatibility/recovery path while prekey rollout metrics mature.
 - Inbound polling remains periodic and only for retrieval/handshake completion.
 - Stuck queue entries move to failed after bounded retries and can be reset without clearing local keys.
