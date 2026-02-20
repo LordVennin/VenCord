@@ -854,6 +854,28 @@
         });
       }
 
+      async function clearStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId) {
+        if (typeof window === "undefined" || !window.indexedDB) {
+          return;
+        }
+
+        const id = getHandshakeSessionStorageKey(conversationId, localDeviceId, remoteDeviceId);
+        const db = await openHandshakeSessionDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(HANDSHAKE_SESSION_STORE_NAME, "readwrite");
+          const store = transaction.objectStore(HANDSHAKE_SESSION_STORE_NAME);
+          const request = store.delete(id);
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to clear handshake session."));
+          request.onsuccess = () => resolve();
+
+          transaction.oncomplete = () => db.close();
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
       function normalizeOutboundQueue(session) {
         if (!session || typeof session !== "object") {
           return [];
@@ -946,6 +968,21 @@
         };
         await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, workingSession);
         return { delivered, session: workingSession };
+      }
+
+      function isRecoverableSessionErrorMessage(message) {
+        if (typeof message !== "string") {
+          return false;
+        }
+
+        const normalized = message.toLowerCase();
+        return (
+          normalized.includes("stale session") ||
+          normalized.includes("stale identity") ||
+          normalized.includes("counter") ||
+          normalized.includes("out of sync") ||
+          normalized.includes("ratchet")
+        );
       }
 
       async function importDeviceIdentityPrivateKey(deviceRecord) {
@@ -2639,6 +2676,7 @@
         const [messages, setMessages] = useState([]);
         const [chatStatus, setChatStatus] = useState("");
         const [chatError, setChatError] = useState("");
+        const [showSessionResetHint, setShowSessionResetHint] = useState(false);
         const [isSendingMessage, setIsSendingMessage] = useState(false);
         const [deliveryBadges, setDeliveryBadges] = useState([]);
         const inboundSyncInFlightRef = React.useRef(false);
@@ -3195,6 +3233,30 @@
           return { session: established, timedOut: false };
         }
 
+        async function handleResetEncryptedSession() {
+          if (!conversationId || !selectedRecipientDeviceId) {
+            return;
+          }
+
+          const binding = readStoredDeviceBinding();
+          const localDeviceId = binding?.deviceId || readStoredDeviceId();
+
+          if (!localDeviceId) {
+            setChatError("Missing local device id. Re-run device setup.");
+            return;
+          }
+
+          try {
+            setChatError("");
+            await clearStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
+            setShowSessionResetHint(false);
+            setChatStatus("Session reset. Next send will re-establish encryption session.");
+            await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
+          } catch (error) {
+            setChatError(error instanceof Error ? error.message : "Unable to reset encrypted session.");
+          }
+        }
+
         async function handleSendMessage() {
           const trimmed = composerText.trim();
 
@@ -3224,6 +3286,7 @@
 
           setIsSendingMessage(true);
           setChatError("");
+          setShowSessionResetHint(false);
 
           try {
             const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
@@ -3284,7 +3347,14 @@
             await refreshConversationSummaries();
             await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
           } catch (error) {
-            setChatError(error instanceof Error ? error.message : "Unable to send message.");
+            const message = error instanceof Error ? error.message : "Unable to send message.";
+            const recoverable = isRecoverableSessionErrorMessage(message);
+            setShowSessionResetHint(recoverable);
+            setChatError(
+              recoverable
+                ? `${message} If this persists, use "Reset encrypted session" to clear local session counters and queued state.`
+                : message
+            );
           } finally {
             await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
             setIsSendingMessage(false);
@@ -3418,7 +3488,13 @@
               });
             }
 
-            setChatError(message);
+            const recoverable = isRecoverableSessionErrorMessage(message);
+            setShowSessionResetHint(recoverable);
+            setChatError(
+              recoverable
+                ? `${message} You can use "Reset encrypted session" to recover locally and force a fresh handshake on next send.`
+                : message
+            );
           } finally {
             await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
             inboundSyncInFlightRef.current = false;
@@ -3689,7 +3765,18 @@
                         "button",
                         { type: "button", className: "secondary-button", onClick: pollConversationMessages, disabled: !selectedRecipientDeviceId || !conversationId },
                         "Sync inbound"
-                      )
+                      ),
+                      React.createElement(
+                        "button",
+                        { type: "button", className: "secondary-button", onClick: handleResetEncryptedSession, disabled: !selectedRecipientDeviceId || !conversationId },
+                        "Reset encrypted session"
+                      ),
+                      showSessionResetHint &&
+                        React.createElement(
+                          "div",
+                          { className: "warning-box" },
+                          'Detected a recoverable encryption session issue. Use "Reset encrypted session" to clear local handshake/ratchet/queue state and retry.'
+                        )
                     )
                   )
                 ),
