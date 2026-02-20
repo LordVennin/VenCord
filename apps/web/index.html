@@ -421,6 +421,7 @@
       window.__APP_RUNTIME_ENV__ = {
         nodeEnv: "__NODE_ENV__",
         showPrivateKeyDebug: "__SHOW_PRIVATE_KEY_DEBUG__",
+        enablePrekeySessions: "__ENABLE_PREKEY_SESSIONS__",
       };
     </script>
     <script type="module">
@@ -1601,6 +1602,18 @@
           ...match,
           reservationId,
         };
+      }
+
+      async function fetchSelectedRecipientPrekeyBundle(recipientUsername, localDeviceId, selectedRecipientDeviceId, messageId) {
+        if (!recipientUsername) {
+          throw new Error("Recipient username is required for prekey bootstrap.");
+        }
+
+        if (!selectedRecipientDeviceId) {
+          throw new Error("Recipient device is required for prekey bootstrap.");
+        }
+
+        return reserveRecipientPrekeyBundle(recipientUsername, localDeviceId, selectedRecipientDeviceId, messageId);
       }
 
       async function deriveSessionFromRecipientPrekeyBundle(bundle, conversationId, localDeviceId) {
@@ -3491,15 +3504,21 @@
         async function ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId, options = {}) {
           const recipientUsername = typeof options.recipientUsername === "string" ? options.recipientUsername.trim().toLowerCase() : "";
           const messageId = typeof options.messageId === "string" ? options.messageId : "";
+          const onStatus = typeof options.onStatus === "function" ? options.onStatus : null;
           let session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
           if (session?.stage === "established" && session?.keys?.sendKey && session?.keys?.receiveKey) {
             return { session };
           }
 
+          let attemptedPrekeyBootstrap = false;
+
           if (PREKEY_SESSION_FEATURE_FLAG && recipientUsername && messageId) {
+            attemptedPrekeyBootstrap = true;
+            onStatus?.("Attempting prekey bootstrap for selected recipient device...");
+
             try {
-              const reservedBundle = await reserveRecipientPrekeyBundle(recipientUsername, localDeviceId, remoteDeviceId, messageId);
+              const reservedBundle = await fetchSelectedRecipientPrekeyBundle(recipientUsername, localDeviceId, remoteDeviceId, messageId);
               if (reservedBundle?.signedPrekey?.publicKey) {
                 const prekeySession = await deriveSessionFromRecipientPrekeyBundle(reservedBundle, conversationId, localDeviceId);
                 await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
@@ -3510,13 +3529,21 @@
                 await saveStoredPrekeyRecord(conversationId, localDeviceId, remoteDeviceId, prekeySession.prekeyRecord);
                 const established = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
                 if (established?.stage === "established") {
-                  return { session: established };
+                  return {
+                    session: established,
+                    usedPrekeyBootstrap: true,
+                    attemptedPrekeyBootstrap,
+                    usedLegacyHandshake: false,
+                  };
                 }
               }
             } catch {
               // Fall through to legacy handshake path while prekey sessions are feature-flagged.
+              onStatus?.("Prekey bootstrap unavailable. Falling back to handshake...");
             }
           }
+
+          onStatus?.("Establishing session via handshake...");
 
           let handshakeId = typeof session?.handshakeId === "string" ? session.handshakeId : "";
 
@@ -3552,10 +3579,20 @@
               throw new Error("Handshake failure: session was not persisted.");
             }
 
-            return { session: established };
+            return {
+              session: established,
+              usedPrekeyBootstrap: false,
+              attemptedPrekeyBootstrap,
+              usedLegacyHandshake: true,
+            };
           }
 
-          return { session: await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId) };
+          return {
+            session: await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId),
+            usedPrekeyBootstrap: false,
+            attemptedPrekeyBootstrap,
+            usedLegacyHandshake: true,
+          };
         }
 
         function resolveStableMessageIdForRetry(plaintext, remoteDeviceId, activeConversationId) {
@@ -3669,11 +3706,12 @@
             setComposerText("");
             stableMessageIntentRef.current = null;
             setMessages((current) => [...current, { id: messageId, sender: "me", text: trimmed, counter: "queued" }]);
-            setChatStatus("Queued for server delivery");
+            setChatStatus("Queued locally. Establishing encrypted session...");
 
             const ensured = await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId, {
               recipientUsername: normalizedRecipientUsername,
               messageId,
+              onStatus: setChatStatus,
             });
             const session = ensured.session;
 
@@ -3691,10 +3729,17 @@
             );
 
             if (flushResult.delivered > 0) {
-              setChatStatus(`Delivered ${flushResult.delivered} queued message(s) to server.`);
+              if (ensured.usedPrekeyBootstrap) {
+                setChatStatus(`Prekey bootstrap established. Delivered ${flushResult.delivered} queued message(s) to server.`);
+              } else {
+                setChatStatus(`Handshake established. Delivered ${flushResult.delivered} queued message(s) to server.`);
+              }
               await refreshConversationSummaries();
             } else if (flushResult.failed > 0) {
-              setChatStatus(`Queued locally. ${flushResult.failed} message(s) need manual retry.`);
+              const modeLabel = ensured.usedPrekeyBootstrap ? "prekey bootstrap" : "handshake";
+              setChatStatus(`Session via ${modeLabel} is ready. ${flushResult.failed} queued message(s) need manual retry.`);
+            } else {
+              setChatStatus("Session established. Queue is waiting for next delivery attempt.");
             }
           } catch (error) {
             const message = error instanceof Error ? error.message : "Unable to send message.";
