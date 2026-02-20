@@ -444,6 +444,7 @@
       const HANDSHAKE_SESSION_STORE_NAME = "sessions";
       const QUEUE_MAX_DELIVERY_RETRIES = 4;
       const QUEUE_RETRY_BASE_DELAY_MS = 1500;
+      const QUEUE_STOP_FLUSH_ON_ERROR = true;
       const LEGACY_SESSION_MIGRATION_NOTICE_KEY = "handoff_migration_note_v2_shown";
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
@@ -1088,28 +1089,27 @@
         let delivered = 0;
         let failed = 0;
         let pending = 0;
-        const nextQueue = [];
+        const nextQueue = outboundQueue.map((queued) => normalizeQueuedRetryMetadata(queued));
         const now = Date.now();
 
-        for (const queued of outboundQueue) {
-          const normalized = normalizeQueuedRetryMetadata(queued);
+        for (let index = 0; index < nextQueue.length; index += 1) {
+          const normalized = nextQueue[index];
 
           if (!normalized) {
             continue;
           }
 
           if (normalized.state === "delivered" || normalized.state === "failed") {
-            nextQueue.push(normalized);
             continue;
           }
 
           if (!shouldAttemptQueueDelivery(normalized, now)) {
             pending += 1;
-            nextQueue.push(normalized);
             continue;
           }
 
           const attemptCount = normalized.retryCount + 1;
+          const attemptIso = new Date().toISOString();
 
           try {
             const encrypted = await encryptConversationMessage(workingSession, normalized.plaintext, localDeviceId, conversationId, {
@@ -1129,16 +1129,18 @@
               throw new Error(getApiErrorMessage(body, "Unable to flush queued encrypted message."));
             }
 
-            delivered += 1;
-            nextQueue.push({
+            const deliveredEntry = {
               ...normalized,
               state: "delivered",
               retryCount: attemptCount,
-              lastAttemptAt: new Date().toISOString(),
+              lastAttemptAt: attemptIso,
               nextRetryAt: "",
               lastError: "",
-              deliveredAt: new Date().toISOString(),
-            });
+              deliveredAt: attemptIso,
+            };
+
+            nextQueue[index] = deliveredEntry;
+            delivered += 1;
             workingSession = {
               ...workingSession,
               ratchet: {
@@ -1148,35 +1150,72 @@
                 keyEpoch: encrypted.ratchet.keyEpoch,
                 skippedMessageKeys: workingSession?.ratchet?.skippedMessageKeys || {},
               },
+              outboundQueue: nextQueue.filter(Boolean),
             };
+            await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, workingSession);
           } catch (error) {
             const message = error instanceof Error ? error.message : "Unable to flush queued encrypted message.";
             const retryDelay = QUEUE_RETRY_BASE_DELAY_MS * Math.pow(2, Math.min(attemptCount - 1, 5));
             const exhausted = attemptCount >= QUEUE_MAX_DELIVERY_RETRIES;
-
-            nextQueue.push({
+            const failedEntry = {
               ...normalized,
               state: exhausted ? "failed" : "queued",
               retryCount: attemptCount,
-              lastAttemptAt: new Date().toISOString(),
+              lastAttemptAt: attemptIso,
               nextRetryAt: exhausted ? "" : new Date(Date.now() + retryDelay).toISOString(),
               lastError: message,
-            });
+            };
+
+            nextQueue[index] = failedEntry;
+            workingSession = {
+              ...workingSession,
+              outboundQueue: nextQueue.filter(Boolean),
+            };
+            await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, workingSession);
 
             if (exhausted) {
               failed += 1;
             } else {
               pending += 1;
             }
+
+            if (QUEUE_STOP_FLUSH_ON_ERROR) {
+              for (let tail = index + 1; tail < nextQueue.length; tail += 1) {
+                if (!nextQueue[tail]) {
+                  continue;
+                }
+
+                if (nextQueue[tail].state !== "delivered" && nextQueue[tail].state !== "failed") {
+                  pending += 1;
+                }
+              }
+              break;
+            }
           }
         }
 
         workingSession = {
           ...workingSession,
-          outboundQueue: nextQueue,
+          outboundQueue: nextQueue.filter(Boolean),
         };
-        await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, workingSession);
         return { delivered, failed, pending, session: workingSession };
+      }
+
+      function getOutboundQueueBadgeCounts(session) {
+        const queue = normalizeOutboundQueue(session).map((entry) => normalizeQueuedRetryMetadata(entry)).filter(Boolean);
+        return queue.reduce(
+          (counts, entry) => {
+            if (entry.state === "delivered") {
+              counts.delivered += 1;
+            } else if (entry.state === "failed") {
+              counts.failed += 1;
+            } else {
+              counts.queued += 1;
+            }
+            return counts;
+          },
+          { queued: 0, failed: 0, delivered: 0 }
+        );
       }
 
       function isRecoverableSessionErrorMessage(message) {
@@ -3476,10 +3515,7 @@
 
           const nextBadges = [];
           const stage = session.stage;
-          const queue = normalizeOutboundQueue(session);
-          const queuedCount = queue.filter((entry) => entry.state === "queued").length;
-          const failedCount = queue.filter((entry) => entry.state === "failed").length;
-          const deliveredCount = queue.filter((entry) => entry.state === "delivered").length;
+          const { queued: queuedCount, failed: failedCount, delivered: deliveredCount } = getOutboundQueueBadgeCounts(session);
 
           if (stage === "pending_init" || stage === "awaiting_response") {
             nextBadges.push({ key: "waiting", className: "waiting", label: "Waiting for recipient" });
