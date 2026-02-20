@@ -26,6 +26,16 @@ const SALT_BYTES = 16;
 const KEY_BYTES = 64;
 
 const webAppPaths = new Set(["/", "/login", "/register", "/app", "/device-setup"]);
+const PREKEYS_CAPABILITY_ENABLED = (process.env.PREKEYS_CAPABILITY_ENABLED ?? "false").trim().toLowerCase() === "true";
+
+function buildResponseMeta(): { capabilities: { prekeys: boolean } } {
+  return {
+    capabilities: {
+      prekeys: PREKEYS_CAPABILITY_ENABLED,
+    },
+  };
+}
+
 
 async function serveEmbeddedWebApp(res: ServerResponse): Promise<boolean> {
   try {
@@ -474,6 +484,82 @@ function validateHandshakeEventPayload(body: unknown): {
   };
 }
 
+type SignedPrekeyPayload = {
+  keyId?: unknown;
+  publicKey?: unknown;
+  signature?: unknown;
+};
+
+type OneTimePrekeyPayload = {
+  keyId?: unknown;
+  publicKey?: unknown;
+};
+
+type DevicePrekeyUploadBody = {
+  signedPrekey?: unknown;
+  oneTimePrekeys?: unknown;
+};
+
+type PrekeyReservationBody = {
+  reservationId?: unknown;
+  requesterDeviceId?: unknown;
+  recipientDeviceIds?: unknown;
+};
+
+function validateDevicePrekeyUploadPayload(body: unknown): {
+  signedPrekey: { keyId: number; publicKey: string; signature: string };
+  oneTimePrekeys: Array<{ keyId: number; publicKey: string }>;
+} {
+  const payload = assertObject(body, "body") as DevicePrekeyUploadBody;
+  const signedPrekeyRaw = assertObject(payload.signedPrekey, "signedPrekey") as SignedPrekeyPayload;
+
+  const oneTimePrekeysRaw = payload.oneTimePrekeys;
+
+  if (!Array.isArray(oneTimePrekeysRaw)) {
+    throw new BadRequestError("oneTimePrekeys must be an array");
+  }
+
+  const oneTimePrekeys = oneTimePrekeysRaw.map((entry, index) => {
+    const candidate = assertObject(entry, `oneTimePrekeys[${index}]`) as OneTimePrekeyPayload;
+
+    return {
+      keyId: assertSafeInteger(candidate.keyId, `oneTimePrekeys[${index}].keyId`, 1),
+      publicKey: assertString(candidate.publicKey, `oneTimePrekeys[${index}].publicKey`),
+    };
+  });
+
+  return {
+    signedPrekey: {
+      keyId: assertSafeInteger(signedPrekeyRaw.keyId, "signedPrekey.keyId", 1),
+      publicKey: assertString(signedPrekeyRaw.publicKey, "signedPrekey.publicKey"),
+      signature: assertString(signedPrekeyRaw.signature, "signedPrekey.signature"),
+    },
+    oneTimePrekeys,
+  };
+}
+
+function validatePrekeyReservationPayload(body: unknown): {
+  reservationId: string;
+  requesterDeviceId: string;
+  recipientDeviceIds: string[] | null;
+} {
+  const payload = assertObject(body, "body") as PrekeyReservationBody;
+  const reservationId = assertString(payload.reservationId, "reservationId");
+  const requesterDeviceId = assertString(payload.requesterDeviceId, "requesterDeviceId");
+
+  let recipientDeviceIds: string[] | null = null;
+
+  if (payload.recipientDeviceIds !== undefined) {
+    if (!Array.isArray(payload.recipientDeviceIds)) {
+      throw new BadRequestError("recipientDeviceIds must be an array when provided");
+    }
+
+    recipientDeviceIds = payload.recipientDeviceIds.map((entry, index) => assertString(entry, `recipientDeviceIds[${index}]`));
+  }
+
+  return { reservationId, requesterDeviceId, recipientDeviceIds };
+}
+
 type ConversationMessagePostBody = {
   receiverDeviceId?: unknown;
   recipientDeviceId?: unknown;
@@ -653,6 +739,87 @@ function serializeDevice(device: {
   };
 }
 
+function reserveAndConsumeOneTimePrekey(params: {
+  recipientUserId: string;
+  recipientDeviceId: string;
+  reservationId: string;
+  requesterDeviceId: string;
+}): { keyId: number; publicKey: string; status: string } | null {
+  const existing = db.prepare(
+    `
+      SELECT key_id as keyId, public_key as publicKey, status
+      FROM device_one_time_prekeys
+      WHERE device_id = ?
+        AND user_id = ?
+        AND reservation_id = ?
+      LIMIT 1
+    `,
+  ).get(params.recipientDeviceId, params.recipientUserId, params.reservationId) as
+    | { keyId: number; publicKey: string; status: string }
+    | undefined;
+
+  if (existing) {
+    return existing;
+  }
+
+  db.exec("BEGIN IMMEDIATE TRANSACTION;");
+
+  try {
+    const candidate = db.prepare(
+      `
+        SELECT id, key_id as keyId, public_key as publicKey
+        FROM device_one_time_prekeys
+        WHERE device_id = ?
+          AND user_id = ?
+          AND status = 'available'
+        ORDER BY created_at ASC
+        LIMIT 1
+      `,
+    ).get(params.recipientDeviceId, params.recipientUserId) as
+      | { id: string; keyId: number; publicKey: string }
+      | undefined;
+
+    if (!candidate) {
+      db.exec("COMMIT;");
+      return null;
+    }
+
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `
+        UPDATE device_one_time_prekeys
+        SET status = 'used',
+            reservation_id = ?,
+            reserved_for_device_id = ?,
+            reserved_at = ?,
+            used_at = ?
+        WHERE id = ?
+      `,
+    ).run(params.reservationId, params.requesterDeviceId, now, now, candidate.id);
+
+    db.exec("COMMIT;");
+
+    return {
+      keyId: candidate.keyId,
+      publicKey: candidate.publicKey,
+      status: "used",
+    };
+  } catch (error) {
+    db.exec("ROLLBACK;");
+    throw error;
+  }
+}
+
+function prekeysFeatureDisabledResponse(res: ServerResponse): void {
+  sendJson(res, 404, {
+    code: "FEATURE_DISABLED",
+    message: "Prekey endpoints are disabled on this server",
+    meta: buildResponseMeta(),
+  });
+}
+
+
 
 const server = createServer(async (req, res) => {
   const requestUrl = new URL(req.url ?? "/", `http://localhost:${port}`);
@@ -663,7 +830,7 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === "GET" && requestUrl.pathname === "/health") {
-    sendJson(res, 200, { status: "ok" });
+    sendJson(res, 200, { status: "ok", meta: buildResponseMeta() });
     return;
   }
 
@@ -997,6 +1164,331 @@ const server = createServer(async (req, res) => {
         sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
         return;
       }
+    }
+  }
+
+
+  if (req.method === "POST") {
+    const devicePrekeysMatch = requestUrl.pathname.match(/^\/devices\/([^/]+)\/prekeys$/);
+
+    if (devicePrekeysMatch) {
+      if (!PREKEYS_CAPABILITY_ENABLED) {
+        prekeysFeatureDisabledResponse(res);
+        return;
+      }
+
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+      if ("error" in deviceContext || deviceContext.deviceId !== (devicePrekeysMatch[1] ?? "")) {
+        sendJson(res, 409, {
+          code: "DEVICE_CONTEXT_MISMATCH",
+          message: "Provided deviceId does not match the authenticated user/device installation context",
+          meta: buildResponseMeta(),
+        });
+        return;
+      }
+
+      try {
+        const body = await parseJsonBody(req);
+        const payload = validateDevicePrekeyUploadPayload(body);
+        const now = new Date().toISOString();
+
+        db.exec("BEGIN TRANSACTION;");
+
+        db.prepare(
+          `
+            UPDATE device_signed_prekeys
+            SET status = 'rotated', rotated_at = ?
+            WHERE device_id = ?
+              AND user_id = ?
+              AND status = 'current'
+          `,
+        ).run(now, deviceContext.deviceId, session.userId);
+
+        db.prepare(
+          `
+            INSERT INTO device_signed_prekeys (
+              id,
+              device_id,
+              user_id,
+              key_id,
+              public_key,
+              signature,
+              created_at,
+              rotated_at,
+              used_at,
+              status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'current')
+            ON CONFLICT(device_id, key_id) DO UPDATE SET
+              public_key = excluded.public_key,
+              signature = excluded.signature,
+              status = 'current',
+              rotated_at = NULL,
+              used_at = NULL
+          `,
+        ).run(
+          randomUUID(),
+          deviceContext.deviceId,
+          session.userId,
+          payload.signedPrekey.keyId,
+          payload.signedPrekey.publicKey,
+          payload.signedPrekey.signature,
+          now,
+        );
+
+        const insertOneTime = db.prepare(
+          `
+            INSERT INTO device_one_time_prekeys (
+              id,
+              device_id,
+              user_id,
+              key_id,
+              public_key,
+              created_at,
+              reserved_at,
+              used_at,
+              status,
+              reservation_id,
+              reserved_for_device_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'available', NULL, NULL)
+            ON CONFLICT(device_id, key_id) DO UPDATE SET
+              public_key = excluded.public_key,
+              status = 'available',
+              reservation_id = NULL,
+              reserved_for_device_id = NULL,
+              reserved_at = NULL,
+              used_at = NULL
+          `,
+        );
+
+        for (const prekey of payload.oneTimePrekeys) {
+          insertOneTime.run(randomUUID(), deviceContext.deviceId, session.userId, prekey.keyId, prekey.publicKey, now);
+        }
+
+        db.exec("COMMIT;");
+
+        const availableCountRow = db.prepare(
+          `
+            SELECT COUNT(*) as count
+            FROM device_one_time_prekeys
+            WHERE device_id = ?
+              AND user_id = ?
+              AND status = 'available'
+          `,
+        ).get(deviceContext.deviceId, session.userId) as { count: number };
+
+        sendJson(res, 200, {
+          deviceId: deviceContext.deviceId,
+          signedPrekey: {
+            keyId: payload.signedPrekey.keyId,
+            createdAt: now,
+            status: "current",
+          },
+          oneTimePrekeys: {
+            uploaded: payload.oneTimePrekeys.length,
+            available: availableCountRow.count,
+          },
+          meta: buildResponseMeta(),
+        });
+        return;
+      } catch (error) {
+        try {
+          db.exec("ROLLBACK;");
+        } catch {
+          // no transaction
+        }
+
+        if (error instanceof BadRequestError) {
+          sendValidationError(res, [{ field: "body", message: error.message }]);
+          return;
+        }
+
+        console.error("Unexpected error during prekey upload", error);
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error.", meta: buildResponseMeta() });
+        return;
+      }
+    }
+  }
+
+  if (req.method === "POST") {
+    const reservePrekeysMatch = requestUrl.pathname.match(/^\/users\/([^/]+)\/prekeys\/reserve$/);
+
+    if (reservePrekeysMatch) {
+      if (!PREKEYS_CAPABILITY_ENABLED) {
+        prekeysFeatureDisabledResponse(res);
+        return;
+      }
+
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const username = decodeURIComponent(reservePrekeysMatch[1] ?? "").trim();
+      const recipientUser = userRepository.getByUsername(username);
+
+      if (!recipientUser) {
+        sendJson(res, 404, { code: "USER_NOT_FOUND", message: "User not found.", meta: buildResponseMeta() });
+        return;
+      }
+
+      try {
+        const body = await parseJsonBody(req);
+        const payload = validatePrekeyReservationPayload(body);
+
+        const recipientDevices = deviceRepository.listActiveByUserId(recipientUser.id)
+          .map((device) => device.id)
+          .filter((deviceId) => payload.recipientDeviceIds === null || payload.recipientDeviceIds.includes(deviceId));
+
+        const bundles = recipientDevices.map((recipientDeviceId) => {
+          const signedPrekey = db.prepare(
+            `
+              SELECT key_id as keyId, public_key as publicKey, signature, created_at as createdAt, status
+              FROM device_signed_prekeys
+              WHERE device_id = ?
+                AND user_id = ?
+                AND status = 'current'
+              LIMIT 1
+            `,
+          ).get(recipientDeviceId, recipientUser.id) as
+            | { keyId: number; publicKey: string; signature: string; createdAt: string; status: string }
+            | undefined;
+
+          const oneTimePrekey = reserveAndConsumeOneTimePrekey({
+            recipientUserId: recipientUser.id,
+            recipientDeviceId,
+            reservationId: payload.reservationId,
+            requesterDeviceId: payload.requesterDeviceId,
+          });
+
+          return {
+            recipientDeviceId,
+            signedPrekey: signedPrekey
+              ? {
+                  keyId: signedPrekey.keyId,
+                  publicKey: signedPrekey.publicKey,
+                  signature: signedPrekey.signature,
+                  createdAt: signedPrekey.createdAt,
+                  status: signedPrekey.status,
+                }
+              : null,
+            oneTimePrekey,
+          };
+        });
+
+        sendJson(res, 200, {
+          username: recipientUser.username,
+          reservationId: payload.reservationId,
+          bundles,
+          meta: buildResponseMeta(),
+        });
+        return;
+      } catch (error) {
+        if (error instanceof BadRequestError) {
+          sendValidationError(res, [{ field: "body", message: error.message }]);
+          return;
+        }
+
+        console.error("Unexpected error reserving prekeys", error);
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error.", meta: buildResponseMeta() });
+        return;
+      }
+    }
+  }
+
+  if (req.method === "GET") {
+    const userPrekeyBundlesMatch = requestUrl.pathname.match(/^\/users\/([^/]+)\/prekeys\/bundles$/);
+
+    if (userPrekeyBundlesMatch) {
+      if (!PREKEYS_CAPABILITY_ENABLED) {
+        prekeysFeatureDisabledResponse(res);
+        return;
+      }
+
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const username = decodeURIComponent(userPrekeyBundlesMatch[1] ?? "").trim();
+      const user = userRepository.getByUsername(username);
+
+      if (!user) {
+        sendJson(res, 404, { code: "USER_NOT_FOUND", message: "User not found.", meta: buildResponseMeta() });
+        return;
+      }
+
+      const requestedDeviceIds = (requestUrl.searchParams.get("deviceIds") ?? "")
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+
+      const activeDevices = deviceRepository.listActiveByUserId(user.id)
+        .filter((device) => requestedDeviceIds.length === 0 || requestedDeviceIds.includes(device.id));
+
+      const bundles = activeDevices.map((device) => {
+        const signedPrekey = db.prepare(
+          `
+            SELECT key_id as keyId, public_key as publicKey, signature, created_at as createdAt, used_at as usedAt, status
+            FROM device_signed_prekeys
+            WHERE device_id = ?
+              AND user_id = ?
+              AND status = 'current'
+            LIMIT 1
+          `,
+        ).get(device.id, user.id) as
+          | { keyId: number; publicKey: string; signature: string; createdAt: string; usedAt: string | null; status: string }
+          | undefined;
+
+        const oneTimeCount = db.prepare(
+          `
+            SELECT COUNT(*) as count
+            FROM device_one_time_prekeys
+            WHERE device_id = ?
+              AND user_id = ?
+              AND status = 'available'
+          `,
+        ).get(device.id, user.id) as { count: number };
+
+        return {
+          deviceId: device.id,
+          signedPrekey: signedPrekey
+            ? {
+                keyId: signedPrekey.keyId,
+                publicKey: signedPrekey.publicKey,
+                signature: signedPrekey.signature,
+                createdAt: signedPrekey.createdAt,
+                usedAt: signedPrekey.usedAt,
+                status: signedPrekey.status,
+              }
+            : null,
+          oneTimePrekeysAvailable: oneTimeCount.count,
+        };
+      });
+
+      sendJson(res, 200, {
+        username: user.username,
+        bundles,
+        meta: buildResponseMeta(),
+      });
+      return;
     }
   }
 
