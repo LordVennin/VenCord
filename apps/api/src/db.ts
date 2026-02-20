@@ -286,8 +286,9 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
   `);
 
   db.exec(`
-    CREATE INDEX IF NOT EXISTS idx_device_one_time_prekeys_available
-    ON device_one_time_prekeys(device_id, status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_device_one_time_prekeys_unused
+    ON device_one_time_prekeys(device_id, created_at)
+    WHERE status = 'unused';
   `);
 
   db.exec(`

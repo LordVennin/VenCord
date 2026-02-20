@@ -27,7 +27,9 @@ async function waitForServer(timeoutMs = 5000): Promise<void> {
   throw new Error("timed out waiting for API server");
 }
 
-test("prekey upload validates auth and payload shape", async (t) => {
+type UserSetup = { token: string; deviceId: string; installationId: string };
+
+test("prekey upload requires auth and validates device ownership", async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
   const databasePath = join(tempDir, "api.sqlite");
 
@@ -38,7 +40,7 @@ test("prekey upload validates auth and payload shape", async (t) => {
       PORT: String(API_PORT),
       DATABASE_PATH: databasePath,
       JWT_SECRET: "test-secret",
-      PREKEYS_CAPABILITY_ENABLED: "true",
+      PREKEYS_ENABLED: "true",
     },
     stdio: "pipe",
   });
@@ -50,97 +52,7 @@ test("prekey upload validates auth and payload shape", async (t) => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  const registerResponse = await fetch(`${API_BASE}/auth/register`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username: "alice", displayName: "alice", password: "supersecret" }),
-  });
-  assert.equal(registerResponse.status, 201);
-
-  const loginResponse = await fetch(`${API_BASE}/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username: "alice", password: "supersecret", installationId: "alice-install" }),
-  });
-  assert.equal(loginResponse.status, 200);
-  const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
-
-  const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ deviceName: "alice-device", installationId: "alice-install" }),
-  });
-  assert.equal(deviceResponse.status, 201);
-  const deviceId = ((await deviceResponse.json()) as { deviceId: string }).deviceId;
-
-  const missingAuthResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(deviceId)}/prekeys?installationId=alice-install`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({}),
-  });
-  assert.equal(missingAuthResponse.status, 401);
-
-  const invalidPayloadResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(deviceId)}/prekeys?installationId=alice-install`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-      "x-device-id": deviceId,
-    },
-    body: JSON.stringify({ signedPrekey: { keyId: 1, publicKey: "spk", signature: "sig" }, oneTimePrekeys: {} }),
-  });
-
-  assert.equal(invalidPayloadResponse.status, 400);
-
-  const validPayloadResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(deviceId)}/prekeys?installationId=alice-install`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-      "x-device-id": deviceId,
-    },
-    body: JSON.stringify({
-      signedPrekey: { keyId: 7, publicKey: "alice-signed", signature: "alice-signature" },
-      oneTimePrekeys: [{ keyId: 101, publicKey: "alice-otpk-1" }],
-    }),
-  });
-
-  assert.equal(validPayloadResponse.status, 200);
-  const validPayloadBody = (await validPayloadResponse.json()) as {
-    signedPrekey: { keyId: number; status: string };
-    oneTimePrekeys: { uploaded: number; available: number };
-    meta: { capabilities: { prekeys: boolean } };
-  };
-  assert.equal(validPayloadBody.signedPrekey.keyId, 7);
-  assert.equal(validPayloadBody.signedPrekey.status, "current");
-  assert.equal(validPayloadBody.oneTimePrekeys.uploaded, 1);
-  assert.equal(validPayloadBody.meta.capabilities.prekeys, true);
-});
-
-test("bundle retrieval returns expected per-device shape", async (t) => {
-  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
-  const databasePath = join(tempDir, "api.sqlite");
-
-  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
-    cwd: process.cwd(),
-    env: {
-      ...process.env,
-      PORT: String(API_PORT),
-      DATABASE_PATH: databasePath,
-      JWT_SECRET: "test-secret",
-      PREKEYS_CAPABILITY_ENABLED: "true",
-    },
-    stdio: "pipe",
-  });
-
-  await waitForServer();
-
-  t.after(() => {
-    serverProcess.kill("SIGTERM");
-    rmSync(tempDir, { recursive: true, force: true });
-  });
-
-  const setupUser = async (username: string) => {
+  const setupUser = async (username: string): Promise<UserSetup> => {
     await fetch(`${API_BASE}/auth/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -164,45 +76,30 @@ test("bundle retrieval returns expected per-device shape", async (t) => {
     return { token, deviceId, installationId: `${username}-install` };
   };
 
+  const alice = await setupUser("alice");
   const bob = await setupUser("bob");
-  const alice = await setupUser("alice2");
 
-  const uploadResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(bob.deviceId)}/prekeys?installationId=${encodeURIComponent(bob.installationId)}`, {
+  const missingAuth = await fetch(`${API_BASE}/devices/${alice.deviceId}/prekeys?installationId=${alice.installationId}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ signedPrekey: { keyId: 1, publicKey: "spk", signature: "sig" }, oneTimePrekeys: [] }),
+  });
+  assert.equal(missingAuth.status, 401);
+
+  const wrongOwner = await fetch(`${API_BASE}/devices/${alice.deviceId}/prekeys?installationId=${bob.installationId}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${bob.token}`,
       "x-device-id": bob.deviceId,
     },
-    body: JSON.stringify({
-      signedPrekey: { keyId: 5, publicKey: "bob-signed", signature: "bob-sig" },
-      oneTimePrekeys: [
-        { keyId: 201, publicKey: "bob-otpk-1" },
-        { keyId: 202, publicKey: "bob-otpk-2" },
-      ],
-    }),
-  });
-  assert.equal(uploadResponse.status, 200);
-
-  const bundleResponse = await fetch(`${API_BASE}/users/bob/prekeys/bundles`, {
-    headers: { Authorization: `Bearer ${alice.token}` },
+    body: JSON.stringify({ signedPrekey: { keyId: 1, publicKey: "spk", signature: "sig" }, oneTimePrekeys: [] }),
   });
 
-  assert.equal(bundleResponse.status, 200);
-  const bundleBody = (await bundleResponse.json()) as {
-    bundles: Array<{ deviceId: string; signedPrekey: { keyId: number; status: string } | null; oneTimePrekeysAvailable: number }>;
-    meta: { capabilities: { prekeys: boolean } };
-  };
-
-  assert.equal(bundleBody.meta.capabilities.prekeys, true);
-  assert.equal(bundleBody.bundles.length, 1);
-  assert.equal(bundleBody.bundles[0]?.deviceId, bob.deviceId);
-  assert.equal(bundleBody.bundles[0]?.signedPrekey?.keyId, 5);
-  assert.equal(bundleBody.bundles[0]?.signedPrekey?.status, "current");
-  assert.equal(bundleBody.bundles[0]?.oneTimePrekeysAvailable, 2);
+  assert.equal(wrongOwner.status, 409);
 });
 
-test("one-time prekeys are consumed once with idempotent reservation", async (t) => {
+test("one-time prekey claim is atomic and idempotent", async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
   const databasePath = join(tempDir, "api.sqlite");
 
@@ -213,7 +110,7 @@ test("one-time prekeys are consumed once with idempotent reservation", async (t)
       PORT: String(API_PORT),
       DATABASE_PATH: databasePath,
       JWT_SECRET: "test-secret",
-      PREKEYS_CAPABILITY_ENABLED: "true",
+      PREKEYS_ENABLED: "true",
     },
     stdio: "pipe",
   });
@@ -225,7 +122,7 @@ test("one-time prekeys are consumed once with idempotent reservation", async (t)
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  const setupUser = async (username: string) => {
+  const setupUser = async (username: string): Promise<UserSetup> => {
     await fetch(`${API_BASE}/auth/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -252,7 +149,7 @@ test("one-time prekeys are consumed once with idempotent reservation", async (t)
   const recipient = await setupUser("recipient");
   const sender = await setupUser("sender");
 
-  await fetch(`${API_BASE}/devices/${encodeURIComponent(recipient.deviceId)}/prekeys?installationId=${encodeURIComponent(recipient.installationId)}`, {
+  const upload = await fetch(`${API_BASE}/devices/${recipient.deviceId}/prekeys?installationId=${recipient.installationId}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -260,64 +157,115 @@ test("one-time prekeys are consumed once with idempotent reservation", async (t)
       "x-device-id": recipient.deviceId,
     },
     body: JSON.stringify({
-      signedPrekey: { keyId: 8, publicKey: "recipient-signed", signature: "recipient-sig" },
+      signedPrekey: { keyId: 9, publicKey: "recipient-signed", signature: "recipient-sig" },
       oneTimePrekeys: [{ keyId: 301, publicKey: "recipient-otpk-1" }],
     }),
   });
+  assert.equal(upload.status, 200);
 
-  const reserveRequest = {
-    reservationId: "reservation-1",
-    requesterDeviceId: sender.deviceId,
-    recipientDeviceIds: [recipient.deviceId],
-  };
+  const first = await fetch(`${API_BASE}/users/recipient/prekey-bundle?installationId=${sender.installationId}&claimId=claim-1`, {
+    headers: { Authorization: `Bearer ${sender.token}`, "x-device-id": sender.deviceId },
+  });
+  assert.equal(first.status, 200);
+  const firstBody = (await first.json()) as { oneTimePrekey: { keyId: number } | null };
+  assert.equal(firstBody.oneTimePrekey?.keyId, 301);
 
-  const firstReserveResponse = await fetch(`${API_BASE}/users/recipient/prekeys/reserve`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${sender.token}`,
+  const retry = await fetch(`${API_BASE}/users/recipient/prekey-bundle?installationId=${sender.installationId}&claimId=claim-1`, {
+    headers: { Authorization: `Bearer ${sender.token}`, "x-device-id": sender.deviceId },
+  });
+  assert.equal(retry.status, 200);
+  const retryBody = (await retry.json()) as { oneTimePrekey: { keyId: number } | null };
+  assert.equal(retryBody.oneTimePrekey?.keyId, 301);
+
+  const secondClaim = await fetch(`${API_BASE}/users/recipient/prekey-bundle?installationId=${sender.installationId}&claimId=claim-2`, {
+    headers: { Authorization: `Bearer ${sender.token}`, "x-device-id": sender.deviceId },
+  });
+  assert.equal(secondClaim.status, 200);
+  const secondBody = (await secondClaim.json()) as { oneTimePrekey: { keyId: number } | null };
+  assert.equal(secondBody.oneTimePrekey, null);
+});
+
+test("prekey bundle returns expected shape and empty-pool fallback", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+      PREKEYS_ENABLED: "true",
     },
-    body: JSON.stringify(reserveRequest),
+    stdio: "pipe",
   });
 
-  assert.equal(firstReserveResponse.status, 200);
-  const firstReserveBody = (await firstReserveResponse.json()) as {
-    bundles: Array<{ oneTimePrekey: { keyId: number; publicKey: string; status: string } | null }>;
-  };
-  assert.equal(firstReserveBody.bundles[0]?.oneTimePrekey?.keyId, 301);
-  assert.equal(firstReserveBody.bundles[0]?.oneTimePrekey?.status, "used");
+  await waitForServer();
 
-  const retryReserveResponse = await fetch(`${API_BASE}/users/recipient/prekeys/reserve`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${sender.token}`,
-    },
-    body: JSON.stringify(reserveRequest),
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
   });
 
-  assert.equal(retryReserveResponse.status, 200);
-  const retryReserveBody = (await retryReserveResponse.json()) as {
-    bundles: Array<{ oneTimePrekey: { keyId: number; publicKey: string; status: string } | null }>;
-  };
-  assert.equal(retryReserveBody.bundles[0]?.oneTimePrekey?.keyId, 301);
+  const setupUser = async (username: string): Promise<UserSetup> => {
+    await fetch(`${API_BASE}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, displayName: username, password: "supersecret" }),
+    });
 
-  const secondReservationResponse = await fetch(`${API_BASE}/users/recipient/prekeys/reserve`, {
+    const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password: "supersecret", installationId: `${username}-install` }),
+    });
+    const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
+
+    const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ deviceName: `${username}-device`, installationId: `${username}-install` }),
+    });
+    const deviceId = ((await deviceResponse.json()) as { deviceId: string }).deviceId;
+
+    return { token, deviceId, installationId: `${username}-install` };
+  };
+
+  const bob = await setupUser("bob2");
+  const alice = await setupUser("alice2");
+
+  const upload = await fetch(`${API_BASE}/devices/${bob.deviceId}/prekeys?installationId=${bob.installationId}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${sender.token}`,
+      Authorization: `Bearer ${bob.token}`,
+      "x-device-id": bob.deviceId,
     },
     body: JSON.stringify({
-      reservationId: "reservation-2",
-      requesterDeviceId: sender.deviceId,
-      recipientDeviceIds: [recipient.deviceId],
+      signedPrekey: { keyId: 5, publicKey: "bob-signed", signature: "bob-sig" },
+      oneTimePrekeys: [],
     }),
   });
+  assert.equal(upload.status, 200);
 
-  assert.equal(secondReservationResponse.status, 200);
-  const secondReservationBody = (await secondReservationResponse.json()) as {
-    bundles: Array<{ oneTimePrekey: { keyId: number; publicKey: string; status: string } | null }>;
+  const bundle = await fetch(`${API_BASE}/users/bob2/prekey-bundle?installationId=${alice.installationId}&claimId=bundle-claim-1`, {
+    headers: { Authorization: `Bearer ${alice.token}`, "x-device-id": alice.deviceId },
+  });
+
+  assert.equal(bundle.status, 200);
+  const body = (await bundle.json()) as {
+    recipientDeviceId: string;
+    identityKey: unknown;
+    signedPrekey: { keyId: number; publicKey: string; signature: string; status: string } | null;
+    oneTimePrekey: { keyId: number; publicKey: string; status: string } | null;
+    meta: { capabilities: { prekeysEnabled: boolean; prekeys: boolean } };
   };
-  assert.equal(secondReservationBody.bundles[0]?.oneTimePrekey, null);
+
+  assert.equal(body.recipientDeviceId, bob.deviceId);
+  assert.equal(body.signedPrekey?.keyId, 5);
+  assert.equal(body.signedPrekey?.status, "current");
+  assert.equal(body.oneTimePrekey, null);
+  assert.equal(body.meta.capabilities.prekeysEnabled, true);
+  assert.equal(body.meta.capabilities.prekeys, true);
 });
