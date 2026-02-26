@@ -269,3 +269,87 @@ test("prekey bundle returns expected shape and empty-pool fallback", async (t) =
   assert.equal(body.meta.capabilities.prekeysEnabled, true);
   assert.equal(body.meta.capabilities.prekeys, true);
 });
+
+
+test("prekey claim idempotency is bound to requester + recipient and validates claimId", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+      PREKEYS_ENABLED: "true",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const setupUser = async (username: string): Promise<UserSetup> => {
+    await fetch(`${API_BASE}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, displayName: username, password: "supersecret" }),
+    });
+
+    const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password: "supersecret", installationId: `${username}-install` }),
+    });
+    const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
+
+    const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ deviceName: `${username}-device`, installationId: `${username}-install` }),
+    });
+    const deviceId = ((await deviceResponse.json()) as { deviceId: string }).deviceId;
+
+    return { token, deviceId, installationId: `${username}-install` };
+  };
+
+  const recipientA = await setupUser("recipienta");
+  const recipientB = await setupUser("recipientb");
+  const sender = await setupUser("senderx");
+
+  for (const recipient of [recipientA, recipientB]) {
+    const upload = await fetch(`${API_BASE}/devices/${recipient.deviceId}/prekeys?installationId=${recipient.installationId}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${recipient.token}`,
+        "x-device-id": recipient.deviceId,
+      },
+      body: JSON.stringify({
+        signedPrekey: { keyId: 1, publicKey: `${recipient.deviceId}-signed`, signature: "sig" },
+        oneTimePrekeys: [{ keyId: 201, publicKey: `${recipient.deviceId}-otpk-1` }],
+      }),
+    });
+    assert.equal(upload.status, 200);
+  }
+
+  const invalidClaim = await fetch(`${API_BASE}/users/recipienta/prekey-bundle?installationId=${sender.installationId}&claimId=bad claim`, {
+    headers: { Authorization: `Bearer ${sender.token}`, "x-device-id": sender.deviceId },
+  });
+  assert.equal(invalidClaim.status, 400);
+
+  const firstClaim = await fetch(`${API_BASE}/users/recipienta/prekey-bundle?installationId=${sender.installationId}&claimId=stable-claim`, {
+    headers: { Authorization: `Bearer ${sender.token}`, "x-device-id": sender.deviceId },
+  });
+  assert.equal(firstClaim.status, 200);
+
+  const reusedAgainstDifferentRecipient = await fetch(`${API_BASE}/users/recipientb/prekey-bundle?installationId=${sender.installationId}&claimId=stable-claim`, {
+    headers: { Authorization: `Bearer ${sender.token}`, "x-device-id": sender.deviceId },
+  });
+  assert.equal(reusedAgainstDifferentRecipient.status, 400);
+});
