@@ -989,7 +989,13 @@
           lastAttemptAt: typeof entry.lastAttemptAt === "string" ? entry.lastAttemptAt : "",
           nextRetryAt: typeof entry.nextRetryAt === "string" ? entry.nextRetryAt : "",
           lastError: typeof entry.lastError === "string" ? entry.lastError : "",
+          deliveredAt: typeof entry.deliveredAt === "string" ? entry.deliveredAt : "",
         };
+      }
+
+      async function persistQueuedOutboundProgress(conversationId, localDeviceId, remoteDeviceId, nextSession) {
+        await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, nextSession);
+        return nextSession;
       }
 
       function shouldAttemptQueueDelivery(entry, now) {
@@ -1141,7 +1147,7 @@
 
             nextQueue[index] = deliveredEntry;
             delivered += 1;
-            workingSession = {
+            const nextSession = {
               ...workingSession,
               ratchet: {
                 ...(workingSession.ratchet || {}),
@@ -1152,7 +1158,7 @@
               },
               outboundQueue: nextQueue.filter(Boolean),
             };
-            await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, workingSession);
+            workingSession = await persistQueuedOutboundProgress(conversationId, localDeviceId, remoteDeviceId, nextSession);
           } catch (error) {
             const message = error instanceof Error ? error.message : "Unable to flush queued encrypted message.";
             const retryDelay = QUEUE_RETRY_BASE_DELAY_MS * Math.pow(2, Math.min(attemptCount - 1, 5));
@@ -1167,11 +1173,11 @@
             };
 
             nextQueue[index] = failedEntry;
-            workingSession = {
+            const nextSession = {
               ...workingSession,
               outboundQueue: nextQueue.filter(Boolean),
             };
-            await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, workingSession);
+            workingSession = await persistQueuedOutboundProgress(conversationId, localDeviceId, remoteDeviceId, nextSession);
 
             if (exhausted) {
               failed += 1;
@@ -1198,7 +1204,9 @@
           ...workingSession,
           outboundQueue: nextQueue.filter(Boolean),
         };
-        return { delivered, failed, pending, session: workingSession };
+        const persistedSession =
+          (await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId)) || workingSession;
+        return { delivered, failed, pending, session: persistedSession };
       }
 
       function getOutboundQueueBadgeCounts(session) {

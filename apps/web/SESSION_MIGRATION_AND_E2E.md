@@ -27,3 +27,17 @@ Existing users do **not** need to wipe local keys.
 - Legacy handshake event polling remains only as a compatibility/recovery path while prekey rollout metrics mature.
 - Inbound polling remains periodic and only for retrieval/handshake completion.
 - Stuck queue entries move to failed after bounded retries and can be reset without clearing local keys.
+
+## Regression script: enqueue 5 quickly, fail in middle, retry without counter/key drift
+
+1. Open sender/recipient sessions and establish a working encrypted session once (send one message successfully).
+2. In sender DevTools, monkeypatch `window.fetch` so the **3rd** `/conversations/:id/messages` POST fails once with HTTP `503`, then restores normal behavior for later attempts.
+3. Send 5 messages quickly from sender (`m1`..`m5`).
+4. Confirm sender queue badges show:
+   - `Queued (>=1)` after the injected failure.
+   - `Delivered to server` incrementing for already persisted deliveries.
+5. Reload sender tab.
+6. Confirm previously delivered entries remain delivered (no duplicate delivery/replay for `m1`/`m2`), and failed entry shows retry metadata (`retryCount`, `lastAttemptAt`, `lastError`, `nextRetryAt`) in IndexedDB session record.
+7. Wait for backoff or click retry trigger (send another message / sync action that flushes queue).
+8. Verify remaining queue drains in order, with no stale-session/counter drift errors and without resetting session keys.
+9. Validate recipient receives each message exactly once.
