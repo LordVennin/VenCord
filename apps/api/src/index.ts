@@ -501,6 +501,24 @@ type DevicePrekeyUploadBody = {
   oneTimePrekeys?: unknown;
 };
 
+function validatePrekeyClaimId(rawClaimId: string | null): string {
+  const claimId = rawClaimId?.trim() ?? "";
+
+  if (!claimId) {
+    throw new BadRequestError("claimId query param is required");
+  }
+
+  if (claimId.length > 128) {
+    throw new BadRequestError("claimId must be 128 characters or fewer");
+  }
+
+  if (!/^[a-zA-Z0-9._:-]+$/.test(claimId)) {
+    throw new BadRequestError("claimId contains invalid characters");
+  }
+
+  return claimId;
+}
+
 function validateDevicePrekeyUploadPayload(body: unknown): {
   signedPrekey: { keyId: number; publicKey: string; signature: string };
   oneTimePrekeys: Array<{ keyId: number; publicKey: string }>;
@@ -522,6 +540,14 @@ function validateDevicePrekeyUploadPayload(body: unknown): {
       publicKey: assertString(candidate.publicKey, `oneTimePrekeys[${index}].publicKey`),
     };
   });
+
+  const keyIds = new Set<number>();
+  for (const prekey of oneTimePrekeys) {
+    if (keyIds.has(prekey.keyId)) {
+      throw new BadRequestError("oneTimePrekeys contains duplicate keyId values");
+    }
+    keyIds.add(prekey.keyId);
+  }
 
   return {
     signedPrekey: {
@@ -716,28 +742,49 @@ function claimOneTimePrekey(params: {
   recipientUserId: string;
   recipientDeviceId: string;
   claimId: string;
+  requesterUserId: string;
   requesterDeviceId: string;
 }): { keyId: number; publicKey: string; status: string } | null {
-  const existing = db.prepare(
-    `
-      SELECT key_id as keyId, public_key as publicKey, status
-      FROM device_one_time_prekeys
-      WHERE device_id = ?
-        AND user_id = ?
-        AND reservation_id = ?
-      LIMIT 1
-    `,
-  ).get(params.recipientDeviceId, params.recipientUserId, params.claimId) as
-    | { keyId: number; publicKey: string; status: string }
-    | undefined;
-
-  if (existing) {
-    return existing;
-  }
-
   db.exec("BEGIN IMMEDIATE TRANSACTION;");
 
   try {
+    const existingClaim = db.prepare(
+      `
+        SELECT claim_id as claimId, recipient_device_id as recipientDeviceId, one_time_prekey_id as oneTimePrekeyId
+        FROM prekey_claims
+        WHERE requester_device_id = ?
+          AND claim_id = ?
+        LIMIT 1
+      `,
+    ).get(params.requesterDeviceId, params.claimId) as
+      | { claimId: string; recipientDeviceId: string; oneTimePrekeyId: string | null }
+      | undefined;
+
+    if (existingClaim) {
+      if (existingClaim.recipientDeviceId !== params.recipientDeviceId) {
+        throw new BadRequestError("claimId already used for another recipient device");
+      }
+
+      if (!existingClaim.oneTimePrekeyId) {
+        db.exec("COMMIT;");
+        return null;
+      }
+
+      const existingPrekey = db.prepare(
+        `
+          SELECT key_id as keyId, public_key as publicKey, status
+          FROM device_one_time_prekeys
+          WHERE id = ?
+          LIMIT 1
+        `,
+      ).get(existingClaim.oneTimePrekeyId) as { keyId: number; publicKey: string; status: string } | undefined;
+
+      db.exec("COMMIT;");
+      return existingPrekey ?? null;
+    }
+
+    const now = new Date().toISOString();
+
     const candidate = db.prepare(
       `
         SELECT id, key_id as keyId, public_key as publicKey
@@ -753,11 +800,34 @@ function claimOneTimePrekey(params: {
       | undefined;
 
     if (!candidate) {
+      db.prepare(
+        `
+          INSERT INTO prekey_claims (
+            id,
+            claim_id,
+            requester_user_id,
+            requester_device_id,
+            recipient_user_id,
+            recipient_device_id,
+            one_time_prekey_id,
+            created_at,
+            consumed_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL)
+        `,
+      ).run(
+        randomUUID(),
+        params.claimId,
+        params.requesterUserId,
+        params.requesterDeviceId,
+        params.recipientUserId,
+        params.recipientDeviceId,
+        now,
+      );
+
       db.exec("COMMIT;");
       return null;
     }
-
-    const now = new Date().toISOString();
 
     db.prepare(
       `
@@ -765,11 +835,39 @@ function claimOneTimePrekey(params: {
         SET status = 'used',
             reservation_id = ?,
             reserved_for_device_id = ?,
+            claimed_by_user_id = ?,
             reserved_at = ?,
             used_at = ?
         WHERE id = ?
       `,
-    ).run(params.claimId, params.requesterDeviceId, now, now, candidate.id);
+    ).run(params.claimId, params.requesterDeviceId, params.requesterUserId, now, now, candidate.id);
+
+    db.prepare(
+      `
+        INSERT INTO prekey_claims (
+          id,
+          claim_id,
+          requester_user_id,
+          requester_device_id,
+          recipient_user_id,
+          recipient_device_id,
+          one_time_prekey_id,
+          created_at,
+          consumed_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+    ).run(
+      randomUUID(),
+      params.claimId,
+      params.requesterUserId,
+      params.requesterDeviceId,
+      params.recipientUserId,
+      params.recipientDeviceId,
+      candidate.id,
+      now,
+      now,
+    );
 
     db.exec("COMMIT;");
 
@@ -897,6 +995,7 @@ const server = createServer(async (req, res) => {
           username: user.username,
           displayName: user.displayName,
         },
+        meta: buildResponseMeta(),
       };
 
       res.writeHead(200, {
@@ -1011,6 +1110,7 @@ const server = createServer(async (req, res) => {
       id: user.id,
       username: user.username,
       displayName: user.displayName,
+      meta: buildResponseMeta(),
     });
     return;
   }
@@ -1320,11 +1420,17 @@ const server = createServer(async (req, res) => {
         return;
       }
 
-      const claimId = requestUrl.searchParams.get("claimId")?.trim();
+      let claimId: string;
 
-      if (!claimId) {
-        sendValidationError(res, [{ field: "claimId", message: "claimId query param is required" }]);
-        return;
+      try {
+        claimId = validatePrekeyClaimId(requestUrl.searchParams.get("claimId"));
+      } catch (error) {
+        if (error instanceof BadRequestError) {
+          sendValidationError(res, [{ field: "claimId", message: error.message }]);
+          return;
+        }
+
+        throw error;
       }
 
       const deviceContext = resolveDeviceContext(req, session.userId, installationId);
@@ -1365,7 +1471,7 @@ const server = createServer(async (req, res) => {
 
       const signedPrekey = db.prepare(
         `
-          SELECT key_id as keyId, public_key as publicKey, signature, created_at as createdAt, status
+          SELECT id, key_id as keyId, public_key as publicKey, signature, created_at as createdAt, status
           FROM device_signed_prekeys
           WHERE device_id = ?
             AND user_id = ?
@@ -1373,15 +1479,38 @@ const server = createServer(async (req, res) => {
           LIMIT 1
         `,
       ).get(recipientDevice.id, recipientUser.id) as
-        | { keyId: number; publicKey: string; signature: string; createdAt: string; status: string }
+        | { id: string; keyId: number; publicKey: string; signature: string; createdAt: string; status: string }
         | undefined;
 
-      const oneTimePrekey = claimOneTimePrekey({
-        recipientUserId: recipientUser.id,
-        recipientDeviceId: recipientDevice.id,
-        claimId,
-        requesterDeviceId: deviceContext.deviceId,
-      });
+      if (signedPrekey) {
+        db.prepare(
+          `
+            UPDATE device_signed_prekeys
+            SET served_count = served_count + 1,
+                last_served_at = ?
+            WHERE id = ?
+          `,
+        ).run(new Date().toISOString(), signedPrekey.id);
+      }
+
+      let oneTimePrekey: { keyId: number; publicKey: string; status: string } | null;
+
+      try {
+        oneTimePrekey = claimOneTimePrekey({
+          recipientUserId: recipientUser.id,
+          recipientDeviceId: recipientDevice.id,
+          claimId,
+          requesterUserId: session.userId,
+          requesterDeviceId: deviceContext.deviceId,
+        });
+      } catch (error) {
+        if (error instanceof BadRequestError) {
+          sendValidationError(res, [{ field: "claimId", message: error.message }]);
+          return;
+        }
+
+        throw error;
+      }
 
       sendJson(res, 200, {
         username: recipientUser.username,

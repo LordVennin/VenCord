@@ -85,6 +85,12 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
   assert.equal(successBody.tokenType, "Bearer");
   assert.equal(typeof successBody.accessToken, "string");
   assert.equal(typeof successBody.expiresIn, "number");
+  assert.deepEqual(successBody.meta, {
+    capabilities: {
+      prekeysEnabled: false,
+      prekeys: false,
+    },
+  });
   assert.deepEqual(successBody.user, {
     id: (successBody.user as Record<string, string>).id,
     username: "login_user",
@@ -98,10 +104,15 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
   });
 
   assert.equal(meResponse.status, 200);
-  assert.deepEqual(await meResponse.json(), {
-    id: (successBody.user as Record<string, string>).id,
-    username: "login_user",
-    displayName: "Login User",
+  const meBody = (await meResponse.json()) as Record<string, unknown>;
+  assert.equal(meBody.id, (successBody.user as Record<string, string>).id);
+  assert.equal(meBody.username, "login_user");
+  assert.equal(meBody.displayName, "Login User");
+  assert.deepEqual(meBody.meta, {
+    capabilities: {
+      prekeysEnabled: false,
+      prekeys: false,
+    },
   });
 
   const authMeResponse = await fetch(`${API_BASE}/auth/me`, {
@@ -111,10 +122,15 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
   });
 
   assert.equal(authMeResponse.status, 200);
-  assert.deepEqual(await authMeResponse.json(), {
-    id: (successBody.user as Record<string, string>).id,
-    username: "login_user",
-    displayName: "Login User",
+  const authMeBody = (await authMeResponse.json()) as Record<string, unknown>;
+  assert.equal(authMeBody.id, (successBody.user as Record<string, string>).id);
+  assert.equal(authMeBody.username, "login_user");
+  assert.equal(authMeBody.displayName, "Login User");
+  assert.deepEqual(authMeBody.meta, {
+    capabilities: {
+      prekeysEnabled: false,
+      prekeys: false,
+    },
   });
 
   const cookieMeResponse = await fetch(`${API_BASE}/auth/me`, {
@@ -124,10 +140,15 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
   });
 
   assert.equal(cookieMeResponse.status, 200);
-  assert.deepEqual(await cookieMeResponse.json(), {
-    id: (successBody.user as Record<string, string>).id,
-    username: "login_user",
-    displayName: "Login User",
+  const cookieMeBody = (await cookieMeResponse.json()) as Record<string, unknown>;
+  assert.equal(cookieMeBody.id, (successBody.user as Record<string, string>).id);
+  assert.equal(cookieMeBody.username, "login_user");
+  assert.equal(cookieMeBody.displayName, "Login User");
+  assert.deepEqual(cookieMeBody.meta, {
+    capabilities: {
+      prekeysEnabled: false,
+      prekeys: false,
+    },
   });
 
   const wrongPasswordResponse = await fetch(`${API_BASE}/auth/login`, {

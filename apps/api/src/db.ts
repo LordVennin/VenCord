@@ -81,6 +81,21 @@ function migrateDevicesUniqueConstraint(db: DatabaseSync): void {
   }
 }
 
+function ensureColumnExists(db: DatabaseSync, tableName: string, columnName: string, ddl: string): void {
+  const columns = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+  const hasColumn = columns.some((column) => column.name === columnName);
+
+  if (!hasColumn) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${ddl};`);
+  }
+}
+
+function ensurePrekeyMetadataColumns(db: DatabaseSync): void {
+  ensureColumnExists(db, "device_signed_prekeys", "last_served_at", "last_served_at TEXT");
+  ensureColumnExists(db, "device_signed_prekeys", "served_count", "served_count INTEGER NOT NULL DEFAULT 0");
+  ensureColumnExists(db, "device_one_time_prekeys", "claimed_by_user_id", "claimed_by_user_id TEXT");
+}
+
 export function createDatabase(configuredPath?: string): DatabaseSync {
   const dbPath = resolveDatabasePath(configuredPath);
   mkdirSync(dirname(dbPath), { recursive: true });
@@ -238,6 +253,8 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
       created_at TEXT NOT NULL,
       rotated_at TEXT,
       used_at TEXT,
+      last_served_at TEXT,
+      served_count INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL,
       FOREIGN KEY (device_id) REFERENCES devices (id),
       FOREIGN KEY (user_id) REFERENCES users (id)
@@ -268,10 +285,41 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
       status TEXT NOT NULL,
       reservation_id TEXT,
       reserved_for_device_id TEXT,
+      claimed_by_user_id TEXT,
       FOREIGN KEY (device_id) REFERENCES devices (id),
       FOREIGN KEY (user_id) REFERENCES users (id),
-      FOREIGN KEY (reserved_for_device_id) REFERENCES devices (id)
+      FOREIGN KEY (reserved_for_device_id) REFERENCES devices (id),
+      FOREIGN KEY (claimed_by_user_id) REFERENCES users (id)
     );
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS prekey_claims (
+      id TEXT PRIMARY KEY,
+      claim_id TEXT NOT NULL,
+      requester_user_id TEXT NOT NULL,
+      requester_device_id TEXT NOT NULL,
+      recipient_user_id TEXT NOT NULL,
+      recipient_device_id TEXT NOT NULL,
+      one_time_prekey_id TEXT,
+      created_at TEXT NOT NULL,
+      consumed_at TEXT,
+      FOREIGN KEY (requester_user_id) REFERENCES users (id),
+      FOREIGN KEY (requester_device_id) REFERENCES devices (id),
+      FOREIGN KEY (recipient_user_id) REFERENCES users (id),
+      FOREIGN KEY (recipient_device_id) REFERENCES devices (id),
+      FOREIGN KEY (one_time_prekey_id) REFERENCES device_one_time_prekeys (id)
+    );
+  `);
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_prekey_claims_requester_claim
+    ON prekey_claims(requester_device_id, claim_id);
+  `);
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_prekey_claims_recipient_created
+    ON prekey_claims(recipient_device_id, created_at DESC);
   `);
 
   db.exec(`
@@ -308,6 +356,7 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
 
   ensureDevicesInstallationId(db);
   migrateDevicesUniqueConstraint(db);
+  ensurePrekeyMetadataColumns(db);
 
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_user_installation_active
