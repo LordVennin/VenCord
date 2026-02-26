@@ -3454,7 +3454,6 @@
           const normalizedRecord = normalizeConversationRecord(record);
 
           if (normalizedRecord) {
-            const existingConversation = conversationList.find((entry) => entry?.conversationId === normalizedRecord.conversationId) || null;
             setPendingConversationTargets((current) => {
               const byId = new Map(
                 current
@@ -3462,11 +3461,7 @@
                   .map((item) => [item.conversationId, item])
               );
 
-              if (existingConversation) {
-                byId.delete(normalizedRecord.conversationId);
-              } else {
-                byId.set(normalizedRecord.conversationId, normalizedRecord);
-              }
+              byId.set(normalizedRecord.conversationId, normalizedRecord);
 
               return Array.from(byId.values());
             });
@@ -3512,16 +3507,6 @@
             setRecipientError(error instanceof Error ? error.message : "Unable to load recipient devices.");
           }
         }
-
-        React.useEffect(() => {
-          if (!selectedConversationEntry?.conversationId) {
-            return;
-          }
-
-          setPendingConversationTargets((current) =>
-            current.filter((entry) => entry?.conversationId !== selectedConversationEntry.conversationId)
-          );
-        }, [selectedConversationEntry?.conversationId]);
 
         React.useEffect(() => {
           loadRecipientDevices();
