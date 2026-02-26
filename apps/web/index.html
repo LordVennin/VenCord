@@ -3038,7 +3038,7 @@
         const [isSearchingRecipients, setIsSearchingRecipients] = useState(false);
         const [conversationList, setConversationList] = useState([]);
         const [selectedConversationId, setSelectedConversationId] = useState("");
-        const [pendingConversationTargets, setPendingConversationTargets] = useState([]);
+        const [pendingConversationTargets, setPendingConversationTargets] = useState(() => new Map());
         const [recipientDevices, setRecipientDevices] = useState([]);
         const [recipientError, setRecipientError] = useState("");
         const [selectedRecipientDeviceId, setSelectedRecipientDeviceId] = useState("");
@@ -3235,8 +3235,7 @@
         const canShowPrivateKeyDebug = true;
         const localUsername = user && typeof user.username === "string" ? user.username.trim().toLowerCase() : "";
         const selectedConversationEntry = conversationList.find((entry) => entry && entry.conversationId === selectedConversationId) || null;
-        const selectedPendingConversation =
-          pendingConversationTargets.find((entry) => entry && entry.conversationId === selectedConversationId) || null;
+        const selectedPendingConversation = pendingConversationTargets.get(selectedConversationId) || null;
         const activeConversation = selectedConversationEntry || selectedPendingConversation;
         const sidebarConversations = (() => {
           const byId = new Map(
@@ -3245,9 +3244,11 @@
               .map((entry) => [entry.conversationId, entry])
           );
 
-          pendingConversationTargets
-            .filter((entry) => entry && typeof entry.conversationId === "string")
-            .forEach((entry) => byId.set(entry.conversationId, entry));
+          pendingConversationTargets.forEach((entry, id) => {
+            if (entry && typeof id === "string") {
+              byId.set(id, entry);
+            }
+          });
 
           return Array.from(byId.values()).sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
         })();
@@ -3363,11 +3364,14 @@
                 .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
 
               setConversationList(normalized);
-              setPendingConversationTargets((current) =>
-                current.filter((entry) => !normalized.some((summary) => summary.conversationId === entry.conversationId))
-              );
+              const normalizedIds = new Set(normalized.map((entry) => entry.conversationId));
+              setPendingConversationTargets((current) => {
+                const next = new Map(current);
+                normalizedIds.forEach((id) => next.delete(id));
+                return next;
+              });
               setSelectedConversationId((current) => {
-                if (current && normalized.some((entry) => entry.conversationId === current)) {
+                if (current && normalizedIds.has(current)) {
                   return current;
                 }
 
@@ -3398,7 +3402,7 @@
           if (!localUsername) {
             setConversationList([]);
             setSelectedConversationId("");
-            setPendingConversationTargets([]);
+            setPendingConversationTargets(new Map());
             return;
           }
 
@@ -3470,15 +3474,9 @@
 
           if (normalizedRecord) {
             setPendingConversationTargets((current) => {
-              const byId = new Map(
-                current
-                  .filter((item) => item && typeof item.conversationId === "string")
-                  .map((item) => [item.conversationId, item])
-              );
-
-              byId.set(normalizedRecord.conversationId, normalizedRecord);
-
-              return Array.from(byId.values());
+              const next = new Map(current);
+              next.set(normalizedRecord.conversationId, normalizedRecord);
+              return next;
             });
           }
 
