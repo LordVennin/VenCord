@@ -444,7 +444,7 @@
       const HANDSHAKE_SESSION_STORE_NAME = "sessions";
       const QUEUE_MAX_DELIVERY_RETRIES = 4;
       const QUEUE_RETRY_BASE_DELAY_MS = 1500;
-      const QUEUE_STOP_FLUSH_ON_ERROR = true;
+      const QUEUE_STOP_FLUSH_ON_ERROR = false;
       const LEGACY_SESSION_MIGRATION_NOTICE_KEY = "handoff_migration_note_v2_shown";
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
@@ -1015,6 +1015,15 @@
         return nextRetryAt <= now;
       }
 
+      function computeQueueRetryDelayMs(attemptCount) {
+        const boundedAttempt = Math.max(1, Number.isFinite(attemptCount) ? attemptCount : 1);
+        return QUEUE_RETRY_BASE_DELAY_MS * Math.pow(2, Math.min(boundedAttempt - 1, 5));
+      }
+
+      function computeNextQueueRetryAt(attemptCount, now = Date.now()) {
+        return new Date(now + computeQueueRetryDelayMs(attemptCount)).toISOString();
+      }
+
       async function reconcileOutboundQueue(conversationId, localDeviceId, remoteDeviceId, options = {}) {
         const session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
@@ -1161,14 +1170,13 @@
             workingSession = await persistQueuedOutboundProgress(conversationId, localDeviceId, remoteDeviceId, nextSession);
           } catch (error) {
             const message = error instanceof Error ? error.message : "Unable to flush queued encrypted message.";
-            const retryDelay = QUEUE_RETRY_BASE_DELAY_MS * Math.pow(2, Math.min(attemptCount - 1, 5));
             const exhausted = attemptCount >= QUEUE_MAX_DELIVERY_RETRIES;
             const failedEntry = {
               ...normalized,
               state: exhausted ? "failed" : "queued",
               retryCount: attemptCount,
               lastAttemptAt: attemptIso,
-              nextRetryAt: exhausted ? "" : new Date(Date.now() + retryDelay).toISOString(),
+              nextRetryAt: exhausted ? "" : computeNextQueueRetryAt(attemptCount),
               lastError: message,
             };
 
@@ -1206,7 +1214,14 @@
         };
         const persistedSession =
           (await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId)) || workingSession;
-        return { delivered, failed, pending, session: persistedSession };
+        const persistedCounts = getOutboundQueueBadgeCounts(persistedSession);
+        return {
+          delivered,
+          failed: persistedCounts.failed,
+          pending: persistedCounts.queued,
+          session: persistedSession,
+          badgeCounts: persistedCounts,
+        };
       }
 
       function getOutboundQueueBadgeCounts(session) {
