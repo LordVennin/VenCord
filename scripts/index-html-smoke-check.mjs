@@ -154,11 +154,19 @@ async function runSmokeCheck() {
       await sidebarA.waitFor();
       await sidebarB.waitFor();
 
+      const sidebarItems = page.locator('.conversation-list-item');
+      if ((await sidebarItems.count()) < 2) {
+        throw new Error('[smoke:/app] expected at least two pending conversations in sidebar before sending messages');
+      }
+
       await sidebarA.click();
       await page.waitForSelector(`.conversation-list-item.active:has-text("@${userA.username}")`);
       await sidebarB.click();
       await page.waitForSelector(`.conversation-list-item.active:has-text("@${userB.username}")`);
+      await sidebarA.click();
+      await page.waitForSelector(`.conversation-list-item.active:has-text("@${userA.username}")`);
       await sidebarA.waitFor();
+      await sidebarB.waitFor();
 
       const lexicalDeclarationError = consoleErrors.find((entry) =>
         entry.message.toLowerCase().includes(forbiddenConsoleFragment)
