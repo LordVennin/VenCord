@@ -2541,6 +2541,13 @@
           return [];
         }
 
+        const publicKeyFormatValue =
+          typeof algorithm.format === "string" && algorithm.format.trim()
+            ? algorithm.format
+            : typeof algorithm.publicKeyFormat === "string" && algorithm.publicKeyFormat.trim()
+            ? algorithm.publicKeyFormat
+            : "Unknown";
+
         const hashValue =
           typeof algorithm.hash === "string"
             ? algorithm.hash
@@ -2552,7 +2559,7 @@
           { label: "Algorithm", value: typeof algorithm.name === "string" ? algorithm.name : "Unknown", isMonospace: false },
           { label: "Hash", value: hashValue, isMonospace: false },
           { label: "Modulus", value: typeof algorithm.modulusLength === "number" ? `${algorithm.modulusLength} bits` : "Unknown", isMonospace: false },
-          { label: "Format", value: typeof algorithm.format === "string" ? algorithm.format : "Unknown", isMonospace: true },
+          { label: "Public key format", value: publicKeyFormatValue, isMonospace: true },
         ];
       }
 

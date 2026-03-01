@@ -140,6 +140,14 @@ async function runSmokeCheck() {
 
       await ensureOnAppHome(page);
 
+      await page.waitForSelector('.algorithm-chip:has-text("Public key format: spki/base64")');
+      const hasExpectedPublicKeyFormatChip =
+        (await page.locator('.algorithm-chip:has-text("Public key format: spki/base64")').count()) > 0;
+
+      if (!hasExpectedPublicKeyFormatChip) {
+        throw new Error('[smoke:/app] expected "Public key format: spki/base64" algorithm chip when key material is present');
+      }
+
       const searchInput = page.getByLabel("Search users");
       await searchInput.fill(userA.username);
       await page.waitForSelector(`.search-result-item:has-text("@${userA.username}")`);
