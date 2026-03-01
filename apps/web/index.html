@@ -451,6 +451,8 @@
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
       const PREKEY_SESSION_FEATURE_FLAG = parseBooleanRuntimeFlag(RUNTIME_ENV.enablePrekeySessions, false);
+      const CANONICAL_PREKEY_ALGORITHM = "x25519";
+      const X25519_WEBCRYPTO_NAME = "X25519";
 
       function hasSeenLegacySessionMigrationNotice() {
         try {
@@ -1320,6 +1322,56 @@
         );
       }
 
+      function normalizePrekeyAlgorithm(value) {
+        return typeof value === "string" ? value.trim().toLowerCase() : "";
+      }
+
+      function assertCanonicalPrekeyAlgorithm(algorithm, fieldLabel = "prekey algorithm") {
+        const normalized = normalizePrekeyAlgorithm(algorithm);
+
+        if (normalized !== CANONICAL_PREKEY_ALGORITHM) {
+          throw new Error(`Unsupported ${fieldLabel}: expected ${CANONICAL_PREKEY_ALGORITHM}.`);
+        }
+
+        return normalized;
+      }
+
+      async function derivePrekeySharedSecret(localAgreementPrivateKey, recipientSignedPrekeyRaw, prekeyAlgorithm) {
+        assertCanonicalPrekeyAlgorithm(prekeyAlgorithm, "recipient signed prekey algorithm");
+
+        try {
+          const remoteSignedPrekey = await crypto.subtle.importKey(
+            "raw",
+            recipientSignedPrekeyRaw,
+            { name: X25519_WEBCRYPTO_NAME },
+            false,
+            []
+          );
+
+          return crypto.subtle.deriveBits({ name: X25519_WEBCRYPTO_NAME, public: remoteSignedPrekey }, localAgreementPrivateKey, 256);
+        } catch (error) {
+          throw new Error(
+            `${CANONICAL_PREKEY_ALGORITHM} prekey derivation is unavailable in this browser runtime. Enable a browser with WebCrypto ${X25519_WEBCRYPTO_NAME} support or disable prekey bootstrap for this client.`
+          );
+        }
+      }
+
+      async function generatePrekeyEphemeralAgreementKeyPair(prekeyAlgorithm) {
+        assertCanonicalPrekeyAlgorithm(prekeyAlgorithm);
+
+        try {
+          return crypto.subtle.generateKey(
+            { name: X25519_WEBCRYPTO_NAME },
+            true,
+            ["deriveBits"]
+          );
+        } catch (error) {
+          throw new Error(
+            `${CANONICAL_PREKEY_ALGORITHM} prekey agreement key generation is unavailable in this browser runtime. Enable WebCrypto ${X25519_WEBCRYPTO_NAME} support or disable prekey bootstrap for this client.`
+          );
+        }
+      }
+
       function encodeHandshakePayloadForSignature(payload) {
         const encoded = JSON.stringify(payload);
         return new TextEncoder().encode(encoded);
@@ -1733,21 +1785,20 @@
           throw new Error("Recipient prekey bundle is incomplete.");
         }
 
+        const prekeyAlgorithm = assertCanonicalPrekeyAlgorithm(bundle?.signedPrekey?.algorithm, "recipient signed prekey algorithm");
+
+        if (bundle?.oneTimePrekey?.algorithm) {
+          assertCanonicalPrekeyAlgorithm(bundle.oneTimePrekey.algorithm, "recipient one-time prekey algorithm");
+        }
+
         const localDeviceRecord = await readStoredDeviceKeyRecord(localDeviceId);
 
         if (!localDeviceRecord) {
           throw new Error("Missing local long-term device key material.");
         }
 
-        const localAgreement = await generateHandshakeAgreementKeyPair();
-        const remoteSignedPrekey = await crypto.subtle.importKey(
-          "raw",
-          fromBase64(bundle.signedPrekey.publicKey),
-          { name: "ECDH", namedCurve: "P-256" },
-          false,
-          []
-        );
-        const sharedSecret = await crypto.subtle.deriveBits({ name: "ECDH", public: remoteSignedPrekey }, localAgreement.privateKey, 256);
+        const localAgreement = await generatePrekeyEphemeralAgreementKeyPair(prekeyAlgorithm);
+        const sharedSecret = await derivePrekeySharedSecret(localAgreement.privateKey, fromBase64(bundle.signedPrekey.publicKey), prekeyAlgorithm);
         const localAgreementPublicRaw = await crypto.subtle.exportKey("raw", localAgreement.publicKey);
         const bootstrapSalt = await crypto.subtle.digest(
           "SHA-256",
@@ -1757,7 +1808,7 @@
 
         return {
           stage: "established",
-          handshakeId: `prekey:${bundle.recipientDeviceId}:${bundle.signedPrekey.keyId}`,
+          handshakeId: `prekey:${prekeyAlgorithm}:${bundle.recipientDeviceId}:${bundle.signedPrekey.keyId}`,
           identity: {
             fingerprint: typeof bundle.signedPrekey.signature === "string" ? bundle.signedPrekey.signature : "prekey",
             publicJwk: null,
@@ -1771,6 +1822,7 @@
           },
           prekeyRecord: {
             mode: "bundle",
+            algorithm: prekeyAlgorithm,
             recipientDeviceId: bundle.recipientDeviceId,
             signedPrekeyKeyId: bundle.signedPrekey.keyId,
             oneTimePrekeyKeyId: Number.isSafeInteger(bundle?.oneTimePrekey?.keyId) ? bundle.oneTimePrekey.keyId : null,
@@ -3640,7 +3692,7 @@
 
           if (PREKEY_SESSION_FEATURE_FLAG && recipientUsername && messageId) {
             attemptedPrekeyBootstrap = true;
-            onStatus?.("Attempting prekey bootstrap for selected recipient device...");
+            onStatus?.(`Attempting ${CANONICAL_PREKEY_ALGORITHM} prekey bootstrap for selected recipient device...`);
 
             try {
               const claimedBundle = await fetchSelectedRecipientPrekeyBundle(recipientUsername, installationId, localDeviceId, remoteDeviceId, messageId);
@@ -3664,7 +3716,7 @@
               }
             } catch {
               // Fall through to legacy handshake path while prekey sessions are feature-flagged.
-              onStatus?.("Prekey bootstrap unavailable. Falling back to handshake...");
+              onStatus?.(`Prekey bootstrap unavailable (${CANONICAL_PREKEY_ALGORITHM} required). Falling back to handshake...`);
             }
           }
 

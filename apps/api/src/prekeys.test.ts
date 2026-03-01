@@ -167,8 +167,9 @@ test("one-time prekey claim is atomic and idempotent", async (t) => {
     headers: { Authorization: `Bearer ${sender.token}`, "x-device-id": sender.deviceId },
   });
   assert.equal(first.status, 200);
-  const firstBody = (await first.json()) as { oneTimePrekey: { keyId: number } | null };
+  const firstBody = (await first.json()) as { oneTimePrekey: { keyId: number; algorithm: string } | null };
   assert.equal(firstBody.oneTimePrekey?.keyId, 301);
+  assert.equal(firstBody.oneTimePrekey?.algorithm, "x25519");
 
   const retry = await fetch(`${API_BASE}/users/recipient/prekey-bundle?installationId=${sender.installationId}&claimId=claim-1`, {
     headers: { Authorization: `Bearer ${sender.token}`, "x-device-id": sender.deviceId },
@@ -257,17 +258,19 @@ test("prekey bundle returns expected shape and empty-pool fallback", async (t) =
   const body = (await bundle.json()) as {
     recipientDeviceId: string;
     identityKey: unknown;
-    signedPrekey: { keyId: number; publicKey: string; signature: string; status: string } | null;
-    oneTimePrekey: { keyId: number; publicKey: string; status: string } | null;
-    meta: { capabilities: { prekeysEnabled: boolean; prekeys: boolean } };
+    signedPrekey: { keyId: number; algorithm: string; publicKey: string; signature: string; status: string } | null;
+    oneTimePrekey: { keyId: number; algorithm: string; publicKey: string; status: string } | null;
+    meta: { capabilities: { prekeysEnabled: boolean; prekeys: boolean; prekeyAlgorithm: string } };
   };
 
   assert.equal(body.recipientDeviceId, bob.deviceId);
   assert.equal(body.signedPrekey?.keyId, 5);
   assert.equal(body.signedPrekey?.status, "current");
+  assert.equal(body.signedPrekey?.algorithm, "x25519");
   assert.equal(body.oneTimePrekey, null);
   assert.equal(body.meta.capabilities.prekeysEnabled, true);
   assert.equal(body.meta.capabilities.prekeys, true);
+  assert.equal(body.meta.capabilities.prekeyAlgorithm, "x25519");
 });
 
 
@@ -410,6 +413,8 @@ test("prekey upload enforces strict algorithm and required fields", async (t) =>
     }),
   });
   assert.equal(invalidAlgorithm.status, 400);
+  const invalidAlgorithmBody = (await invalidAlgorithm.json()) as { errors?: Array<{ message?: string }> };
+  assert.match(invalidAlgorithmBody.errors?.[0]?.message ?? "", /signedPrekey\.algorithm must be "x25519"/);
 
   const missingAlgorithm = await fetch(`${API_BASE}/devices/${deviceId}/prekeys?installationId=strict-install`, {
     method: "POST",

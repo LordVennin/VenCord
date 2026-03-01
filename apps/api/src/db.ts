@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const DEFAULT_DB_PATH = "./data/api.sqlite";
+const CANONICAL_PREKEY_ALGORITHM = "x25519";
 
 export function resolveDatabasePath(configuredPath = process.env.DATABASE_PATH ?? DEFAULT_DB_PATH): string {
   return resolve(configuredPath);
@@ -91,10 +92,10 @@ function ensureColumnExists(db: DatabaseSync, tableName: string, columnName: str
 }
 
 function ensurePrekeyMetadataColumns(db: DatabaseSync): void {
-  ensureColumnExists(db, "device_signed_prekeys", "algorithm", "algorithm TEXT NOT NULL DEFAULT 'x25519'");
+  ensureColumnExists(db, "device_signed_prekeys", "algorithm", `algorithm TEXT NOT NULL DEFAULT '${CANONICAL_PREKEY_ALGORITHM}'`);
   ensureColumnExists(db, "device_signed_prekeys", "last_served_at", "last_served_at TEXT");
   ensureColumnExists(db, "device_signed_prekeys", "served_count", "served_count INTEGER NOT NULL DEFAULT 0");
-  ensureColumnExists(db, "device_one_time_prekeys", "algorithm", "algorithm TEXT NOT NULL DEFAULT 'x25519'");
+  ensureColumnExists(db, "device_one_time_prekeys", "algorithm", `algorithm TEXT NOT NULL DEFAULT '${CANONICAL_PREKEY_ALGORITHM}'`);
   ensureColumnExists(db, "device_one_time_prekeys", "claimed_by_user_id", "claimed_by_user_id TEXT");
 }
 
