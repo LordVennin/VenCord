@@ -444,6 +444,8 @@
       const HANDSHAKE_SESSION_STORE_NAME = "sessions";
       const QUEUE_MAX_DELIVERY_RETRIES = 4;
       const QUEUE_RETRY_BASE_DELAY_MS = 1500;
+      const QUEUE_MAX_ATTEMPTS_PER_FLUSH = 12;
+      const QUEUE_FAILURE_BACKOFF_CAP_MS = 2500;
       const QUEUE_STOP_FLUSH_ON_ERROR = false;
       const LEGACY_SESSION_MIGRATION_NOTICE_KEY = "handoff_migration_note_v2_shown";
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
@@ -1020,6 +1022,17 @@
         return new Date(now + computeQueueRetryDelayMs(attemptCount)).toISOString();
       }
 
+      function waitForQueueBackoff(delayMs) {
+        const boundedDelay = Math.max(0, Math.min(Number.isFinite(delayMs) ? delayMs : 0, QUEUE_FAILURE_BACKOFF_CAP_MS));
+        if (!boundedDelay) {
+          return Promise.resolve();
+        }
+
+        return new Promise((resolve) => {
+          window.setTimeout(resolve, boundedDelay);
+        });
+      }
+
       async function reconcileOutboundQueue(conversationId, localDeviceId, remoteDeviceId, options = {}) {
         const session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
@@ -1100,6 +1113,7 @@
         let delivered = 0;
         let failed = 0;
         let pending = 0;
+        let attemptsThisFlush = 0;
         const nextQueue = outboundQueue.map((queued) => normalizeQueuedRetryMetadata(queued));
         async function persistQueueAndSessionMetadata(nextQueueState, nextRatchet) {
           workingSession = {
@@ -1118,6 +1132,11 @@
           }
 
           if (normalized.state === "delivered" || normalized.state === "failed") {
+            continue;
+          }
+
+          if (attemptsThisFlush >= QUEUE_MAX_ATTEMPTS_PER_FLUSH) {
+            pending += 1;
             continue;
           }
 
@@ -1146,6 +1165,7 @@
 
           const attemptCount = normalized.retryCount + 1;
           const attemptIso = new Date().toISOString();
+          attemptsThisFlush += 1;
 
           try {
             const encrypted = await encryptConversationMessage(workingSession, normalized.plaintext, localDeviceId, conversationId, {
@@ -1189,12 +1209,13 @@
             const message = error instanceof Error ? error.message : "Unable to flush queued encrypted message.";
             const exhausted = attemptCount >= QUEUE_MAX_DELIVERY_RETRIES;
             const safeRetryCount = Math.min(attemptCount, QUEUE_MAX_DELIVERY_RETRIES);
+            const retryDelayMs = computeQueueRetryDelayMs(safeRetryCount);
             const failedEntry = {
               ...normalized,
               state: exhausted ? "failed" : "queued",
               retryCount: safeRetryCount,
               lastAttemptAt: attemptIso,
-              nextRetryAt: exhausted ? "" : computeNextQueueRetryAt(safeRetryCount),
+              nextRetryAt: exhausted ? "" : computeNextQueueRetryAt(safeRetryCount, Date.parse(attemptIso) || Date.now()),
               lastError: message,
             };
 
@@ -1205,6 +1226,7 @@
               failed += 1;
             } else {
               pending += 1;
+              await waitForQueueBackoff(retryDelayMs);
             }
 
             if (QUEUE_STOP_FLUSH_ON_ERROR) {
