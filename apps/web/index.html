@@ -2537,12 +2537,9 @@
           return [];
         }
 
-        const publicKeyFormatValue =
-          typeof algorithm.format === "string" && algorithm.format.trim()
-            ? algorithm.format
-            : typeof algorithm.publicKeyFormat === "string" && algorithm.publicKeyFormat.trim()
-            ? algorithm.publicKeyFormat
-            : "Unknown";
+        const formatValue = typeof algorithm.format === "string" ? algorithm.format.trim() : "";
+        const publicKeyFormatFallback = typeof algorithm.publicKeyFormat === "string" ? algorithm.publicKeyFormat.trim() : "";
+        const publicKeyFormatValue = formatValue || publicKeyFormatFallback || "Unknown";
 
         const hashValue =
           typeof algorithm.hash === "string"
