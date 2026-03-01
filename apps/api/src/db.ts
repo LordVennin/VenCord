@@ -91,8 +91,10 @@ function ensureColumnExists(db: DatabaseSync, tableName: string, columnName: str
 }
 
 function ensurePrekeyMetadataColumns(db: DatabaseSync): void {
+  ensureColumnExists(db, "device_signed_prekeys", "algorithm", "algorithm TEXT NOT NULL DEFAULT 'x25519'");
   ensureColumnExists(db, "device_signed_prekeys", "last_served_at", "last_served_at TEXT");
   ensureColumnExists(db, "device_signed_prekeys", "served_count", "served_count INTEGER NOT NULL DEFAULT 0");
+  ensureColumnExists(db, "device_one_time_prekeys", "algorithm", "algorithm TEXT NOT NULL DEFAULT 'x25519'");
   ensureColumnExists(db, "device_one_time_prekeys", "claimed_by_user_id", "claimed_by_user_id TEXT");
 }
 
@@ -248,6 +250,7 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
       device_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
       key_id INTEGER NOT NULL,
+      algorithm TEXT NOT NULL,
       public_key TEXT NOT NULL,
       signature TEXT NOT NULL,
       created_at TEXT NOT NULL,
@@ -267,6 +270,11 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
   `);
 
   db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_device_signed_prekeys_user_device_key
+    ON device_signed_prekeys(user_id, device_id, key_id);
+  `);
+
+  db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_device_signed_prekeys_device_current
     ON device_signed_prekeys(device_id)
     WHERE status = 'current';
@@ -278,6 +286,7 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
       device_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
       key_id INTEGER NOT NULL,
+      algorithm TEXT NOT NULL,
       public_key TEXT NOT NULL,
       created_at TEXT NOT NULL,
       reserved_at TEXT,
@@ -325,6 +334,11 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_device_one_time_prekeys_device_key
     ON device_one_time_prekeys(device_id, key_id);
+  `);
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_device_one_time_prekeys_user_device_key
+    ON device_one_time_prekeys(user_id, device_id, key_id);
   `);
 
   db.exec(`

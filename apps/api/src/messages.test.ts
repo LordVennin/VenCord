@@ -407,7 +407,7 @@ test("prekey endpoints require auth, return expected bundle shape, and consume o
   const unauthenticatedUploadResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(recipient.deviceId)}/prekeys?installationId=${encodeURIComponent(recipient.installationId)}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ signedPrekey: { keyId: 1, publicKey: "spk", signature: "sig" }, oneTimePrekeys: [] }),
+    body: JSON.stringify({ signedPrekey: { keyId: 1, algorithm: "x25519", publicKey: "spk", signature: "sig" }, oneTimePrekeys: [] }),
   });
 
   assert.equal(unauthenticatedUploadResponse.status, 401);
@@ -422,12 +422,13 @@ test("prekey endpoints require auth, return expected bundle shape, and consume o
     body: JSON.stringify({
       signedPrekey: {
         keyId: 42,
+        algorithm: "x25519",
         publicKey: "signed-public-key",
         signature: "signed-signature",
       },
       oneTimePrekeys: [
-        { keyId: 101, publicKey: "otpk-101" },
-        { keyId: 102, publicKey: "otpk-102" },
+        { keyId: 101, algorithm: "x25519", publicKey: "otpk-101" },
+        { keyId: 102, algorithm: "x25519", publicKey: "otpk-102" },
       ],
     }),
   });

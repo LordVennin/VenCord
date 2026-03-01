@@ -487,12 +487,14 @@ function validateHandshakeEventPayload(body: unknown): {
 
 type SignedPrekeyPayload = {
   keyId?: unknown;
+  algorithm?: unknown;
   publicKey?: unknown;
   signature?: unknown;
 };
 
 type OneTimePrekeyPayload = {
   keyId?: unknown;
+  algorithm?: unknown;
   publicKey?: unknown;
 };
 
@@ -522,15 +524,30 @@ function validatePrekeyClaimId(rawClaimId: string | null): string {
   return claimId;
 }
 
+
+type OneTimePrekeyClaimBody = {
+  recipientDeviceId?: unknown;
+  claimId?: unknown;
+};
+
+function validateOneTimePrekeyClaimPayload(body: unknown): { recipientDeviceId: string; claimId: string } {
+  const payload = assertObject(body, "body") as OneTimePrekeyClaimBody;
+  assertExactObjectKeys(payload, ["recipientDeviceId", "claimId"], "body");
+
+  const recipientDeviceId = assertString(payload.recipientDeviceId, "recipientDeviceId");
+  const claimId = validatePrekeyClaimId(typeof payload.claimId === "string" ? payload.claimId : null);
+
+  return { recipientDeviceId, claimId };
+}
 function validateDevicePrekeyUploadPayload(body: unknown): {
-  signedPrekey: { keyId: number; publicKey: string; signature: string };
-  oneTimePrekeys: Array<{ keyId: number; publicKey: string }>;
+  signedPrekey: { keyId: number; algorithm: string; publicKey: string; signature: string };
+  oneTimePrekeys: Array<{ keyId: number; algorithm: string; publicKey: string }>;
 } {
   const payload = assertObject(body, "body") as DevicePrekeyUploadBody;
   assertExactObjectKeys(payload, ["signedPrekey", "oneTimePrekeys"], "body");
 
   const signedPrekeyRaw = assertObject(payload.signedPrekey, "signedPrekey") as SignedPrekeyPayload;
-  assertExactObjectKeys(signedPrekeyRaw as Record<string, unknown>, ["keyId", "publicKey", "signature"], "signedPrekey");
+  assertExactObjectKeys(signedPrekeyRaw as Record<string, unknown>, ["keyId", "algorithm", "publicKey", "signature"], "signedPrekey");
 
   const oneTimePrekeysRaw = payload.oneTimePrekeys;
 
@@ -544,10 +561,11 @@ function validateDevicePrekeyUploadPayload(body: unknown): {
 
   const oneTimePrekeys = oneTimePrekeysRaw.map((entry, index) => {
     const candidate = assertObject(entry, `oneTimePrekeys[${index}]`) as OneTimePrekeyPayload;
-    assertExactObjectKeys(candidate as Record<string, unknown>, ["keyId", "publicKey"], `oneTimePrekeys[${index}]`);
+    assertExactObjectKeys(candidate as Record<string, unknown>, ["keyId", "algorithm", "publicKey"], `oneTimePrekeys[${index}]`);
 
     return {
       keyId: assertPrekeyId(candidate.keyId, `oneTimePrekeys[${index}].keyId`),
+      algorithm: assertPrekeyAlgorithm(candidate.algorithm, `oneTimePrekeys[${index}].algorithm`),
       publicKey: assertString(candidate.publicKey, `oneTimePrekeys[${index}].publicKey`),
     };
   });
@@ -563,6 +581,7 @@ function validateDevicePrekeyUploadPayload(body: unknown): {
   return {
     signedPrekey: {
       keyId: assertPrekeyId(signedPrekeyRaw.keyId, "signedPrekey.keyId"),
+      algorithm: assertPrekeyAlgorithm(signedPrekeyRaw.algorithm, "signedPrekey.algorithm"),
       publicKey: assertString(signedPrekeyRaw.publicKey, "signedPrekey.publicKey"),
       signature: assertString(signedPrekeyRaw.signature, "signedPrekey.signature"),
     },
@@ -578,6 +597,16 @@ function assertPrekeyId(value: unknown, field: string): number {
   }
 
   return keyId;
+}
+
+function assertPrekeyAlgorithm(value: unknown, field: string): string {
+  const algorithm = assertString(value, field).toLowerCase();
+
+  if (algorithm !== "x25519") {
+    throw new BadRequestError(`${field} must be "x25519"`);
+  }
+
+  return algorithm;
 }
 
 type ConversationMessagePostBody = {
@@ -773,7 +802,7 @@ function claimOneTimePrekey(params: {
   claimId: string;
   requesterUserId: string;
   requesterDeviceId: string;
-}): { keyId: number; publicKey: string; status: string } | null {
+}): { keyId: number; algorithm: string; publicKey: string; status: string } | null {
   db.exec("BEGIN IMMEDIATE TRANSACTION;");
 
   try {
@@ -801,12 +830,12 @@ function claimOneTimePrekey(params: {
 
       const existingPrekey = db.prepare(
         `
-          SELECT key_id as keyId, public_key as publicKey, status
+          SELECT key_id as keyId, algorithm, public_key as publicKey, status
           FROM device_one_time_prekeys
           WHERE id = ?
           LIMIT 1
         `,
-      ).get(existingClaim.oneTimePrekeyId) as { keyId: number; publicKey: string; status: string } | undefined;
+      ).get(existingClaim.oneTimePrekeyId) as { keyId: number; algorithm: string; publicKey: string; status: string } | undefined;
 
       db.exec("COMMIT;");
       return existingPrekey ?? null;
@@ -816,7 +845,7 @@ function claimOneTimePrekey(params: {
 
     const candidate = db.prepare(
       `
-        SELECT id, key_id as keyId, public_key as publicKey
+        SELECT id, key_id as keyId, algorithm, public_key as publicKey
         FROM device_one_time_prekeys
         WHERE device_id = ?
           AND user_id = ?
@@ -825,7 +854,7 @@ function claimOneTimePrekey(params: {
         LIMIT 1
       `,
     ).get(params.recipientDeviceId, params.recipientUserId) as
-      | { id: string; keyId: number; publicKey: string }
+      | { id: string; keyId: number; algorithm: string; publicKey: string }
       | undefined;
 
     if (!candidate) {
@@ -903,6 +932,7 @@ function claimOneTimePrekey(params: {
 
     return {
       keyId: candidate.keyId,
+      algorithm: candidate.algorithm,
       publicKey: candidate.publicKey,
       status: "used",
     };
@@ -1328,6 +1358,7 @@ const server = createServer(async (req, res) => {
               device_id,
               user_id,
               key_id,
+              algorithm,
               public_key,
               signature,
               created_at,
@@ -1335,8 +1366,9 @@ const server = createServer(async (req, res) => {
               used_at,
               status
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'current')
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'current')
             ON CONFLICT(device_id, key_id) DO UPDATE SET
+              algorithm = excluded.algorithm,
               public_key = excluded.public_key,
               signature = excluded.signature,
               status = 'current',
@@ -1348,6 +1380,7 @@ const server = createServer(async (req, res) => {
           deviceContext.deviceId,
           session.userId,
           payload.signedPrekey.keyId,
+          payload.signedPrekey.algorithm,
           payload.signedPrekey.publicKey,
           payload.signedPrekey.signature,
           now,
@@ -1360,6 +1393,7 @@ const server = createServer(async (req, res) => {
               device_id,
               user_id,
               key_id,
+              algorithm,
               public_key,
               created_at,
               reserved_at,
@@ -1368,8 +1402,9 @@ const server = createServer(async (req, res) => {
               reservation_id,
               reserved_for_device_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'unused', NULL, NULL)
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'unused', NULL, NULL)
             ON CONFLICT(device_id, key_id) DO UPDATE SET
+              algorithm = excluded.algorithm,
               public_key = excluded.public_key,
               status = 'unused',
               reservation_id = NULL,
@@ -1380,7 +1415,7 @@ const server = createServer(async (req, res) => {
         );
 
         for (const prekey of payload.oneTimePrekeys) {
-          insertOneTime.run(randomUUID(), deviceContext.deviceId, session.userId, prekey.keyId, prekey.publicKey, now);
+          insertOneTime.run(randomUUID(), deviceContext.deviceId, session.userId, prekey.keyId, prekey.algorithm, prekey.publicKey, now);
         }
 
         db.exec("COMMIT;");
@@ -1422,6 +1457,92 @@ const server = createServer(async (req, res) => {
         }
 
         console.error("Unexpected error during prekey upload", error);
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error.", meta: buildResponseMeta() });
+        return;
+      }
+    }
+  }
+
+
+  if (req.method === "POST") {
+    const claimOneTimePrekeyMatch = requestUrl.pathname.match(/^\/users\/([^/]+)\/one-time-prekey\/claim$/);
+
+    if (claimOneTimePrekeyMatch) {
+      if (!PREKEYS_ENABLED) {
+        prekeysFeatureDisabledResponse(res);
+        return;
+      }
+
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+      if ("error" in deviceContext) {
+        sendJson(res, deviceContext.error.status, {
+          code: deviceContext.error.code,
+          message: deviceContext.error.message,
+          meta: buildResponseMeta(),
+        });
+        return;
+      }
+
+      const username = decodeURIComponent(claimOneTimePrekeyMatch[1] ?? "").trim();
+      const recipientUser = userRepository.getByUsername(username);
+
+      if (!recipientUser) {
+        sendJson(res, 404, { code: "USER_NOT_FOUND", message: "User not found.", meta: buildResponseMeta() });
+        return;
+      }
+
+      try {
+        const body = await parseJsonBody(req);
+        const payload = validateOneTimePrekeyClaimPayload(body);
+
+        const recipientDevice = deviceRepository.findActiveByIdAndUserId(payload.recipientDeviceId, recipientUser.id);
+
+        if (!recipientDevice) {
+          sendJson(res, 404, {
+            code: "RECIPIENT_DEVICE_NOT_FOUND",
+            message: "Recipient device not found.",
+            meta: buildResponseMeta(),
+          });
+          return;
+        }
+
+        const oneTimePrekey = claimOneTimePrekey({
+          recipientUserId: recipientUser.id,
+          recipientDeviceId: recipientDevice.id,
+          claimId: payload.claimId,
+          requesterUserId: session.userId,
+          requesterDeviceId: deviceContext.deviceId,
+        });
+
+        sendJson(res, 200, {
+          username: recipientUser.username,
+          recipientDeviceId: recipientDevice.id,
+          claimId: payload.claimId,
+          oneTimePrekey,
+          meta: buildResponseMeta(),
+        });
+        return;
+      } catch (error) {
+        if (error instanceof BadRequestError) {
+          sendValidationError(res, [{ field: "body", message: error.message }]);
+          return;
+        }
+
+        console.error("Unexpected error during one-time prekey claim", error);
         sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error.", meta: buildResponseMeta() });
         return;
       }
@@ -1501,7 +1622,7 @@ const server = createServer(async (req, res) => {
 
       const signedPrekey = db.prepare(
         `
-          SELECT id, key_id as keyId, public_key as publicKey, signature, created_at as createdAt, status
+          SELECT id, key_id as keyId, algorithm, public_key as publicKey, signature, created_at as createdAt, status
           FROM device_signed_prekeys
           WHERE device_id = ?
             AND user_id = ?
@@ -1509,7 +1630,7 @@ const server = createServer(async (req, res) => {
           LIMIT 1
         `,
       ).get(recipientDevice.id, recipientUser.id) as
-        | { id: string; keyId: number; publicKey: string; signature: string; createdAt: string; status: string }
+        | { id: string; keyId: number; algorithm: string; publicKey: string; signature: string; createdAt: string; status: string }
         | undefined;
 
       if (signedPrekey) {
@@ -1523,7 +1644,7 @@ const server = createServer(async (req, res) => {
         ).run(new Date().toISOString(), signedPrekey.id);
       }
 
-      let oneTimePrekey: { keyId: number; publicKey: string; status: string } | null;
+      let oneTimePrekey: { keyId: number; algorithm: string; publicKey: string; status: string } | null;
 
       try {
         oneTimePrekey = claimOneTimePrekey({
@@ -1557,6 +1678,7 @@ const server = createServer(async (req, res) => {
         signedPrekey: signedPrekey
           ? {
               keyId: signedPrekey.keyId,
+              algorithm: signedPrekey.algorithm,
               publicKey: signedPrekey.publicKey,
               signature: signedPrekey.signature,
               createdAt: signedPrekey.createdAt,
