@@ -3274,17 +3274,9 @@
         const selectedPendingConversation = pendingConversationTargets.get(selectedConversationId) || null;
         const activeConversation = selectedConversationEntry || selectedPendingConversation;
         const sidebarConversations = (() => {
-          const merged = [...conversationList];
-
-          pendingConversationTargets.forEach((entry) => {
-            if (entry && typeof entry.conversationId === "string") {
-              merged.push(entry);
-            }
-          });
-
           const byId = new Map();
 
-          merged.forEach((entry) => {
+          [...conversationList, ...Array.from(pendingConversationTargets.values())].forEach((entry) => {
             if (!entry || typeof entry.conversationId !== "string") {
               return;
             }
@@ -3521,7 +3513,11 @@
           if (normalizedRecord) {
             setPendingConversationTargets((current) => {
               const next = new Map(current);
-              next.set(normalizedRecord.conversationId, normalizedRecord);
+              const existing = next.get(normalizedRecord.conversationId);
+              next.set(normalizedRecord.conversationId, {
+                ...(existing || {}),
+                ...normalizedRecord,
+              });
               return next;
             });
           }
