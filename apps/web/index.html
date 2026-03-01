@@ -993,7 +993,7 @@
         };
       }
 
-      function shouldAttemptQueueDelivery(entry, now) {
+      function shouldAttemptQueueDelivery(entry, now = Date.now()) {
         if (!entry || entry.state === "delivered" || entry.state === "failed") {
           return false;
         }
@@ -1012,7 +1012,8 @@
 
       function computeQueueRetryDelayMs(attemptCount) {
         const boundedAttempt = Math.max(1, Number.isFinite(attemptCount) ? attemptCount : 1);
-        return QUEUE_RETRY_BASE_DELAY_MS * Math.pow(2, Math.min(boundedAttempt - 1, 5));
+        const exponentialDelay = QUEUE_RETRY_BASE_DELAY_MS * Math.pow(2, Math.min(boundedAttempt - 1, 5));
+        return Math.min(exponentialDelay, 60000);
       }
 
       function computeNextQueueRetryAt(attemptCount, now = Date.now()) {
@@ -1100,7 +1101,14 @@
         let failed = 0;
         let pending = 0;
         const nextQueue = outboundQueue.map((queued) => normalizeQueuedRetryMetadata(queued));
-        const now = Date.now();
+        async function persistQueueAndSessionMetadata(nextQueueState, nextRatchet) {
+          workingSession = {
+            ...workingSession,
+            ...(nextRatchet ? { ratchet: nextRatchet } : {}),
+            outboundQueue: nextQueueState.filter(Boolean),
+          };
+          await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, workingSession);
+        }
 
         for (let index = 0; index < nextQueue.length; index += 1) {
           const normalized = nextQueue[index];
@@ -1131,7 +1139,7 @@
             continue;
           }
 
-          if (!shouldAttemptQueueDelivery(normalized, now)) {
+          if (!shouldAttemptQueueDelivery(normalized)) {
             pending += 1;
             continue;
           }
@@ -1169,18 +1177,14 @@
 
             nextQueue[index] = deliveredEntry;
             delivered += 1;
-            workingSession = {
-              ...workingSession,
-              ratchet: {
-                ...(workingSession.ratchet || {}),
-                sendCounter: encrypted.ratchet.nextCounter,
-                receiveCounter: Number(workingSession?.ratchet?.receiveCounter || 0),
-                keyEpoch: encrypted.ratchet.keyEpoch,
-                skippedMessageKeys: workingSession?.ratchet?.skippedMessageKeys || {},
-              },
-              outboundQueue: nextQueue.filter(Boolean),
+            const nextRatchet = {
+              ...(workingSession.ratchet || {}),
+              sendCounter: encrypted.ratchet.nextCounter,
+              receiveCounter: Number(workingSession?.ratchet?.receiveCounter || 0),
+              keyEpoch: encrypted.ratchet.keyEpoch,
+              skippedMessageKeys: workingSession?.ratchet?.skippedMessageKeys || {},
             };
-            await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, workingSession);
+            await persistQueueAndSessionMetadata(nextQueue, nextRatchet);
           } catch (error) {
             const message = error instanceof Error ? error.message : "Unable to flush queued encrypted message.";
             const exhausted = attemptCount >= QUEUE_MAX_DELIVERY_RETRIES;
@@ -1195,11 +1199,7 @@
             };
 
             nextQueue[index] = failedEntry;
-            workingSession = {
-              ...workingSession,
-              outboundQueue: nextQueue.filter(Boolean),
-            };
-            await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, workingSession);
+            await persistQueueAndSessionMetadata(nextQueue);
 
             if (exhausted) {
               failed += 1;
@@ -1222,10 +1222,6 @@
           }
         }
 
-        workingSession = {
-          ...workingSession,
-          outboundQueue: nextQueue.filter(Boolean),
-        };
         const persistedSession =
           (await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId)) || workingSession;
         const persistedCounts = getOutboundQueueBadgeCounts(persistedSession);
