@@ -501,6 +501,9 @@ type DevicePrekeyUploadBody = {
   oneTimePrekeys?: unknown;
 };
 
+const PREKEY_ID_MIN = 1;
+const PREKEY_ID_MAX = 2_147_483_647;
+
 function validatePrekeyClaimId(rawClaimId: string | null): string {
   const claimId = rawClaimId?.trim() ?? "";
 
@@ -524,7 +527,10 @@ function validateDevicePrekeyUploadPayload(body: unknown): {
   oneTimePrekeys: Array<{ keyId: number; publicKey: string }>;
 } {
   const payload = assertObject(body, "body") as DevicePrekeyUploadBody;
+  assertExactObjectKeys(payload, ["signedPrekey", "oneTimePrekeys"], "body");
+
   const signedPrekeyRaw = assertObject(payload.signedPrekey, "signedPrekey") as SignedPrekeyPayload;
+  assertExactObjectKeys(signedPrekeyRaw as Record<string, unknown>, ["keyId", "publicKey", "signature"], "signedPrekey");
 
   const oneTimePrekeysRaw = payload.oneTimePrekeys;
 
@@ -532,11 +538,16 @@ function validateDevicePrekeyUploadPayload(body: unknown): {
     throw new BadRequestError("oneTimePrekeys must be an array");
   }
 
+  if (oneTimePrekeysRaw.length > 5_000) {
+    throw new BadRequestError("oneTimePrekeys exceeds the maximum allowed keys per upload (5000)");
+  }
+
   const oneTimePrekeys = oneTimePrekeysRaw.map((entry, index) => {
     const candidate = assertObject(entry, `oneTimePrekeys[${index}]`) as OneTimePrekeyPayload;
+    assertExactObjectKeys(candidate as Record<string, unknown>, ["keyId", "publicKey"], `oneTimePrekeys[${index}]`);
 
     return {
-      keyId: assertSafeInteger(candidate.keyId, `oneTimePrekeys[${index}].keyId`, 1),
+      keyId: assertPrekeyId(candidate.keyId, `oneTimePrekeys[${index}].keyId`),
       publicKey: assertString(candidate.publicKey, `oneTimePrekeys[${index}].publicKey`),
     };
   });
@@ -551,12 +562,22 @@ function validateDevicePrekeyUploadPayload(body: unknown): {
 
   return {
     signedPrekey: {
-      keyId: assertSafeInteger(signedPrekeyRaw.keyId, "signedPrekey.keyId", 1),
+      keyId: assertPrekeyId(signedPrekeyRaw.keyId, "signedPrekey.keyId"),
       publicKey: assertString(signedPrekeyRaw.publicKey, "signedPrekey.publicKey"),
       signature: assertString(signedPrekeyRaw.signature, "signedPrekey.signature"),
     },
     oneTimePrekeys,
   };
+}
+
+function assertPrekeyId(value: unknown, field: string): number {
+  const keyId = assertSafeInteger(value, field, PREKEY_ID_MIN);
+
+  if (keyId > PREKEY_ID_MAX) {
+    throw new BadRequestError(`${field} must be less than or equal to ${PREKEY_ID_MAX}`);
+  }
+
+  return keyId;
 }
 
 type ConversationMessagePostBody = {
@@ -582,6 +603,14 @@ function assertObject(value: unknown, field: string): Record<string, unknown> {
   }
 
   return value as Record<string, unknown>;
+}
+
+function assertExactObjectKeys(value: Record<string, unknown>, allowedKeys: string[], field: string): void {
+  const unknownKeys = Object.keys(value).filter((key) => !allowedKeys.includes(key));
+
+  if (unknownKeys.length > 0) {
+    throw new BadRequestError(`${field} contains unsupported fields: ${unknownKeys.join(", ")}`);
+  }
 }
 
 function assertString(value: unknown, field: string): string {
@@ -839,6 +868,7 @@ function claimOneTimePrekey(params: {
             reserved_at = ?,
             used_at = ?
         WHERE id = ?
+          AND status = 'unused'
       `,
     ).run(params.claimId, params.requesterDeviceId, params.requesterUserId, now, now, candidate.id);
 

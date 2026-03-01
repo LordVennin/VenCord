@@ -345,6 +345,177 @@ test("sender can store encrypted message while recipient is offline and recipien
   assert.equal(inboxBody.envelopes[0]?.envelope.aad.messageId, "offline-msg-1");
 });
 
+test("prekey endpoints require auth, return expected bundle shape, and consume one-time prekeys once per claim id", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+      PREKEYS_ENABLED: "true",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const registerUser = async (username: string, installationId: string) => {
+    const registerResponse = await fetch(`${API_BASE}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, displayName: username, password: "supersecret" }),
+    });
+
+    assert.equal(registerResponse.status, 201);
+
+    const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password: "supersecret", installationId }),
+    });
+
+    assert.equal(loginResponse.status, 200);
+    const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
+
+    const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ deviceName: `${username}-device`, installationId }),
+    });
+
+    assert.equal(deviceResponse.status, 201);
+    const device = (await deviceResponse.json()) as { deviceId: string };
+
+    return { username, token, deviceId: device.deviceId, installationId };
+  };
+
+  const sender = await registerUser("prekey_sender", "prekey-sender-install");
+  const recipient = await registerUser("prekey_recipient", "prekey-recipient-install");
+
+  const unauthenticatedUploadResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(recipient.deviceId)}/prekeys?installationId=${encodeURIComponent(recipient.installationId)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ signedPrekey: { keyId: 1, publicKey: "spk", signature: "sig" }, oneTimePrekeys: [] }),
+  });
+
+  assert.equal(unauthenticatedUploadResponse.status, 401);
+
+  const uploadResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(recipient.deviceId)}/prekeys?installationId=${encodeURIComponent(recipient.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${recipient.token}`,
+      "x-device-id": recipient.deviceId,
+    },
+    body: JSON.stringify({
+      signedPrekey: {
+        keyId: 42,
+        publicKey: "signed-public-key",
+        signature: "signed-signature",
+      },
+      oneTimePrekeys: [
+        { keyId: 101, publicKey: "otpk-101" },
+        { keyId: 102, publicKey: "otpk-102" },
+      ],
+    }),
+  });
+
+  assert.equal(uploadResponse.status, 200);
+
+  const firstClaimId = "claim-prekey-1";
+  const firstBundleResponse = await fetch(
+    `${API_BASE}/users/${encodeURIComponent(recipient.username)}/prekey-bundle?installationId=${encodeURIComponent(sender.installationId)}&claimId=${encodeURIComponent(firstClaimId)}&recipientDeviceId=${encodeURIComponent(recipient.deviceId)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${sender.token}`,
+        "x-device-id": sender.deviceId,
+      },
+    },
+  );
+
+  assert.equal(firstBundleResponse.status, 200);
+  const firstBundleBody = (await firstBundleResponse.json()) as {
+    recipientDeviceId: string;
+    claimId: string;
+    identityKey: null;
+    signedPrekey: { keyId: number; publicKey: string; signature: string; status: string };
+    oneTimePrekey: { keyId: number; publicKey: string; status: string } | null;
+  };
+
+  assert.equal(firstBundleBody.recipientDeviceId, recipient.deviceId);
+  assert.equal(firstBundleBody.claimId, firstClaimId);
+  assert.equal(firstBundleBody.identityKey, null);
+  assert.equal(firstBundleBody.signedPrekey.keyId, 42);
+  assert.equal(firstBundleBody.signedPrekey.publicKey, "signed-public-key");
+  assert.equal(firstBundleBody.signedPrekey.signature, "signed-signature");
+  assert.equal(firstBundleBody.signedPrekey.status, "current");
+  assert.ok(firstBundleBody.oneTimePrekey);
+  const firstOneTimeKey = firstBundleBody.oneTimePrekey;
+
+  const repeatedClaimResponse = await fetch(
+    `${API_BASE}/users/${encodeURIComponent(recipient.username)}/prekey-bundle?installationId=${encodeURIComponent(sender.installationId)}&claimId=${encodeURIComponent(firstClaimId)}&recipientDeviceId=${encodeURIComponent(recipient.deviceId)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${sender.token}`,
+        "x-device-id": sender.deviceId,
+      },
+    },
+  );
+
+  assert.equal(repeatedClaimResponse.status, 200);
+  const repeatedClaimBody = (await repeatedClaimResponse.json()) as {
+    oneTimePrekey: { keyId: number; publicKey: string; status: string } | null;
+  };
+  assert.deepEqual(repeatedClaimBody.oneTimePrekey, firstOneTimeKey);
+
+  const secondClaimResponse = await fetch(
+    `${API_BASE}/users/${encodeURIComponent(recipient.username)}/prekey-bundle?installationId=${encodeURIComponent(sender.installationId)}&claimId=claim-prekey-2&recipientDeviceId=${encodeURIComponent(recipient.deviceId)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${sender.token}`,
+        "x-device-id": sender.deviceId,
+      },
+    },
+  );
+
+  assert.equal(secondClaimResponse.status, 200);
+  const secondClaimBody = (await secondClaimResponse.json()) as {
+    oneTimePrekey: { keyId: number; publicKey: string; status: string } | null;
+  };
+
+  assert.ok(secondClaimBody.oneTimePrekey);
+  assert.notDeepEqual(secondClaimBody.oneTimePrekey, firstOneTimeKey);
+
+  const exhaustedClaimResponse = await fetch(
+    `${API_BASE}/users/${encodeURIComponent(recipient.username)}/prekey-bundle?installationId=${encodeURIComponent(sender.installationId)}&claimId=claim-prekey-3&recipientDeviceId=${encodeURIComponent(recipient.deviceId)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${sender.token}`,
+        "x-device-id": sender.deviceId,
+      },
+    },
+  );
+
+  assert.equal(exhaustedClaimResponse.status, 200);
+  const exhaustedClaimBody = (await exhaustedClaimResponse.json()) as {
+    oneTimePrekey: { keyId: number; publicKey: string; status: string } | null;
+  };
+
+  assert.equal(exhaustedClaimBody.oneTimePrekey, null);
+});
+
 
 test("conversation summaries endpoint returns canonical conversation rows for authenticated user", async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
