@@ -52,6 +52,7 @@ The web server cookie is configurable so local localhost development keeps worki
 - `COOKIE_DOMAIN` optionally scopes the session cookie domain for shared hostnames/subdomains.
 - `COOKIE_PATH` overrides cookie path (`/` by default).
 - `SESSION_COOKIE_NAME` overrides the cookie name (`session_token` by default).
+- `ENABLE_PREKEY_SESSIONS=true` enables the prekey session runtime flag injected into the embedded web app (`window.__APP_RUNTIME_ENV__.enablePrekeySessions` / `PREKEY_SESSION_FEATURE_FLAG`). Defaults to `false`.
 - `WEB_HTTPS=true` (or `HTTPS=true`) can be set when the app is effectively running behind HTTPS so cookies are marked secure in forwarded/proxied setups.
 
 Example hardened ZeroTier/remote config:

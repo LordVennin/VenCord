@@ -27,6 +27,7 @@ const KEY_BYTES = 64;
 
 const webAppPaths = new Set(["/", "/login", "/register", "/app", "/device-setup"]);
 const PREKEYS_ENABLED = (process.env.PREKEYS_ENABLED ?? "false").trim().toLowerCase() === "true";
+const ENABLE_PREKEY_SESSIONS = String(process.env.ENABLE_PREKEY_SESSIONS ?? "false").trim().toLowerCase();
 
 function buildResponseMeta(): { capabilities: { prekeysEnabled: boolean; prekeys: boolean } } {
   return {
@@ -43,7 +44,8 @@ async function serveEmbeddedWebApp(res: ServerResponse): Promise<boolean> {
     const htmlTemplate = await readFile(new URL("../../web/index.html", import.meta.url), "utf-8");
     const html = htmlTemplate
       .replace("__NODE_ENV__", String(process.env.NODE_ENV ?? "production"))
-      .replace("__SHOW_PRIVATE_KEY_DEBUG__", String(process.env.VITE_SHOW_PRIVATE_KEY_DEBUG ?? "false"));
+      .replace("__SHOW_PRIVATE_KEY_DEBUG__", String(process.env.VITE_SHOW_PRIVATE_KEY_DEBUG ?? "false"))
+      .replace("__ENABLE_PREKEY_SESSIONS__", ENABLE_PREKEY_SESSIONS);
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(html);
     return true;
