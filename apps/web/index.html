@@ -3402,7 +3402,7 @@
                   return current;
                 }
 
-                return normalized[0]?.conversationId || current || "";
+                return current || normalized[0]?.conversationId || "";
               });
               return true;
             } catch {
