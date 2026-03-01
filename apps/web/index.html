@@ -3252,15 +3252,25 @@
         const selectedPendingConversation = pendingConversationTargets.get(selectedConversationId) || null;
         const activeConversation = selectedConversationEntry || selectedPendingConversation;
         const sidebarConversations = (() => {
-          const byId = new Map(
-            conversationList
-              .filter((entry) => entry && typeof entry.conversationId === "string")
-              .map((entry) => [entry.conversationId, entry])
-          );
+          const merged = [...conversationList];
 
-          pendingConversationTargets.forEach((entry, id) => {
-            if (entry && typeof id === "string") {
-              byId.set(id, entry);
+          pendingConversationTargets.forEach((entry) => {
+            if (entry && typeof entry.conversationId === "string") {
+              merged.push(entry);
+            }
+          });
+
+          const byId = new Map();
+
+          merged.forEach((entry) => {
+            if (!entry || typeof entry.conversationId !== "string") {
+              return;
+            }
+
+            const existing = byId.get(entry.conversationId);
+
+            if (!existing || String(entry.updatedAt || "") > String(existing.updatedAt || "")) {
+              byId.set(entry.conversationId, entry);
             }
           });
 
