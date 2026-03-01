@@ -82,7 +82,7 @@ test("prekey upload requires auth and validates device ownership", async (t) => 
   const missingAuth = await fetch(`${API_BASE}/devices/${alice.deviceId}/prekeys?installationId=${alice.installationId}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ signedPrekey: { keyId: 1, publicKey: "spk", signature: "sig" }, oneTimePrekeys: [] }),
+    body: JSON.stringify({ signedPrekey: { keyId: 1, algorithm: "x25519", publicKey: "spk", signature: "sig" }, oneTimePrekeys: [] }),
   });
   assert.equal(missingAuth.status, 401);
 
@@ -93,7 +93,7 @@ test("prekey upload requires auth and validates device ownership", async (t) => 
       Authorization: `Bearer ${bob.token}`,
       "x-device-id": bob.deviceId,
     },
-    body: JSON.stringify({ signedPrekey: { keyId: 1, publicKey: "spk", signature: "sig" }, oneTimePrekeys: [] }),
+    body: JSON.stringify({ signedPrekey: { keyId: 1, algorithm: "x25519", publicKey: "spk", signature: "sig" }, oneTimePrekeys: [] }),
   });
 
   assert.equal(wrongOwner.status, 409);
@@ -157,8 +157,8 @@ test("one-time prekey claim is atomic and idempotent", async (t) => {
       "x-device-id": recipient.deviceId,
     },
     body: JSON.stringify({
-      signedPrekey: { keyId: 9, publicKey: "recipient-signed", signature: "recipient-sig" },
-      oneTimePrekeys: [{ keyId: 301, publicKey: "recipient-otpk-1" }],
+      signedPrekey: { keyId: 9, algorithm: "x25519", publicKey: "recipient-signed", signature: "recipient-sig" },
+      oneTimePrekeys: [{ keyId: 301, algorithm: "x25519", publicKey: "recipient-otpk-1" }],
     }),
   });
   assert.equal(upload.status, 200);
@@ -243,7 +243,7 @@ test("prekey bundle returns expected shape and empty-pool fallback", async (t) =
       "x-device-id": bob.deviceId,
     },
     body: JSON.stringify({
-      signedPrekey: { keyId: 5, publicKey: "bob-signed", signature: "bob-sig" },
+      signedPrekey: { keyId: 5, algorithm: "x25519", publicKey: "bob-signed", signature: "bob-sig" },
       oneTimePrekeys: [],
     }),
   });
@@ -331,8 +331,8 @@ test("prekey claim idempotency is bound to requester + recipient and validates c
         "x-device-id": recipient.deviceId,
       },
       body: JSON.stringify({
-        signedPrekey: { keyId: 1, publicKey: `${recipient.deviceId}-signed`, signature: "sig" },
-        oneTimePrekeys: [{ keyId: 201, publicKey: `${recipient.deviceId}-otpk-1` }],
+        signedPrekey: { keyId: 1, algorithm: "x25519", publicKey: `${recipient.deviceId}-signed`, signature: "sig" },
+        oneTimePrekeys: [{ keyId: 201, algorithm: "x25519", publicKey: `${recipient.deviceId}-otpk-1` }],
       }),
     });
     assert.equal(upload.status, 200);
@@ -352,4 +352,162 @@ test("prekey claim idempotency is bound to requester + recipient and validates c
     headers: { Authorization: `Bearer ${sender.token}`, "x-device-id": sender.deviceId },
   });
   assert.equal(reusedAgainstDifferentRecipient.status, 400);
+});
+
+test("prekey upload enforces strict algorithm and required fields", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+      PREKEYS_ENABLED: "true",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  await fetch(`${API_BASE}/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "strictuser", displayName: "strictuser", password: "supersecret" }),
+  });
+
+  const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "strictuser", password: "supersecret", installationId: "strict-install" }),
+  });
+  const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
+
+  const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ deviceName: "strictdevice", installationId: "strict-install" }),
+  });
+  const deviceId = ((await deviceResponse.json()) as { deviceId: string }).deviceId;
+
+  const invalidAlgorithm = await fetch(`${API_BASE}/devices/${deviceId}/prekeys?installationId=strict-install`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      "x-device-id": deviceId,
+    },
+    body: JSON.stringify({
+      signedPrekey: { keyId: 2, algorithm: "p256", publicKey: "spk", signature: "sig" },
+      oneTimePrekeys: [{ keyId: 200, algorithm: "x25519", publicKey: "otp-1" }],
+    }),
+  });
+  assert.equal(invalidAlgorithm.status, 400);
+
+  const missingAlgorithm = await fetch(`${API_BASE}/devices/${deviceId}/prekeys?installationId=strict-install`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      "x-device-id": deviceId,
+    },
+    body: JSON.stringify({
+      signedPrekey: { keyId: 2, publicKey: "spk", signature: "sig" },
+      oneTimePrekeys: [{ keyId: 200, algorithm: "x25519", publicKey: "otp-1" }],
+    }),
+  });
+  assert.equal(missingAlgorithm.status, 400);
+});
+
+test("dedicated one-time prekey claim endpoint is single-consume under concurrency", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+      PREKEYS_ENABLED: "true",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const setupUser = async (username: string): Promise<UserSetup> => {
+    await fetch(`${API_BASE}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, displayName: username, password: "supersecret" }),
+    });
+
+    const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password: "supersecret", installationId: `${username}-install` }),
+    });
+    const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
+
+    const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ deviceName: `${username}-device`, installationId: `${username}-install` }),
+    });
+    const deviceId = ((await deviceResponse.json()) as { deviceId: string }).deviceId;
+
+    return { token, deviceId, installationId: `${username}-install` };
+  };
+
+  const recipient = await setupUser("claimrecip");
+  const sender = await setupUser("claimsender");
+
+  const upload = await fetch(`${API_BASE}/devices/${recipient.deviceId}/prekeys?installationId=${recipient.installationId}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${recipient.token}`,
+      "x-device-id": recipient.deviceId,
+    },
+    body: JSON.stringify({
+      signedPrekey: { keyId: 1, algorithm: "x25519", publicKey: "r-signed", signature: "r-sig" },
+      oneTimePrekeys: [{ keyId: 71, algorithm: "x25519", publicKey: "r-otpk-71" }],
+    }),
+  });
+  assert.equal(upload.status, 200);
+
+  const claimReq = (claimId: string) =>
+    fetch(`${API_BASE}/users/claimrecip/one-time-prekey/claim?installationId=${sender.installationId}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sender.token}`,
+        "x-device-id": sender.deviceId,
+      },
+      body: JSON.stringify({ recipientDeviceId: recipient.deviceId, claimId }),
+    });
+
+  const [c1, c2] = await Promise.all([claimReq("claim-concurrent-1"), claimReq("claim-concurrent-2")]);
+  assert.equal(c1.status, 200);
+  assert.equal(c2.status, 200);
+
+  const b1 = (await c1.json()) as { oneTimePrekey: { keyId: number } | null };
+  const b2 = (await c2.json()) as { oneTimePrekey: { keyId: number } | null };
+
+  const claimedCount = Number(Boolean(b1.oneTimePrekey)) + Number(Boolean(b2.oneTimePrekey));
+  assert.equal(claimedCount, 1);
 });
