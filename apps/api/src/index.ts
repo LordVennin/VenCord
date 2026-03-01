@@ -28,12 +28,14 @@ const KEY_BYTES = 64;
 const webAppPaths = new Set(["/", "/login", "/register", "/app", "/device-setup"]);
 const PREKEYS_ENABLED = (process.env.PREKEYS_ENABLED ?? "false").trim().toLowerCase() === "true";
 const ENABLE_PREKEY_SESSIONS = String(process.env.ENABLE_PREKEY_SESSIONS ?? "false").trim().toLowerCase();
+const CANONICAL_PREKEY_ALGORITHM = "x25519";
 
-function buildResponseMeta(): { capabilities: { prekeysEnabled: boolean; prekeys: boolean } } {
+function buildResponseMeta(): { capabilities: { prekeysEnabled: boolean; prekeys: boolean; prekeyAlgorithm: string } } {
   return {
     capabilities: {
       prekeysEnabled: PREKEYS_ENABLED,
       prekeys: PREKEYS_ENABLED,
+      prekeyAlgorithm: CANONICAL_PREKEY_ALGORITHM,
     },
   };
 }
@@ -604,8 +606,8 @@ function assertPrekeyId(value: unknown, field: string): number {
 function assertPrekeyAlgorithm(value: unknown, field: string): string {
   const algorithm = assertString(value, field).toLowerCase();
 
-  if (algorithm !== "x25519") {
-    throw new BadRequestError(`${field} must be "x25519"`);
+  if (algorithm !== CANONICAL_PREKEY_ALGORITHM) {
+    throw new BadRequestError(`${field} must be "${CANONICAL_PREKEY_ALGORITHM}"`);
   }
 
   return algorithm;

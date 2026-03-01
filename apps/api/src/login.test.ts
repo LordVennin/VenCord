@@ -89,6 +89,7 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
     capabilities: {
       prekeysEnabled: false,
       prekeys: false,
+      prekeyAlgorithm: "x25519",
     },
   });
   assert.deepEqual(successBody.user, {
@@ -112,6 +113,7 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
     capabilities: {
       prekeysEnabled: false,
       prekeys: false,
+      prekeyAlgorithm: "x25519",
     },
   });
 
@@ -130,6 +132,7 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
     capabilities: {
       prekeysEnabled: false,
       prekeys: false,
+      prekeyAlgorithm: "x25519",
     },
   });
 
@@ -148,6 +151,7 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
     capabilities: {
       prekeysEnabled: false,
       prekeys: false,
+      prekeyAlgorithm: "x25519",
     },
   });
 
