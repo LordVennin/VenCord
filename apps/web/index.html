@@ -1668,46 +1668,64 @@
         return Array.isArray(body.events) ? body.events : [];
       }
 
-      async function reserveRecipientPrekeyBundle(recipientUsername, localDeviceId, recipientDeviceId, messageId) {
-        const reservationId = `resv-${messageId}`;
-        const response = await fetch(`/users/${encodeURIComponent(recipientUsername)}/prekeys/reserve`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-device-id": localDeviceId },
-          body: JSON.stringify({
-            reservationId,
-            requesterDeviceId: localDeviceId,
-            recipientDeviceIds: [recipientDeviceId],
-          }),
+      function buildStablePrekeyClaimId(localDeviceId, messageContext) {
+        const normalizedSenderDeviceId = typeof localDeviceId === "string" ? localDeviceId.trim() : "";
+
+        if (!normalizedSenderDeviceId) {
+          throw new Error("Sender device is required to generate prekey claim id.");
+        }
+
+        const normalizedMessageContext = typeof messageContext === "string" ? messageContext.trim() : "";
+
+        if (!normalizedMessageContext) {
+          throw new Error("Message context is required to claim recipient prekey bundle.");
+        }
+
+        return `claim:${normalizedSenderDeviceId}:${normalizedMessageContext}`;
+      }
+
+      async function claimRecipientPrekeyBundle(recipientUsername, installationId, localDeviceId, recipientDeviceId, messageContext) {
+        const claimId = buildStablePrekeyClaimId(localDeviceId, messageContext);
+        const search = new URLSearchParams({
+          installationId,
+          claimId,
+          recipientDeviceId,
+        });
+        const response = await fetch(`/users/${encodeURIComponent(recipientUsername)}/prekey-bundle?${search.toString()}`, {
+          headers: { "x-device-id": localDeviceId },
         });
         const body = await response.json().catch(() => ({}));
 
         if (!response.ok) {
-          throw new Error(getApiErrorMessage(body, "Failed to reserve recipient prekey bundle."));
+          throw new Error(getApiErrorMessage(body, "Failed to claim recipient prekey bundle."));
         }
 
-        const bundles = Array.isArray(body.bundles) ? body.bundles : [];
-        const match = bundles.find((entry) => entry && entry.recipientDeviceId === recipientDeviceId) || null;
+        const match = body && typeof body === "object" && !Array.isArray(body) ? body : null;
 
         if (!match) {
-          throw new Error("Recipient did not return a prekey bundle for this device.");
+          throw new Error("Recipient did not return a prekey bundle claim for this device.");
         }
 
         return {
           ...match,
-          reservationId,
+          claimId,
         };
       }
 
-      async function fetchSelectedRecipientPrekeyBundle(recipientUsername, localDeviceId, selectedRecipientDeviceId, messageId) {
+      async function fetchSelectedRecipientPrekeyBundle(recipientUsername, installationId, localDeviceId, selectedRecipientDeviceId, messageContext) {
         if (!recipientUsername) {
           throw new Error("Recipient username is required for prekey bootstrap.");
+        }
+
+        if (!installationId) {
+          throw new Error("Installation id is required for prekey bootstrap.");
         }
 
         if (!selectedRecipientDeviceId) {
           throw new Error("Recipient device is required for prekey bootstrap.");
         }
 
-        return reserveRecipientPrekeyBundle(recipientUsername, localDeviceId, selectedRecipientDeviceId, messageId);
+        return claimRecipientPrekeyBundle(recipientUsername, installationId, localDeviceId, selectedRecipientDeviceId, messageContext);
       }
 
       async function deriveSessionFromRecipientPrekeyBundle(bundle, conversationId, localDeviceId) {
@@ -1756,7 +1774,7 @@
             recipientDeviceId: bundle.recipientDeviceId,
             signedPrekeyKeyId: bundle.signedPrekey.keyId,
             oneTimePrekeyKeyId: Number.isSafeInteger(bundle?.oneTimePrekey?.keyId) ? bundle.oneTimePrekey.keyId : null,
-            reservationId: bundle.reservationId,
+            claimId: bundle.claimId,
             senderEphemeralPublicKey: toBase64(localAgreementPublicRaw),
           },
         };
@@ -3625,9 +3643,9 @@
             onStatus?.("Attempting prekey bootstrap for selected recipient device...");
 
             try {
-              const reservedBundle = await fetchSelectedRecipientPrekeyBundle(recipientUsername, localDeviceId, remoteDeviceId, messageId);
-              if (reservedBundle?.signedPrekey?.publicKey) {
-                const prekeySession = await deriveSessionFromRecipientPrekeyBundle(reservedBundle, conversationId, localDeviceId);
+              const claimedBundle = await fetchSelectedRecipientPrekeyBundle(recipientUsername, installationId, localDeviceId, remoteDeviceId, messageId);
+              if (claimedBundle?.signedPrekey?.publicKey) {
+                const prekeySession = await deriveSessionFromRecipientPrekeyBundle(claimedBundle, conversationId, localDeviceId);
                 await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
                   ...(session || {}),
                   ...prekeySession,
