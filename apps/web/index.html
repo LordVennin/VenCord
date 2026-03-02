@@ -464,6 +464,7 @@
       const PREKEY_BRANCH_OUTCOME_UNAVAILABLE = "prekey_attempted_unavailable";
       const PREKEY_BRANCH_OUTCOME_DISABLED = "prekey_disabled";
       const PREKEY_BRANCH_OUTCOME_MISSING_CONTEXT = "prekey_not_attempted_missing_context";
+      const PREKEY_FALLBACK_REASON_NOT_USED = "prekey bootstrap not used";
       const DEFAULT_PREKEY_POLICY = {
         oneTimePrekeys: { lowWatermark: 10, targetPoolSize: 100 },
         signedPrekey: { maxAgeDays: 30 },
@@ -4199,14 +4200,14 @@
                 throw error;
               }
 
-              prekeyFallbackReason = reason;
+              prekeyFallbackReason = PREKEY_FALLBACK_REASON_NOT_USED;
             }
           } else if (PREKEY_SESSION_FEATURE_FLAG) {
             prekeyBranchOutcome = PREKEY_BRANCH_OUTCOME_MISSING_CONTEXT;
-            prekeyFallbackReason = "Prekey bootstrap skipped: missing recipient/device/message context.";
+            prekeyFallbackReason = PREKEY_FALLBACK_REASON_NOT_USED;
             logPrekeyStateTransition("prekey_skipped_missing_context", {
               ...prekeyTransitionContext,
-              fallbackReason: prekeyFallbackReason,
+              fallbackReason: "Prekey bootstrap skipped: missing recipient/device/message context.",
             });
           } else {
             logPrekeyStateTransition("prekey_disabled", {
@@ -4236,6 +4237,14 @@
               ...(session || {}),
               stage: "awaiting_response",
               handshakeId,
+              prekeyBranchOutcome,
+              prekeyFallbackReason,
+              outboundQueue: normalizeOutboundQueue(session),
+            });
+            session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+          } else {
+            await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
+              ...(session || {}),
               prekeyBranchOutcome,
               prekeyFallbackReason,
               outboundQueue: normalizeOutboundQueue(session),
