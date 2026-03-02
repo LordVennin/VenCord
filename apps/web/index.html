@@ -453,6 +453,11 @@
       const PREKEY_SESSION_FEATURE_FLAG = parseBooleanRuntimeFlag(RUNTIME_ENV.enablePrekeySessions, false);
       const CANONICAL_PREKEY_ALGORITHM = "x25519";
       const X25519_WEBCRYPTO_NAME = "X25519";
+      const PREKEY_MAINTENANCE_STORAGE_PREFIX = "device_prekey_maintenance_v1";
+      const DEFAULT_PREKEY_POLICY = {
+        oneTimePrekeys: { lowWatermark: 10, targetPoolSize: 100 },
+        signedPrekey: { maxAgeDays: 30 },
+      };
 
       function hasSeenLegacySessionMigrationNotice() {
         try {
@@ -1334,6 +1339,205 @@
         }
 
         return normalized;
+      }
+
+      function buildPrekeyMaintenanceStorageKey(deviceId) {
+        return deviceId ? `${PREKEY_MAINTENANCE_STORAGE_PREFIX}:${deviceId}` : "";
+      }
+
+      function readLocalPrekeyMaintenanceState(deviceId) {
+        const key = buildPrekeyMaintenanceStorageKey(deviceId);
+
+        if (!key) {
+          return null;
+        }
+
+        try {
+          const raw = window.localStorage.getItem(key);
+          if (!raw) {
+            return null;
+          }
+          const parsed = JSON.parse(raw);
+          return parsed && typeof parsed === "object" ? parsed : null;
+        } catch {
+          return null;
+        }
+      }
+
+      function saveLocalPrekeyMaintenanceState(deviceId, state) {
+        const key = buildPrekeyMaintenanceStorageKey(deviceId);
+
+        if (!key) {
+          return;
+        }
+
+        try {
+          window.localStorage.setItem(key, JSON.stringify(state || {}));
+        } catch {
+          // best-effort storage
+        }
+      }
+
+      function getPrekeyPolicyFromStatus(status) {
+        const policy = status?.meta?.prekeyPolicy;
+
+        if (!policy || typeof policy !== "object") {
+          return DEFAULT_PREKEY_POLICY;
+        }
+
+        const lowWatermark = Number.isSafeInteger(policy?.oneTimePrekeys?.lowWatermark) ? policy.oneTimePrekeys.lowWatermark : DEFAULT_PREKEY_POLICY.oneTimePrekeys.lowWatermark;
+        const targetPoolSize = Number.isSafeInteger(policy?.oneTimePrekeys?.targetPoolSize) ? policy.oneTimePrekeys.targetPoolSize : DEFAULT_PREKEY_POLICY.oneTimePrekeys.targetPoolSize;
+        const maxAgeDays = Number.isSafeInteger(policy?.signedPrekey?.maxAgeDays) ? policy.signedPrekey.maxAgeDays : DEFAULT_PREKEY_POLICY.signedPrekey.maxAgeDays;
+
+        return {
+          oneTimePrekeys: {
+            lowWatermark: Math.max(lowWatermark, 0),
+            targetPoolSize: Math.max(targetPoolSize, 1),
+          },
+          signedPrekey: {
+            maxAgeDays: Math.max(maxAgeDays, 1),
+          },
+        };
+      }
+
+      async function generateSignedPrekeyForUpload(deviceRecord, keyId) {
+        const generated = await crypto.subtle.generateKey({ name: X25519_WEBCRYPTO_NAME }, true, ["deriveBits"]);
+        const publicKeyRaw = await crypto.subtle.exportKey("raw", generated.publicKey);
+        const publicKey = toBase64(publicKeyRaw);
+        const signaturePayload = new TextEncoder().encode(`${CANONICAL_PREKEY_ALGORITHM}:${keyId}:${publicKey}`);
+        const signatureRaw = await crypto.subtle.sign({ name: "RSA-PSS", saltLength: 32 }, deviceRecord.privateKey, signaturePayload);
+
+        return {
+          keyId,
+          algorithm: CANONICAL_PREKEY_ALGORITHM,
+          publicKey,
+          signature: toBase64(signatureRaw),
+          generatedAt: new Date().toISOString(),
+        };
+      }
+
+      async function generateOneTimePrekeysForUpload(startKeyId, count) {
+        const generated = [];
+
+        for (let index = 0; index < count; index += 1) {
+          const keyId = startKeyId + index;
+          const keyPair = await crypto.subtle.generateKey({ name: X25519_WEBCRYPTO_NAME }, true, ["deriveBits"]);
+          const publicKeyRaw = await crypto.subtle.exportKey("raw", keyPair.publicKey);
+          generated.push({
+            keyId,
+            algorithm: CANONICAL_PREKEY_ALGORITHM,
+            publicKey: toBase64(publicKeyRaw),
+            generatedAt: new Date().toISOString(),
+          });
+        }
+
+        return generated;
+      }
+
+      async function runDevicePrekeyMaintenance(status) {
+        if (!status || status.status !== "ok") {
+          return status;
+        }
+
+        const prekeysEnabled = Boolean(status?.meta?.capabilities?.prekeysEnabled || status?.meta?.capabilities?.prekeys);
+        if (!prekeysEnabled) {
+          return { status: "ok" };
+        }
+
+        const deviceId = typeof status.deviceId === "string" && status.deviceId.trim() ? status.deviceId.trim() : readStoredDeviceId();
+        const installationId = getOrCreateInstallationId();
+
+        if (!deviceId || !installationId) {
+          return { status: "error", message: "Missing local device context for prekey maintenance." };
+        }
+
+        const deviceRecord = await readStoredDeviceKeyRecord(deviceId);
+        if (!deviceRecord || !(deviceRecord.privateKey instanceof CryptoKey)) {
+          return { status: "error", message: "Missing local device signing key for prekey maintenance." };
+        }
+
+        const policy = getPrekeyPolicyFromStatus(status);
+        const remaining = Number.isSafeInteger(status?.prekeyHealth?.remainingUnusedOneTimePrekeys)
+          ? status.prekeyHealth.remainingUnusedOneTimePrekeys
+          : 0;
+        const needsRefill = status?.prekeyHealth?.needsRefill === true || remaining < policy.oneTimePrekeys.lowWatermark;
+        const needsSignedPrekeyRotation = status?.prekeyHealth?.needsSignedPrekeyRotation === true;
+
+        if (!needsRefill && !needsSignedPrekeyRotation) {
+          return { status: "ok" };
+        }
+
+        const existingState = readLocalPrekeyMaintenanceState(deviceId) || {};
+        let nextSignedPrekeyId = Number.isSafeInteger(existingState.nextSignedPrekeyId) ? existingState.nextSignedPrekeyId : 1;
+        let nextOneTimePrekeyId = Number.isSafeInteger(existingState.nextOneTimePrekeyId) ? existingState.nextOneTimePrekeyId : 1;
+
+        let signedPrekey = existingState.signedPrekey && typeof existingState.signedPrekey === "object" ? existingState.signedPrekey : null;
+
+        if (!signedPrekey || needsSignedPrekeyRotation) {
+          signedPrekey = await generateSignedPrekeyForUpload(deviceRecord, nextSignedPrekeyId);
+          nextSignedPrekeyId += 1;
+        }
+
+        let oneTimePrekeys = Array.isArray(existingState.oneTimePrekeys) ? existingState.oneTimePrekeys : [];
+        const refillTarget = Math.max(policy.oneTimePrekeys.targetPoolSize - remaining, 0);
+
+        if (needsRefill && oneTimePrekeys.length < refillTarget) {
+          const generated = await generateOneTimePrekeysForUpload(nextOneTimePrekeyId, refillTarget - oneTimePrekeys.length);
+          nextOneTimePrekeyId += generated.length;
+          oneTimePrekeys = [...oneTimePrekeys, ...generated];
+        }
+
+        const uploadPayload = {
+          signedPrekey: {
+            keyId: signedPrekey.keyId,
+            algorithm: signedPrekey.algorithm,
+            publicKey: signedPrekey.publicKey,
+            signature: signedPrekey.signature,
+          },
+          oneTimePrekeys: oneTimePrekeys.map((entry) => ({
+            keyId: entry.keyId,
+            algorithm: entry.algorithm,
+            publicKey: entry.publicKey,
+          })),
+        };
+
+        saveLocalPrekeyMaintenanceState(deviceId, {
+          nextSignedPrekeyId,
+          nextOneTimePrekeyId,
+          signedPrekey,
+          oneTimePrekeys,
+          updatedAt: new Date().toISOString(),
+        });
+
+        const response = await fetch(`/devices/${encodeURIComponent(deviceId)}/prekeys?installationId=${encodeURIComponent(installationId)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-device-id": deviceId },
+          body: JSON.stringify(uploadPayload),
+        });
+
+        if (response.status === 401) {
+          return { status: "unauthorized" };
+        }
+
+        const body = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          return {
+            status: "error",
+            message: getApiErrorMessage(body, "Unable to update device prekey material."),
+          };
+        }
+
+        saveLocalPrekeyMaintenanceState(deviceId, {
+          nextSignedPrekeyId,
+          nextOneTimePrekeyId,
+          signedPrekey,
+          oneTimePrekeys: [],
+          updatedAt: new Date().toISOString(),
+          lastUpload: body,
+        });
+
+        return { status: "ok" };
       }
 
       async function derivePrekeySharedSecret(localAgreementPrivateKey, recipientSignedPrekeyRaw, prekeyAlgorithm) {
@@ -2403,6 +2607,18 @@
           return keyResult;
         }
 
+        const currentStatus = await fetchCurrentDeviceStatus(installationId);
+
+        if (currentStatus.status !== "ok") {
+          return currentStatus;
+        }
+
+        const maintenance = await runDevicePrekeyMaintenance({ ...currentStatus, deviceId });
+
+        if (maintenance?.status && maintenance.status !== "ok") {
+          return maintenance;
+        }
+
         return { status: "ok", deviceId, keyStatus: keyResult.keyStatus };
       }
 
@@ -2445,6 +2661,8 @@
           status: "ok",
           isKnown: knownFromApi,
           deviceId: apiDeviceId,
+          prekeyHealth: payload?.prekeyHealth || null,
+          meta: payload?.meta || null,
         };
       }
 
@@ -2467,6 +2685,12 @@
 
         if (keyResult.status !== "ok") {
           return keyResult;
+        }
+
+        const maintenance = await runDevicePrekeyMaintenance({ ...status, deviceId: resolvedDeviceId });
+
+        if (maintenance?.status && maintenance.status !== "ok") {
+          return maintenance;
         }
 
         return status;

@@ -516,3 +516,90 @@ test("dedicated one-time prekey claim endpoint is single-consume under concurren
   const claimedCount = Number(Boolean(b1.oneTimePrekey)) + Number(Boolean(b2.oneTimePrekey));
   assert.equal(claimedCount, 1);
 });
+
+
+test("prekey health and policy metadata are exposed for device owner context", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+      PREKEYS_ENABLED: "true",
+      PREKEY_OTPK_LOW_WATERMARK: "2",
+      PREKEY_OTPK_TARGET_POOL_SIZE: "5",
+      PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS: "1",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  await fetch(`${API_BASE}/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "healthowner", displayName: "healthowner", password: "supersecret" }),
+  });
+
+  const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "healthowner", password: "supersecret", installationId: "health-install" }),
+  });
+  const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
+
+  const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ deviceName: "health-device", installationId: "health-install" }),
+  });
+  const deviceId = ((await deviceResponse.json()) as { deviceId: string }).deviceId;
+
+  const currentBefore = await fetch(`${API_BASE}/devices/current?installationId=health-install`, {
+    headers: { Authorization: `Bearer ${token}`, "x-device-id": deviceId },
+  });
+  assert.equal(currentBefore.status, 200);
+  const currentBeforeBody = (await currentBefore.json()) as {
+    prekeyHealth: { remainingUnusedOneTimePrekeys: number; needsRefill?: boolean; needsSignedPrekeyRotation?: boolean } | null;
+    meta: { prekeyPolicy: { oneTimePrekeys: { lowWatermark: number; targetPoolSize: number } } };
+  };
+
+  assert.equal(currentBeforeBody.meta.prekeyPolicy.oneTimePrekeys.lowWatermark, 2);
+  assert.equal(currentBeforeBody.meta.prekeyPolicy.oneTimePrekeys.targetPoolSize, 5);
+  assert.equal(currentBeforeBody.prekeyHealth?.remainingUnusedOneTimePrekeys, 0);
+  assert.equal(currentBeforeBody.prekeyHealth?.needsRefill, true);
+  assert.equal(currentBeforeBody.prekeyHealth?.needsSignedPrekeyRotation, true);
+
+  const upload = await fetch(`${API_BASE}/devices/${deviceId}/prekeys?installationId=health-install`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      "x-device-id": deviceId,
+    },
+    body: JSON.stringify({
+      signedPrekey: { keyId: 44, algorithm: "x25519", publicKey: "health-signed", signature: "health-sig" },
+      oneTimePrekeys: [
+        { keyId: 5001, algorithm: "x25519", publicKey: "health-otpk-1" },
+        { keyId: 5002, algorithm: "x25519", publicKey: "health-otpk-2" },
+        { keyId: 5003, algorithm: "x25519", publicKey: "health-otpk-3" },
+      ],
+    }),
+  });
+  assert.equal(upload.status, 200);
+  const uploadBody = (await upload.json()) as {
+    prekeyHealth: { remainingUnusedOneTimePrekeys: number; needsRefill?: boolean; needsSignedPrekeyRotation?: boolean };
+  };
+  assert.equal(uploadBody.prekeyHealth.remainingUnusedOneTimePrekeys, 3);
+  assert.equal(uploadBody.prekeyHealth.needsRefill, false);
+  assert.equal(uploadBody.prekeyHealth.needsSignedPrekeyRotation, false);
+});
