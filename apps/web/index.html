@@ -1870,6 +1870,7 @@
       async function generateSignedPrekeyForUpload(deviceRecord, keyId) {
         const generated = await crypto.subtle.generateKey({ name: X25519_WEBCRYPTO_NAME }, true, ["deriveBits"]);
         const publicKeyRaw = await crypto.subtle.exportKey("raw", generated.publicKey);
+        const privateKeyJwk = await crypto.subtle.exportKey("jwk", generated.privateKey);
         const publicKey = toBase64(publicKeyRaw);
         const signaturePayload = new TextEncoder().encode(`${CANONICAL_PREKEY_ALGORITHM}:${keyId}:${publicKey}`);
         const signatureRaw = await crypto.subtle.sign({ name: "RSA-PSS", saltLength: 32 }, deviceRecord.privateKey, signaturePayload);
@@ -1878,6 +1879,7 @@
           keyId,
           algorithm: CANONICAL_PREKEY_ALGORITHM,
           publicKey,
+          privateKeyJwk,
           signature: toBase64(signatureRaw),
           generatedAt: new Date().toISOString(),
         };
@@ -2637,6 +2639,147 @@
 
       async function importAesGcmKey(base64Key, usage) {
         return crypto.subtle.importKey("raw", fromBase64(base64Key), { name: "AES-GCM" }, false, [usage]);
+      }
+
+      function extractSignedPrekeyKeyIdFromSessionRef(keySessionRef) {
+        const normalized = typeof keySessionRef === "string" ? keySessionRef.trim() : "";
+        const match = normalized.match(/:spk:(\d+)(?::|$)/);
+        const keyId = match ? Number(match[1]) : NaN;
+        return Number.isSafeInteger(keyId) ? keyId : null;
+      }
+
+      function getInboundPrekeyBootstrapMetadata(envelope) {
+        const metadata = envelope?.metadata && typeof envelope.metadata === "object" ? envelope.metadata : null;
+        const bootstrap = envelope?.prekeyBootstrap && typeof envelope.prekeyBootstrap === "object" ? envelope.prekeyBootstrap : null;
+        const prekeyMetadata = metadata?.prekey && typeof metadata.prekey === "object" ? metadata.prekey : null;
+        const keySessionRef = typeof envelope?.keySessionRef === "string" ? envelope.keySessionRef : "";
+        const keySessionPrekeyKeyId = extractSignedPrekeyKeyIdFromSessionRef(keySessionRef);
+        const keySessionRefIndicatesPrekey = Number.isSafeInteger(keySessionPrekeyKeyId);
+        const metadataIndicatesPrekey = Boolean(metadata?.prekeySession === true || prekeyMetadata || bootstrap);
+        const indicated = keySessionRefIndicatesPrekey || metadataIndicatesPrekey;
+        const senderEphemeralPublicKey =
+          typeof bootstrap?.senderEphemeralPublicKey === "string"
+            ? bootstrap.senderEphemeralPublicKey
+            : typeof prekeyMetadata?.senderEphemeralPublicKey === "string"
+              ? prekeyMetadata.senderEphemeralPublicKey
+              : typeof metadata?.senderEphemeralPublicKey === "string"
+                ? metadata.senderEphemeralPublicKey
+                : "";
+        const prekeyAlgorithm =
+          typeof bootstrap?.algorithm === "string"
+            ? bootstrap.algorithm
+            : typeof prekeyMetadata?.algorithm === "string"
+              ? prekeyMetadata.algorithm
+              : typeof metadata?.prekeyAlgorithm === "string"
+                ? metadata.prekeyAlgorithm
+                : "";
+        const signedPrekeyKeyId = Number.isSafeInteger(bootstrap?.signedPrekeyKeyId)
+          ? bootstrap.signedPrekeyKeyId
+          : Number.isSafeInteger(prekeyMetadata?.signedPrekeyKeyId)
+            ? prekeyMetadata.signedPrekeyKeyId
+            : Number.isSafeInteger(metadata?.signedPrekeyKeyId)
+              ? metadata.signedPrekeyKeyId
+              : keySessionPrekeyKeyId;
+
+        return {
+          indicated,
+          keySessionRef,
+          senderEphemeralPublicKey,
+          prekeyAlgorithm,
+          signedPrekeyKeyId,
+        };
+      }
+
+      async function deriveResponderSessionFromInboundPrekeyEnvelope(conversationId, localDeviceId, remoteDeviceId, senderFingerprint, envelope) {
+        const metadata = getInboundPrekeyBootstrapMetadata(envelope);
+
+        if (!metadata.indicated) {
+          return null;
+        }
+
+        const missingFields = [];
+
+        if (!metadata.senderEphemeralPublicKey) {
+          missingFields.push("senderEphemeralPublicKey");
+        }
+
+        if (!Number.isSafeInteger(metadata.signedPrekeyKeyId)) {
+          missingFields.push("signedPrekeyKeyId");
+        }
+
+        if (!metadata.prekeyAlgorithm) {
+          missingFields.push("algorithm");
+        }
+
+        if (missingFields.length > 0) {
+          throw new Error(`Inbound prekey envelope missing bootstrap metadata: ${missingFields.join(", ")}.`);
+        }
+
+        const prekeyAlgorithm = assertCanonicalPrekeyAlgorithm(metadata.prekeyAlgorithm, "inbound prekey algorithm");
+        const localPrekeyState = readLocalPrekeyMaintenanceState(localDeviceId) || {};
+        const localSignedPrekey =
+          localPrekeyState?.signedPrekey && typeof localPrekeyState.signedPrekey === "object" ? localPrekeyState.signedPrekey : null;
+
+        if (!localSignedPrekey || localSignedPrekey.keyId !== metadata.signedPrekeyKeyId) {
+          throw new Error(`Missing local signed prekey private material for key id ${metadata.signedPrekeyKeyId}.`);
+        }
+
+        if (!localSignedPrekey.privateKeyJwk || typeof localSignedPrekey.privateKeyJwk !== "object") {
+          throw new Error(`Missing local signed prekey private material for key id ${metadata.signedPrekeyKeyId}.`);
+        }
+
+        const localSignedPrekeyPrivate = await crypto.subtle.importKey(
+          "jwk",
+          localSignedPrekey.privateKeyJwk,
+          { name: X25519_WEBCRYPTO_NAME },
+          false,
+          ["deriveBits"]
+        );
+        const senderEphemeralPublicKey = await crypto.subtle.importKey(
+          "raw",
+          fromBase64(metadata.senderEphemeralPublicKey),
+          { name: X25519_WEBCRYPTO_NAME },
+          false,
+          []
+        );
+        const sharedSecret = await crypto.subtle.deriveBits(
+          { name: X25519_WEBCRYPTO_NAME, public: senderEphemeralPublicKey },
+          localSignedPrekeyPrivate,
+          256
+        );
+        const bootstrapSalt = await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(`${senderFingerprint || "unknown"}:${metadata.signedPrekeyKeyId}:${conversationId}`)
+        );
+        const keys = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "responder");
+
+        const establishedSession = {
+          stage: "established",
+          handshakeId: typeof metadata.keySessionRef === "string" && metadata.keySessionRef ? metadata.keySessionRef : `prekey:${prekeyAlgorithm}:${remoteDeviceId}:${metadata.signedPrekeyKeyId}`,
+          identity: {
+            fingerprint: senderFingerprint || "prekey",
+            publicJwk: null,
+          },
+          keys,
+          ratchet: {
+            sendCounter: 0,
+            receiveCounter: 0,
+            keyEpoch: 0,
+            skippedMessageKeys: {},
+          },
+          prekeyRecord: {
+            mode: "inbound-envelope",
+            algorithm: prekeyAlgorithm,
+            recipientDeviceId: remoteDeviceId,
+            signedPrekeyKeyId: metadata.signedPrekeyKeyId,
+            oneTimePrekeyKeyId: null,
+            claimId: "",
+            senderEphemeralPublicKey: metadata.senderEphemeralPublicKey,
+          },
+        };
+
+        await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, establishedSession);
+        return establishedSession;
       }
 
       function generateMessageId() {
@@ -5054,10 +5197,6 @@
               }
             }
 
-            if (!session || session.stage !== "established") {
-              return;
-            }
-
             const response = await fetch(
               `/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(installationId)}&senderDeviceId=${encodeURIComponent(selectedRecipientDeviceId)}`,
               { headers: { "x-device-id": localDeviceId } }
@@ -5076,6 +5215,20 @@
 
               if (!envelope || !envelope.aad || messages.some((item) => item.id === envelope.aad.messageId)) {
                 continue;
+              }
+
+              if (!session || session.stage !== "established") {
+                session = await deriveResponderSessionFromInboundPrekeyEnvelope(
+                  conversationId,
+                  localDeviceId,
+                  selectedRecipientDeviceId,
+                  typeof recipient?.fingerprint === "string" ? recipient.fingerprint : "",
+                  envelope
+                );
+              }
+
+              if (!session || session.stage !== "established") {
+                throw new Error("Missing established session for inbound message and no prekey bootstrap metadata was provided.");
               }
 
               try {
