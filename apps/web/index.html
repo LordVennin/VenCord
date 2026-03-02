@@ -1295,6 +1295,22 @@
         );
       }
 
+      function getSessionSupportMetadata(session) {
+        const prekeyRecord = readStoredPrekeyRecord(session);
+        const claimId = typeof prekeyRecord?.claimId === "string" ? prekeyRecord.claimId : "";
+        const claimIdSuffix = claimId ? claimId.slice(-8) : "none";
+        const hasKeySessionRefSuffix = Number.isSafeInteger(prekeyRecord?.oneTimePrekeyKeyId);
+        return {
+          claimIdSuffix,
+          hasKeySessionRefSuffix,
+        };
+      }
+
+      function formatSessionSupportMetadata(session) {
+        const metadata = getSessionSupportMetadata(session);
+        return `debug: claimIdSuffix=${metadata.claimIdSuffix} keySessionRefSuffix=${metadata.hasKeySessionRefSuffix ? "present" : "absent"}`;
+      }
+
       async function importDeviceIdentityPrivateKey(deviceRecord) {
         if (!deviceRecord || !(deviceRecord.privateKey instanceof CryptoKey)) {
           throw new Error("Missing local signing key.");
@@ -3380,6 +3396,7 @@
         const [isSendingMessage, setIsSendingMessage] = useState(false);
         const [deliveryBadges, setDeliveryBadges] = useState([]);
         const [queueFailureCount, setQueueFailureCount] = useState(0);
+        const [showQueueRetryResetHint, setShowQueueRetryResetHint] = useState(false);
         const [showMigrationNote] = useState(() => !hasSeenLegacySessionMigrationNotice());
         const inboundSyncInFlightRef = React.useRef(false);
         const conversationRefreshTimeoutRef = React.useRef(null);
@@ -3865,6 +3882,7 @@
           if (!conversationId || !localDeviceId || !remoteDeviceId) {
             setDeliveryBadges([]);
             setQueueFailureCount(0);
+            setShowQueueRetryResetHint(false);
             return;
           }
 
@@ -3874,30 +3892,41 @@
           if (!session) {
             setDeliveryBadges([]);
             setQueueFailureCount(0);
+            setShowQueueRetryResetHint(false);
             return;
           }
 
           const nextBadges = [];
           const stage = session.stage;
           const { queued: queuedCount, failed: failedCount, delivered: deliveredCount } = getOutboundQueueBadgeCounts(session);
+          const supportMetadataLabel = formatSessionSupportMetadata(session);
 
           if (stage === "pending_init" || stage === "awaiting_response") {
-            nextBadges.push({ key: "waiting", className: "waiting", label: "Waiting for recipient" });
+            nextBadges.push({ key: "waiting-for-key-material", className: "waiting", label: "Waiting for recipient key material" });
+          }
+
+          if (stage === "established") {
+            const prekeyRecord = readStoredPrekeyRecord(session);
+            const modeLabel = prekeyRecord ? "Encrypted (prekey bootstrap)" : "Encrypted (handshake fallback)";
+            nextBadges.push({ key: "encrypted-mode", className: "delivered", label: modeLabel });
           }
 
           if (queuedCount > 0) {
-            nextBadges.push({ key: "queued", className: "queued", label: `Queued (${queuedCount})` });
+            nextBadges.push({ key: "retrying-delivery", className: "queued", label: `Retrying delivery (${queuedCount})` });
           }
 
           if (failedCount > 0) {
-            nextBadges.push({ key: "failed", className: "waiting", label: `Needs retry (${failedCount})` });
+            nextBadges.push({ key: "retry-exhausted", className: "waiting", label: `Retry budget exhausted (${failedCount})` });
           }
 
           if (deliveredCount > 0) {
             nextBadges.push({ key: "delivered", className: "delivered", label: `Delivered to server (${deliveredCount})` });
           }
 
+          nextBadges.push({ key: "support-metadata", className: "queued", label: supportMetadataLabel });
+
           setQueueFailureCount(failedCount);
+          setShowQueueRetryResetHint(failedCount > 0);
           setDeliveryBadges(nextBadges);
         }
 
@@ -3916,7 +3945,7 @@
 
           if (PREKEY_SESSION_FEATURE_FLAG && recipientUsername && messageId) {
             attemptedPrekeyBootstrap = true;
-            onStatus?.(`Attempting ${CANONICAL_PREKEY_ALGORITHM} prekey bootstrap for selected recipient device...`);
+            onStatus?.(`Encrypted (prekey bootstrap): attempting ${CANONICAL_PREKEY_ALGORITHM} bootstrap for selected recipient device...`);
 
             try {
               const claimedBundle = await fetchSelectedRecipientPrekeyBundle(recipientUsername, installationId, localDeviceId, remoteDeviceId, messageId);
@@ -3940,11 +3969,11 @@
               }
             } catch {
               // Fall through to legacy handshake path while prekey sessions are feature-flagged.
-              onStatus?.(`Prekey bootstrap unavailable (${CANONICAL_PREKEY_ALGORITHM} required). Falling back to handshake...`);
+              onStatus?.(`Encrypted (handshake fallback): prekey bootstrap unavailable (${CANONICAL_PREKEY_ALGORITHM} required).`);
             }
           }
 
-          onStatus?.("Establishing session via handshake...");
+          onStatus?.("Encrypted (handshake fallback): establishing session via handshake...");
 
           let handshakeId = typeof session?.handshakeId === "string" ? session.handshakeId : "";
 
@@ -4169,7 +4198,7 @@
             setComposerText("");
             stableMessageIntentRef.current = null;
             setMessages((current) => [...current, { id: messageId, sender: "me", text: trimmed, counter: "queued" }]);
-            setChatStatus("Queued locally. Attempting encrypted session bootstrap...");
+            setChatStatus("Retrying delivery: queued locally and attempting encrypted session bootstrap...");
 
             const ensured = await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId, {
               recipientUsername: normalizedRecipientUsername,
@@ -4180,7 +4209,7 @@
             const session = ensured.session;
 
             if (!session || session.stage !== "established") {
-              setChatStatus("Message queued. Waiting for recipient session establishment; delivery will retry automatically.");
+              setChatStatus("Waiting for recipient key material. Retrying delivery will continue automatically.");
               await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
               return;
             }
@@ -4194,14 +4223,13 @@
 
             if (flushResult.delivered > 0) {
               if (ensured.usedPrekeyBootstrap) {
-                setChatStatus(`Prekey bootstrap established. Delivered ${flushResult.delivered} queued message(s) to server.`);
+                setChatStatus(`Encrypted (prekey bootstrap). Delivered ${flushResult.delivered} queued message(s) to server.`);
               } else {
-                setChatStatus(`Handshake established. Delivered ${flushResult.delivered} queued message(s) to server.`);
+                setChatStatus(`Encrypted (handshake fallback). Delivered ${flushResult.delivered} queued message(s) to server.`);
               }
               await refreshConversationSummaries();
             } else if (flushResult.failed > 0) {
-              const modeLabel = ensured.usedPrekeyBootstrap ? "prekey bootstrap" : "handshake";
-              setChatStatus(`Session via ${modeLabel} is ready. ${flushResult.failed} queued message(s) need manual retry.`);
+              setChatStatus(`Retrying delivery paused: bounded retries exhausted for ${flushResult.failed} queued message(s).`);
             } else {
               setChatStatus("Message remains queued. Delivery will continue asynchronously even if recipient is offline.");
             }
@@ -4280,7 +4308,7 @@
               if (flushResult.delivered > 0) {
                 setChatStatus(`Delivered ${flushResult.delivered} queued message(s) to server.`);
               } else if (flushResult.failed > 0) {
-                setChatStatus(`Queue retry paused for ${flushResult.failed} message(s). Use reset queue retries to re-attempt.`);
+                setChatStatus(`Retrying delivery paused: bounded retries exhausted for ${flushResult.failed} message(s). Use reset queue retries to re-attempt.`);
               }
             }
 
@@ -4637,26 +4665,34 @@
                         { type: "button", className: "secondary-button", onClick: pollConversationMessages, disabled: !selectedRecipientDeviceId || !conversationId },
                         "Sync inbound"
                       ),
-                      React.createElement(
-                        "button",
-                        { type: "button", className: "secondary-button", onClick: handleResetEncryptedSession, disabled: !selectedRecipientDeviceId || !conversationId },
-                        "Reset encrypted session"
-                      ),
-                      React.createElement(
-                        "button",
-                        {
-                          type: "button",
-                          className: "secondary-button",
-                          onClick: handleResetFailedQueueEntries,
-                          disabled: !selectedRecipientDeviceId || !conversationId || queueFailureCount === 0,
-                        },
-                        queueFailureCount > 0 ? `Reset queue retries (${queueFailureCount})` : "Reset queue retries"
-                      ),
+                      showSessionResetHint &&
+                        React.createElement(
+                          "button",
+                          { type: "button", className: "secondary-button", onClick: handleResetEncryptedSession, disabled: !selectedRecipientDeviceId || !conversationId },
+                          "Reset encrypted session"
+                        ),
+                      showQueueRetryResetHint &&
+                        React.createElement(
+                          "button",
+                          {
+                            type: "button",
+                            className: "secondary-button",
+                            onClick: handleResetFailedQueueEntries,
+                            disabled: !selectedRecipientDeviceId || !conversationId || queueFailureCount === 0,
+                          },
+                          `Reset queue retries (${queueFailureCount})`
+                        ),
                       showSessionResetHint &&
                         React.createElement(
                           "div",
                           { className: "warning-box" },
                           'Detected a recoverable encryption session issue. Use "Reset encrypted session" to clear local handshake/ratchet/queue state and retry.'
+                        ),
+                      showQueueRetryResetHint &&
+                        React.createElement(
+                          "div",
+                          { className: "warning-box" },
+                          `Queued delivery retries are exhausted for ${queueFailureCount} entr${queueFailureCount === 1 ? "y" : "ies"}. Use "Reset queue retries" to retry with bounded attempts.`
                         )
                     )
                   )
