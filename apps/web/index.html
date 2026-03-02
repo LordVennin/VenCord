@@ -1300,15 +1300,18 @@
         const claimId = typeof prekeyRecord?.claimId === "string" ? prekeyRecord.claimId : "";
         const claimIdSuffix = claimId ? claimId.slice(-8) : "none";
         const hasKeySessionRefSuffix = Number.isSafeInteger(prekeyRecord?.oneTimePrekeyKeyId);
+        const prekeyFallbackReason = typeof session?.prekeyFallbackReason === "string" ? session.prekeyFallbackReason : "";
         return {
           claimIdSuffix,
           hasKeySessionRefSuffix,
+          prekeyFallbackReason,
         };
       }
 
       function formatSessionSupportMetadata(session) {
         const metadata = getSessionSupportMetadata(session);
-        return `debug: claimIdSuffix=${metadata.claimIdSuffix} keySessionRefSuffix=${metadata.hasKeySessionRefSuffix ? "present" : "absent"}`;
+        const fallbackReasonSegment = metadata.prekeyFallbackReason ? ` fallbackReason=${metadata.prekeyFallbackReason}` : "";
+        return `debug: claimIdSuffix=${metadata.claimIdSuffix} keySessionRefSuffix=${metadata.hasKeySessionRefSuffix ? "present" : "absent"}${fallbackReasonSegment}`;
       }
 
       async function importDeviceIdentityPrivateKey(deviceRecord) {
@@ -1957,10 +1960,10 @@
       }
 
       async function claimRecipientPrekeyBundle(recipientUsername, installationId, localDeviceId, recipientDeviceId, messageContext) {
-        const claimId = buildStablePrekeyClaimId(localDeviceId, messageContext);
+        const generatedClaimId = buildStablePrekeyClaimId(localDeviceId, messageContext);
         const search = new URLSearchParams({
           installationId,
-          claimId,
+          claimId: generatedClaimId,
           recipientDeviceId,
         });
         const response = await fetch(`/users/${encodeURIComponent(recipientUsername)}/prekey-bundle?${search.toString()}`, {
@@ -1978,9 +1981,11 @@
           throw new Error("Recipient did not return a prekey bundle claim for this device.");
         }
 
+        const returnedClaimId = typeof match.claimId === "string" ? match.claimId.trim() : "";
+
         return {
           ...match,
-          claimId,
+          claimId: returnedClaimId || generatedClaimId,
         };
       }
 
@@ -2003,6 +2008,12 @@
       async function deriveSessionFromRecipientPrekeyBundle(bundle, conversationId, localDeviceId) {
         if (!bundle?.signedPrekey || typeof bundle.signedPrekey.publicKey !== "string") {
           throw new Error("Recipient prekey bundle is incomplete.");
+        }
+
+        const claimId = typeof bundle?.claimId === "string" ? bundle.claimId.trim() : "";
+
+        if (!claimId) {
+          throw new Error("Recipient prekey bundle claim id is missing.");
         }
 
         const prekeyAlgorithm = assertCanonicalPrekeyAlgorithm(bundle?.signedPrekey?.algorithm, "recipient signed prekey algorithm");
@@ -2046,10 +2057,26 @@
             recipientDeviceId: bundle.recipientDeviceId,
             signedPrekeyKeyId: bundle.signedPrekey.keyId,
             oneTimePrekeyKeyId: Number.isSafeInteger(bundle?.oneTimePrekey?.keyId) ? bundle.oneTimePrekey.keyId : null,
-            claimId: bundle.claimId,
+            claimId,
             senderEphemeralPublicKey: toBase64(localAgreementPublicRaw),
           },
         };
+      }
+
+      function isPrekeyFallbackEligibleError(errorMessage) {
+        if (typeof errorMessage !== "string") {
+          return false;
+        }
+
+        const normalized = errorMessage.toLowerCase();
+
+        return (
+          normalized.includes("prekey bundle") ||
+          normalized.includes("claim") ||
+          normalized.includes("recipient did not return") ||
+          normalized.includes("unable to load") ||
+          normalized.includes("failed to claim")
+        );
       }
 
       async function importAesGcmKey(base64Key, usage) {
@@ -3942,8 +3969,10 @@
           }
 
           let attemptedPrekeyBootstrap = false;
+          let prekeyFallbackReason = "";
+          const hasPrekeyContext = Boolean(recipientUsername && installationId && localDeviceId && remoteDeviceId && messageId);
 
-          if (PREKEY_SESSION_FEATURE_FLAG && recipientUsername && messageId) {
+          if (PREKEY_SESSION_FEATURE_FLAG && hasPrekeyContext) {
             attemptedPrekeyBootstrap = true;
             onStatus?.(`Encrypted (prekey bootstrap): attempting ${CANONICAL_PREKEY_ALGORITHM} bootstrap for selected recipient device...`);
 
@@ -3954,6 +3983,7 @@
                 await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
                   ...(session || {}),
                   ...prekeySession,
+                  prekeyFallbackReason: "",
                   outboundQueue: normalizeOutboundQueue(session),
                 });
                 await saveStoredPrekeyRecord(conversationId, localDeviceId, remoteDeviceId, prekeySession.prekeyRecord);
@@ -3966,14 +3996,28 @@
                     usedLegacyHandshake: false,
                   };
                 }
+
+                throw new Error("Prekey bootstrap was derived but could not be persisted as established.");
               }
-            } catch {
-              // Fall through to legacy handshake path while prekey sessions are feature-flagged.
-              onStatus?.(`Encrypted (handshake fallback): prekey bootstrap unavailable (${CANONICAL_PREKEY_ALGORITHM} required).`);
+              throw new Error("Recipient prekey bundle is unavailable or invalid.");
+            } catch (error) {
+              const reason = error instanceof Error ? error.message : "Unknown prekey bootstrap failure.";
+
+              if (!isPrekeyFallbackEligibleError(reason)) {
+                throw error;
+              }
+
+              prekeyFallbackReason = reason;
             }
+          } else if (PREKEY_SESSION_FEATURE_FLAG) {
+            prekeyFallbackReason = "Prekey bootstrap skipped: missing recipient/device/message context.";
           }
 
-          onStatus?.("Encrypted (handshake fallback): establishing session via handshake...");
+          onStatus?.(
+            prekeyFallbackReason
+              ? `Encrypted (handshake fallback): ${prekeyFallbackReason}`
+              : "Encrypted (handshake fallback): establishing session via handshake..."
+          );
 
           let handshakeId = typeof session?.handshakeId === "string" ? session.handshakeId : "";
 
@@ -3991,6 +4035,7 @@
               ...(session || {}),
               stage: "awaiting_response",
               handshakeId,
+              prekeyFallbackReason,
               outboundQueue: normalizeOutboundQueue(session),
             });
             session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
@@ -4003,6 +4048,7 @@
               usedPrekeyBootstrap: false,
               attemptedPrekeyBootstrap,
               usedLegacyHandshake: true,
+              prekeyFallbackReason,
             };
           }
 
@@ -4024,6 +4070,7 @@
               usedPrekeyBootstrap: false,
               attemptedPrekeyBootstrap,
               usedLegacyHandshake: true,
+              prekeyFallbackReason,
             };
           }
 
@@ -4032,6 +4079,7 @@
             usedPrekeyBootstrap: false,
             attemptedPrekeyBootstrap,
             usedLegacyHandshake: true,
+            prekeyFallbackReason,
           };
         }
 
