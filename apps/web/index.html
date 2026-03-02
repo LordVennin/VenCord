@@ -2132,7 +2132,36 @@
           throw new Error("Recipient device is required for prekey bootstrap.");
         }
 
-        return claimRecipientPrekeyBundle(recipientUsername, installationId, localDeviceId, selectedRecipientDeviceId, messageContext);
+        const claimedBundle = await claimRecipientPrekeyBundle(
+          recipientUsername,
+          installationId,
+          localDeviceId,
+          selectedRecipientDeviceId,
+          messageContext
+        );
+        const claimId = typeof claimedBundle?.claimId === "string" ? claimedBundle.claimId.trim() : "";
+        const signedPrekeyKeyId = Number.isSafeInteger(claimedBundle?.signedPrekey?.keyId) ? claimedBundle.signedPrekey.keyId : null;
+        const oneTimePrekeyKeyId = Number.isSafeInteger(claimedBundle?.oneTimePrekey?.keyId) ? claimedBundle.oneTimePrekey.keyId : null;
+
+        if (!claimId || !Number.isSafeInteger(signedPrekeyKeyId)) {
+          throw new Error("Recipient prekey bundle is missing claim or signed prekey metadata.");
+        }
+
+        return {
+          ...claimedBundle,
+          claimId,
+          signedPrekey: {
+            ...(claimedBundle.signedPrekey || {}),
+            keyId: signedPrekeyKeyId,
+          },
+          oneTimePrekey:
+            claimedBundle?.oneTimePrekey && typeof claimedBundle.oneTimePrekey === "object"
+              ? {
+                  ...claimedBundle.oneTimePrekey,
+                  keyId: oneTimePrekeyKeyId,
+                }
+              : claimedBundle?.oneTimePrekey,
+        };
       }
 
       async function deriveSessionFromRecipientPrekeyBundle(bundle, conversationId, localDeviceId) {
@@ -2146,6 +2175,13 @@
           throw new Error("Recipient prekey bundle claim id is missing.");
         }
 
+        const signedPrekeyKeyId = Number.isSafeInteger(bundle?.signedPrekey?.keyId) ? bundle.signedPrekey.keyId : null;
+
+        if (!Number.isSafeInteger(signedPrekeyKeyId)) {
+          throw new Error("Recipient signed prekey key id is missing.");
+        }
+
+        const oneTimePrekeyKeyId = Number.isSafeInteger(bundle?.oneTimePrekey?.keyId) ? bundle.oneTimePrekey.keyId : null;
         const prekeyAlgorithm = assertCanonicalPrekeyAlgorithm(bundle?.signedPrekey?.algorithm, "recipient signed prekey algorithm");
 
         if (bundle?.oneTimePrekey?.algorithm) {
@@ -2170,7 +2206,7 @@
           localAgreementPublicRaw = await crypto.subtle.exportKey("raw", localAgreement.publicKey);
           bootstrapSalt = await crypto.subtle.digest(
             "SHA-256",
-            new TextEncoder().encode(`${localDeviceRecord.fingerprint || "unknown"}:${bundle.signedPrekey.keyId}:${conversationId}`)
+            new TextEncoder().encode(`${localDeviceRecord.fingerprint || "unknown"}:${signedPrekeyKeyId}:${conversationId}`)
           );
           keys = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "initiator");
         } catch (error) {
@@ -2182,7 +2218,7 @@
 
         return {
           stage: "established",
-          handshakeId: `prekey:${prekeyAlgorithm}:${bundle.recipientDeviceId}:${bundle.signedPrekey.keyId}`,
+          handshakeId: `prekey:${prekeyAlgorithm}:${bundle.recipientDeviceId}:${signedPrekeyKeyId}`,
           identity: {
             fingerprint: typeof bundle.signedPrekey.signature === "string" ? bundle.signedPrekey.signature : "prekey",
             publicJwk: null,
@@ -2198,12 +2234,31 @@
             mode: "bundle",
             algorithm: prekeyAlgorithm,
             recipientDeviceId: bundle.recipientDeviceId,
-            signedPrekeyKeyId: bundle.signedPrekey.keyId,
-            oneTimePrekeyKeyId: Number.isSafeInteger(bundle?.oneTimePrekey?.keyId) ? bundle.oneTimePrekey.keyId : null,
+            signedPrekeyKeyId,
+            oneTimePrekeyKeyId,
             claimId,
             senderEphemeralPublicKey: toBase64(localAgreementPublicRaw),
           },
         };
+      }
+
+      function buildPrekeyOtpkSessionRefSuffix(prekeyRecord) {
+        if (!prekeyRecord || typeof prekeyRecord !== "object") {
+          return "";
+        }
+
+        return Number.isSafeInteger(prekeyRecord.oneTimePrekeyKeyId) ? `:otpk:${prekeyRecord.oneTimePrekeyKeyId}` : "";
+      }
+
+      function appendPrekeyOtpkSessionRefSuffix(baseKeySessionRef, prekeyRecord) {
+        const base = typeof baseKeySessionRef === "string" ? baseKeySessionRef : "";
+        const otpSuffix = buildPrekeyOtpkSessionRefSuffix(prekeyRecord);
+
+        if (!otpSuffix) {
+          return base;
+        }
+
+        return base.endsWith(otpSuffix) ? base : `${base}${otpSuffix}`;
       }
 
       function isPrekeyFallbackEligibleError(error) {
@@ -2266,7 +2321,7 @@
         const prekeyRefSuffix = buildPrekeySessionRefSuffix(prekeyRecord);
         const keySessionRef =
           typeof options.keySessionRef === "string" && options.keySessionRef
-            ? options.keySessionRef
+            ? appendPrekeyOtpkSessionRefSuffix(options.keySessionRef, prekeyRecord)
             : `${session.handshakeId}:epoch:${keyEpoch}${prekeyRefSuffix}`;
 
         return {
@@ -4161,6 +4216,9 @@
               }
 
               const prekeySession = await deriveSessionFromRecipientPrekeyBundle(claimedBundle, conversationId, localDeviceId);
+              if (!prekeySession?.prekeyRecord?.claimId) {
+                throw new Error("Prekey derivation succeeded without claim id traceability metadata.");
+              }
               prekeyBranchOutcome = PREKEY_BRANCH_OUTCOME_SUCCEEDED;
               await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
                 ...(session || {}),
