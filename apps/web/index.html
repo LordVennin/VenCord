@@ -465,8 +465,7 @@
       const PREKEY_BRANCH_OUTCOME_SUCCEEDED = "prekey_succeeded";
       const PREKEY_BRANCH_OUTCOME_UNAVAILABLE = "prekey_attempted_unavailable";
       const PREKEY_BRANCH_OUTCOME_DISABLED = "prekey_disabled";
-      const PREKEY_BRANCH_OUTCOME_MISSING_CONTEXT = "prekey_not_attempted_missing_context";
-      const PREKEY_FALLBACK_REASON_NOT_USED = "prekey bootstrap not used";
+      const PREKEY_BRANCH_OUTCOME_MISSING_CONTEXT = "prekey_skipped_missing_context";
       const PREKEY_UNAVAILABLE_REASON_UNKNOWN = "unknown_prekey_unavailable";
       const DEFAULT_PREKEY_POLICY = {
         oneTimePrekeys: { lowWatermark: 10, targetPoolSize: 100 },
@@ -1630,12 +1629,50 @@
         };
       }
 
-      function buildPrekeyTransitionContext(featureFlagValue, recipientUsername, recipientDeviceId, messageId) {
+      function buildPrekeyContextPresenceFlags(recipientUsername, installationId, messageId, remoteDeviceId) {
+        return {
+          recipientUsername: Boolean(recipientUsername),
+          installationId: Boolean(installationId),
+          messageId: Boolean(messageId),
+          remoteDeviceId: Boolean(remoteDeviceId),
+        };
+      }
+
+      function buildPrekeyRequiredContextMetadata(contextPresenceFlags) {
+        return {
+          recipientUsername: contextPresenceFlags.recipientUsername ? "present" : "missing",
+          installationId: contextPresenceFlags.installationId ? "present" : "missing",
+          messageId: contextPresenceFlags.messageId ? "present" : "missing",
+          remoteDeviceId: contextPresenceFlags.remoteDeviceId ? "present" : "missing",
+        };
+      }
+
+      function getMissingPrekeyContextField(contextPresenceFlags) {
+        if (!contextPresenceFlags.recipientUsername) {
+          return "recipientUsername";
+        }
+        if (!contextPresenceFlags.installationId) {
+          return "installationId";
+        }
+        if (!contextPresenceFlags.messageId) {
+          return "messageId";
+        }
+        if (!contextPresenceFlags.remoteDeviceId) {
+          return "remoteDeviceId";
+        }
+        return "";
+      }
+
+      function buildPrekeyTransitionContext(featureFlagValue, recipientUsername, installationId, messageId, remoteDeviceId, prekeyBranchOutcome) {
+        const contextPresenceFlags = buildPrekeyContextPresenceFlags(recipientUsername, installationId, messageId, remoteDeviceId);
         return {
           featureFlagValue: Boolean(featureFlagValue),
+          prekeyBranchOutcome,
           recipientUsername,
-          recipientDeviceId,
+          installationId,
           messageId,
+          remoteDeviceId,
+          prekeyContextFlags: buildPrekeyRequiredContextMetadata(contextPresenceFlags),
         };
       }
 
@@ -4542,27 +4579,32 @@
           let prekeyBranchOutcome = PREKEY_BRANCH_OUTCOME_DISABLED;
           let prekeyUnavailableReason = "";
           let prekeyUnavailableReasonDetail = "";
-          const hasPrekeyContext = Boolean(recipientUsername && installationId && localDeviceId && remoteDeviceId && messageId);
-          const prekeyTransitionContext = buildPrekeyTransitionContext(
-            PREKEY_SESSION_FEATURE_FLAG,
-            recipientUsername,
-            remoteDeviceId,
-            messageId
-          );
+          const prekeyContextFlags = buildPrekeyContextPresenceFlags(recipientUsername, installationId, messageId, remoteDeviceId);
+          const hasPrekeyContext = prekeyContextFlags.recipientUsername && prekeyContextFlags.installationId && prekeyContextFlags.messageId && prekeyContextFlags.remoteDeviceId;
+          const missingPrekeyContextField = getMissingPrekeyContextField(prekeyContextFlags);
+          const prekeyTransitionContext = () =>
+            buildPrekeyTransitionContext(
+              PREKEY_SESSION_FEATURE_FLAG,
+              recipientUsername,
+              installationId,
+              messageId,
+              remoteDeviceId,
+              prekeyBranchOutcome
+            );
 
           if (PREKEY_SESSION_FEATURE_FLAG && hasPrekeyContext) {
             attemptedPrekeyBootstrap = true;
             prekeyBranchOutcome = PREKEY_BRANCH_OUTCOME_UNAVAILABLE;
             onStatus?.(`Encrypted (prekey bootstrap): attempting ${CANONICAL_PREKEY_ALGORITHM} bootstrap for selected recipient device...`);
             logPrekeyStateTransition("prekey_attempt_started", {
-              ...prekeyTransitionContext,
+              ...prekeyTransitionContext(),
             });
 
             try {
               const claimedBundle = await fetchSelectedRecipientPrekeyBundle(recipientUsername, installationId, localDeviceId, remoteDeviceId, messageId);
               const responseShape = summarizePrekeyFetchResponseShape(claimedBundle, 200);
               logPrekeyStateTransition("prekey_fetch_succeeded", {
-                ...prekeyTransitionContext,
+                ...prekeyTransitionContext(),
                 prekeyFetchResponseShape: responseShape,
               });
 
@@ -4594,7 +4636,7 @@
               });
               await saveStoredPrekeyRecord(conversationId, localDeviceId, remoteDeviceId, validatedPrekeyRecord);
               logPrekeyStateTransition("prekey_derive_succeeded", {
-                ...prekeyTransitionContext,
+                ...prekeyTransitionContext(),
                 prekeyFetchResponseShape: responseShape,
                 fallbackReason: "",
               });
@@ -4616,7 +4658,7 @@
               const normalizedUnavailableReasonDetail =
                 error && typeof error.prekeyUnavailableReasonDetail === "string" ? error.prekeyUnavailableReasonDetail.trim() : "";
               logPrekeyStateTransition("prekey_fallback_selected", {
-                ...prekeyTransitionContext,
+                ...prekeyTransitionContext(),
                 prekeyFetchResponseShape,
                 fallbackReason: reason,
                 prekeyUnavailableReason: normalizedUnavailableReason,
@@ -4628,20 +4670,23 @@
                 throw error;
               }
 
-              prekeyFallbackReason = PREKEY_FALLBACK_REASON_NOT_USED;
+              prekeyFallbackReason = reason;
               prekeyUnavailableReason = normalizedUnavailableReason;
               prekeyUnavailableReasonDetail = normalizedUnavailableReasonDetail;
             }
           } else if (PREKEY_SESSION_FEATURE_FLAG) {
             prekeyBranchOutcome = PREKEY_BRANCH_OUTCOME_MISSING_CONTEXT;
-            prekeyFallbackReason = PREKEY_FALLBACK_REASON_NOT_USED;
+            prekeyFallbackReason = missingPrekeyContextField
+              ? `Prekey bootstrap skipped: missing ${missingPrekeyContextField}.`
+              : "Prekey bootstrap skipped: missing prekey context.";
             logPrekeyStateTransition("prekey_skipped_missing_context", {
-              ...prekeyTransitionContext,
-              fallbackReason: "Prekey bootstrap skipped: missing recipient/device/message context.",
+              ...prekeyTransitionContext(),
+              fallbackReason: prekeyFallbackReason,
+              missingPrekeyContextField,
             });
           } else {
             logPrekeyStateTransition("prekey_disabled", {
-              ...prekeyTransitionContext,
+              ...prekeyTransitionContext(),
             });
           }
 
