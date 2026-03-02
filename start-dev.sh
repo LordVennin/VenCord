@@ -9,6 +9,7 @@ WEB_HOST="${WEB_HOST:-0.0.0.0}"
 WEB_PORT="${WEB_PORT:-3000}"
 API_HOST="${API_HOST:-0.0.0.0}"
 API_PORT="${API_PORT:-3001}"
+ENABLE_PREKEY_SESSIONS="${ENABLE_PREKEY_SESSIONS:-true}"
 
 API_HOST="$(echo "$API_HOST" | xargs)"
 WEB_HOST="$(echo "$WEB_HOST" | xargs)"
@@ -56,11 +57,12 @@ log "Web URL: http://${WEB_HOST}:${WEB_PORT}"
 log "API URL: http://${API_HOST}:${API_PORT}"
 log "WEB_HOST delimiter check: [${WEB_HOST}]"
 log "API_HOST delimiter check: [${API_HOST}]"
+log "ENABLE_PREKEY_SESSIONS: [${ENABLE_PREKEY_SESSIONS}]"
 
-API_HOST="$API_HOST" API_PORT="$API_PORT" npm run start:api &
+API_HOST="$API_HOST" API_PORT="$API_PORT" ENABLE_PREKEY_SESSIONS="$ENABLE_PREKEY_SESSIONS" npm run start:api &
 API_PID=$!
 
-WEB_HOST="$WEB_HOST" WEB_PORT="$WEB_PORT" npm run start:web &
+WEB_HOST="$WEB_HOST" WEB_PORT="$WEB_PORT" ENABLE_PREKEY_SESSIONS="$ENABLE_PREKEY_SESSIONS" npm run start:web &
 WEB_PID=$!
 
 log 'Both services started. Press Ctrl+C to stop.'
