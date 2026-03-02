@@ -486,6 +486,10 @@ test("prekey bundle claim is idempotent across retries and can be linked to an e
   assert.equal(repeatedClaimBody.claimId, firstClaimId);
   assert.deepEqual(repeatedClaimBody.oneTimePrekey, firstOneTimeKey);
 
+  const prekeyLinkedSessionRef = `x3dh:${firstClaimId}:spk:${firstBundleBody.signedPrekey.keyId}:otpk:${firstOneTimeKey?.keyId ?? "none"}`;
+  assert.ok(prekeyLinkedSessionRef.includes(`:${firstClaimId}:`));
+  assert.ok(prekeyLinkedSessionRef.endsWith(`:otpk:${firstOneTimeKey?.keyId ?? "none"}`));
+
   const sendResponse = await fetch(`${API_BASE}/conversations/prekey-conv/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
     method: "POST",
     headers: {
@@ -499,7 +503,7 @@ test("prekey bundle claim is idempotent across retries and can be linked to an e
         envelopeVersion: "v1",
         algorithmVersion: "aead-aes-256-gcm-v1",
         senderDeviceId: sender.deviceId,
-        keySessionRef: `x3dh:${firstClaimId}:spk:${firstBundleBody.signedPrekey.keyId}:otpk:${firstOneTimeKey?.keyId ?? "none"}`,
+        keySessionRef: prekeyLinkedSessionRef,
         nonce: "bm9uY2UtcHJla2V5LTE=",
         ciphertext: "Y2lwaGVydGV4dC1wcmVrZXktMQ==",
         authTag: "YXV0aC10YWctcHJla2V5LTE=",
@@ -552,7 +556,7 @@ test("prekey bundle claim is idempotent across retries and can be linked to an e
   assert.equal(recipientInboxBody.envelopes[0]?.keyEpoch, 0);
   assert.equal(
     recipientInboxBody.envelopes[0]?.keySessionRef,
-    `x3dh:${firstClaimId}:spk:${firstBundleBody.signedPrekey.keyId}:otpk:${firstOneTimeKey?.keyId ?? "none"}`,
+    prekeyLinkedSessionRef,
   );
   assert.ok(Date.parse(recipientInboxBody.envelopes[0]?.createdAt ?? "") > 0);
 
@@ -586,10 +590,84 @@ test("prekey bundle claim is idempotent across retries and can be linked to an e
 
   assert.equal(exhaustedClaimResponse.status, 200);
   const exhaustedClaimBody = (await exhaustedClaimResponse.json()) as {
+    claimId: string;
     oneTimePrekey: { keyId: number; publicKey: string; status: string } | null;
   };
 
+  assert.equal(exhaustedClaimBody.claimId, "claim-prekey-3");
   assert.equal(exhaustedClaimBody.oneTimePrekey, null);
+
+  const fallbackSessionRef = `x3dh:${exhaustedClaimBody.claimId}:spk:${firstBundleBody.signedPrekey.keyId}:otpk:none`;
+  assert.ok(fallbackSessionRef.endsWith(":otpk:none"));
+
+  const fallbackSendResponse = await fetch(`${API_BASE}/conversations/prekey-conv/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({
+      receiverDeviceId: recipient.deviceId,
+      envelope: {
+        envelopeVersion: "v1",
+        algorithmVersion: "aead-aes-256-gcm-v1",
+        senderDeviceId: sender.deviceId,
+        keySessionRef: fallbackSessionRef,
+        nonce: "bm9uY2UtcHJla2V5LWZhbGxiYWNrLTE=",
+        ciphertext: "Y2lwaGVydGV4dC1wcmVrZXktZmFsbGJhY2stMQ==",
+        authTag: "YXV0aC10YWctcHJla2V5LWZhbGxiYWNrLTE=",
+        aad: {
+          conversationId: "prekey-conv",
+          senderId: sender.deviceId,
+          messageId: "prekey-msg-fallback-1",
+          timestampBucket: "2026-03-06T14:01Z",
+        },
+        ratchet: {
+          messageCounter: 2,
+          receiveCounterHint: 1,
+          keyEpoch: 0,
+        },
+      },
+    }),
+  });
+
+  assert.equal(fallbackSendResponse.status, 201);
+
+  const recipientInboxAfterFallbackResponse = await fetch(
+    `${API_BASE}/devices/${encodeURIComponent(recipient.deviceId)}/inbox?installationId=${encodeURIComponent(recipient.installationId)}&conversationId=${encodeURIComponent("prekey-conv")}&senderDeviceId=${encodeURIComponent(sender.deviceId)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${recipient.token}`,
+        "x-device-id": recipient.deviceId,
+      },
+    },
+  );
+
+  assert.equal(recipientInboxAfterFallbackResponse.status, 200);
+  const recipientInboxAfterFallbackBody = (await recipientInboxAfterFallbackResponse.json()) as {
+    count: number;
+    envelopes: Array<{ messageId: string; keySessionRef: string }>;
+  };
+
+  assert.equal(recipientInboxAfterFallbackBody.count, 2);
+  const fallbackEnvelope = recipientInboxAfterFallbackBody.envelopes.find((envelope) => envelope.messageId === "prekey-msg-fallback-1");
+  assert.ok(fallbackEnvelope);
+  assert.equal(fallbackEnvelope?.keySessionRef, fallbackSessionRef);
+
+  const handshakePollResponse = await fetch(
+    `${API_BASE}/conversations/${encodeURIComponent("prekey-conv")}/handshake?installationId=${encodeURIComponent(recipient.installationId)}&senderDeviceId=${encodeURIComponent(sender.deviceId)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${recipient.token}`,
+        "x-device-id": recipient.deviceId,
+      },
+    },
+  );
+
+  assert.equal(handshakePollResponse.status, 200);
+  const handshakePollBody = (await handshakePollResponse.json()) as { count: number };
+  assert.equal(handshakePollBody.count, 0);
 });
 
 test("prekey endpoints return feature-disabled error with capability metadata when PREKEYS_ENABLED is false", async (t) => {
