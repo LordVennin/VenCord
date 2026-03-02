@@ -465,6 +465,7 @@
       const PREKEY_BRANCH_OUTCOME_DISABLED = "prekey_disabled";
       const PREKEY_BRANCH_OUTCOME_MISSING_CONTEXT = "prekey_not_attempted_missing_context";
       const PREKEY_FALLBACK_REASON_NOT_USED = "prekey bootstrap not used";
+      const PREKEY_UNAVAILABLE_REASON_UNKNOWN = "unknown_prekey_unavailable";
       const DEFAULT_PREKEY_POLICY = {
         oneTimePrekeys: { lowWatermark: 10, targetPoolSize: 100 },
         signedPrekey: { maxAgeDays: 30 },
@@ -1366,6 +1367,7 @@
         const claimId = typeof prekeyRecord?.claimId === "string" ? prekeyRecord.claimId : "";
         const prekeyBranchOutcome = typeof session?.prekeyBranchOutcome === "string" ? session.prekeyBranchOutcome : "";
         const prekeyFallbackReason = typeof session?.prekeyFallbackReason === "string" ? session.prekeyFallbackReason : "";
+        const prekeyUnavailableReason = typeof session?.prekeyUnavailableReason === "string" ? session.prekeyUnavailableReason : "";
         const prekeyBootstrapSucceeded = prekeyBranchOutcome === PREKEY_BRANCH_OUTCOME_SUCCEEDED;
         const claimIdSuffix = prekeyBootstrapSucceeded && claimId ? claimId.slice(-8) : "";
         const keySessionRefSuffix = prekeyBootstrapSucceeded ? buildPrekeySessionRefSuffix(prekeyRecord) : "";
@@ -1386,6 +1388,7 @@
           keySessionRefSuffix,
           prekeyBranchOutcome,
           fallbackReason,
+          prekeyUnavailableReason,
         };
       }
 
@@ -1393,11 +1396,44 @@
         const metadata = getSessionSupportMetadata(session);
         const prekeyFeatureFlagSegment = ` ${PREKEY_FEATURE_FLAG_DEBUG_LABEL}`;
         const prekeyOutcomeSegment = metadata.prekeyBranchOutcome ? ` prekeyOutcome=${metadata.prekeyBranchOutcome}` : "";
+        const prekeyUnavailableReasonSegment = metadata.prekeyUnavailableReason
+          ? ` prekeyUnavailableReason=${metadata.prekeyUnavailableReason}`
+          : "";
         if (metadata.prekeyBootstrapSucceeded) {
-          return `debug: claimIdSuffix=${metadata.claimIdSuffix || "none"} keySessionRefSuffix=${metadata.keySessionRefSuffix || "none"}${prekeyOutcomeSegment}${prekeyFeatureFlagSegment}`;
+          return `debug: claimIdSuffix=${metadata.claimIdSuffix || "none"} keySessionRefSuffix=${metadata.keySessionRefSuffix || "none"}${prekeyOutcomeSegment}${prekeyUnavailableReasonSegment}${prekeyFeatureFlagSegment}`;
         }
 
-        return `debug: claimIdSuffix=none keySessionRefSuffix=none${prekeyOutcomeSegment}${prekeyFeatureFlagSegment} fallbackReason=${metadata.fallbackReason}`;
+        return `debug: claimIdSuffix=none keySessionRefSuffix=none${prekeyOutcomeSegment}${prekeyUnavailableReasonSegment}${prekeyFeatureFlagSegment} fallbackReason=${metadata.fallbackReason}`;
+      }
+
+      function normalizePrekeyUnavailableReason(error) {
+        if (!error || typeof error !== "object") {
+          return PREKEY_UNAVAILABLE_REASON_UNKNOWN;
+        }
+
+        const category = typeof error.prekeyFallbackCategory === "string" ? error.prekeyFallbackCategory : "";
+        const message = error instanceof Error ? error.message.toLowerCase() : "";
+
+        if (category === "endpoint_non_200") {
+          return "claim_failed_non_200";
+        }
+
+        if (category === "payload_missing_required_signed_prekey_fields") {
+          return "bundle_missing_signed_prekey";
+        }
+
+        if (
+          message.includes("x25519") &&
+          (message.includes("unavailable") || message.includes("not supported") || message.includes("runtime"))
+        ) {
+          return "x25519_not_supported";
+        }
+
+        if (message.includes("expected x25519") || message.includes("prekey algorithm") || message.includes("algorithm")) {
+          return "algorithm_mismatch";
+        }
+
+        return PREKEY_UNAVAILABLE_REASON_UNKNOWN;
       }
 
       function summarizePrekeyFetchResponseShape(payload, status = null) {
@@ -4184,6 +4220,7 @@
           let attemptedPrekeyBootstrap = false;
           let prekeyFallbackReason = "";
           let prekeyBranchOutcome = PREKEY_BRANCH_OUTCOME_DISABLED;
+          let prekeyUnavailableReason = "";
           const hasPrekeyContext = Boolean(recipientUsername && installationId && localDeviceId && remoteDeviceId && messageId);
           const prekeyTransitionContext = buildPrekeyTransitionContext(
             PREKEY_SESSION_FEATURE_FLAG,
@@ -4225,6 +4262,7 @@
                 ...prekeySession,
                 prekeyBranchOutcome,
                 prekeyFallbackReason: "",
+                prekeyUnavailableReason: "",
                 outboundQueue: normalizeOutboundQueue(session),
               });
               await saveStoredPrekeyRecord(conversationId, localDeviceId, remoteDeviceId, prekeySession.prekeyRecord);
@@ -4247,10 +4285,12 @@
             } catch (error) {
               const reason = error instanceof Error ? error.message : "Unknown prekey bootstrap failure.";
               const prekeyFetchResponseShape = error && typeof error === "object" ? error.prekeyFetchResponseShape : null;
+              const normalizedUnavailableReason = normalizePrekeyUnavailableReason(error);
               logPrekeyStateTransition("prekey_fallback_selected", {
                 ...prekeyTransitionContext,
                 prekeyFetchResponseShape,
                 fallbackReason: reason,
+                prekeyUnavailableReason: normalizedUnavailableReason,
                 fallbackCategory: error && typeof error === "object" ? error.prekeyFallbackCategory || "unknown" : "unknown",
               });
 
@@ -4259,6 +4299,7 @@
               }
 
               prekeyFallbackReason = PREKEY_FALLBACK_REASON_NOT_USED;
+              prekeyUnavailableReason = normalizedUnavailableReason;
             }
           } else if (PREKEY_SESSION_FEATURE_FLAG) {
             prekeyBranchOutcome = PREKEY_BRANCH_OUTCOME_MISSING_CONTEXT;
@@ -4275,7 +4316,7 @@
 
           onStatus?.(
             prekeyFallbackReason
-              ? `Encrypted (handshake fallback): ${prekeyFallbackReason}`
+              ? `Encrypted (handshake fallback): ${prekeyFallbackReason}${prekeyUnavailableReason ? ` [debug: prekeyUnavailableReason=${prekeyUnavailableReason}]` : ""}`
               : "Encrypted (handshake fallback): establishing session via handshake..."
           );
 
@@ -4297,6 +4338,7 @@
               handshakeId,
               prekeyBranchOutcome,
               prekeyFallbackReason,
+              prekeyUnavailableReason,
               outboundQueue: normalizeOutboundQueue(session),
             });
             session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
@@ -4305,6 +4347,7 @@
               ...(session || {}),
               prekeyBranchOutcome,
               prekeyFallbackReason,
+              prekeyUnavailableReason,
               outboundQueue: normalizeOutboundQueue(session),
             });
             session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
