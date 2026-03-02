@@ -29,14 +29,75 @@ const webAppPaths = new Set(["/", "/login", "/register", "/app", "/device-setup"
 const PREKEYS_ENABLED = (process.env.PREKEYS_ENABLED ?? "false").trim().toLowerCase() === "true";
 const ENABLE_PREKEY_SESSIONS = String(process.env.ENABLE_PREKEY_SESSIONS ?? "false").trim().toLowerCase();
 const CANONICAL_PREKEY_ALGORITHM = "x25519";
+const PREKEY_OTPK_LOW_WATERMARK = Number.parseInt(process.env.PREKEY_OTPK_LOW_WATERMARK ?? "10", 10);
+const PREKEY_OTPK_TARGET_POOL_SIZE = Number.parseInt(process.env.PREKEY_OTPK_TARGET_POOL_SIZE ?? "100", 10);
+const PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS = Number.parseInt(process.env.PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS ?? "30", 10);
+const PREKEY_SIGNED_PREKEY_MAX_AGE_MS = Math.max(PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS, 1) * 24 * 60 * 60 * 1000;
 
-function buildResponseMeta(): { capabilities: { prekeysEnabled: boolean; prekeys: boolean; prekeyAlgorithm: string } } {
+function getPrekeyPolicy() {
+  return {
+    oneTimePrekeys: {
+      lowWatermark: Math.max(PREKEY_OTPK_LOW_WATERMARK, 0),
+      targetPoolSize: Math.max(PREKEY_OTPK_TARGET_POOL_SIZE, 1),
+    },
+    signedPrekey: {
+      maxAgeDays: Math.max(PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS, 1),
+    },
+  };
+}
+
+function getDevicePrekeyHealth(userId: string, deviceId: string): {
+  remainingUnusedOneTimePrekeys: number;
+  needsRefill?: boolean;
+  needsSignedPrekeyRotation?: boolean;
+} {
+  const remainingUnusedOneTimePrekeysRow = db.prepare(
+    `
+      SELECT COUNT(*) as count
+      FROM device_one_time_prekeys
+      WHERE user_id = ?
+        AND device_id = ?
+        AND status = 'unused'
+    `,
+  ).get(userId, deviceId) as { count: number };
+
+  const signedPrekeyRow = db.prepare(
+    `
+      SELECT created_at as createdAt
+      FROM device_signed_prekeys
+      WHERE user_id = ?
+        AND device_id = ?
+        AND status = 'current'
+      LIMIT 1
+    `,
+  ).get(userId, deviceId) as { createdAt: string } | undefined;
+
+  const policy = getPrekeyPolicy();
+  const needsSignedPrekeyRotation = signedPrekeyRow
+    ? Date.now() - Date.parse(signedPrekeyRow.createdAt) >= PREKEY_SIGNED_PREKEY_MAX_AGE_MS
+    : true;
+
+  return {
+    remainingUnusedOneTimePrekeys: remainingUnusedOneTimePrekeysRow.count,
+    needsRefill: remainingUnusedOneTimePrekeysRow.count < policy.oneTimePrekeys.lowWatermark,
+    needsSignedPrekeyRotation,
+  };
+}
+
+function buildResponseMeta(): {
+  capabilities: { prekeysEnabled: boolean; prekeys: boolean; prekeyAlgorithm: string };
+  prekeyPolicy: {
+    oneTimePrekeys: { lowWatermark: number; targetPoolSize: number };
+    signedPrekey: { maxAgeDays: number };
+  };
+} {
   return {
     capabilities: {
       prekeysEnabled: PREKEYS_ENABLED,
       prekeys: PREKEYS_ENABLED,
       prekeyAlgorithm: CANONICAL_PREKEY_ALGORITHM,
     },
+    prekeyPolicy: getPrekeyPolicy(),
   };
 }
 
@@ -1424,15 +1485,7 @@ const server = createServer(async (req, res) => {
 
         db.exec("COMMIT;");
 
-        const availableCountRow = db.prepare(
-          `
-            SELECT COUNT(*) as count
-            FROM device_one_time_prekeys
-            WHERE device_id = ?
-              AND user_id = ?
-              AND status = 'unused'
-          `,
-        ).get(deviceContext.deviceId, session.userId) as { count: number };
+        const prekeyHealth = getDevicePrekeyHealth(session.userId, deviceContext.deviceId);
 
         sendJson(res, 200, {
           deviceId: deviceContext.deviceId,
@@ -1443,8 +1496,9 @@ const server = createServer(async (req, res) => {
           },
           oneTimePrekeys: {
             uploaded: payload.oneTimePrekeys.length,
-            available: availableCountRow.count,
+            available: prekeyHealth.remainingUnusedOneTimePrekeys,
           },
+          prekeyHealth,
           meta: buildResponseMeta(),
         });
         return;
@@ -1769,6 +1823,8 @@ const server = createServer(async (req, res) => {
           }
         : null,
       deviceId: device?.id ?? null,
+      prekeyHealth: device && PREKEYS_ENABLED ? getDevicePrekeyHealth(session.userId, device.id) : null,
+      meta: buildResponseMeta(),
     });
     return;
   }

@@ -85,13 +85,24 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
   assert.equal(successBody.tokenType, "Bearer");
   assert.equal(typeof successBody.accessToken, "string");
   assert.equal(typeof successBody.expiresIn, "number");
-  assert.deepEqual(successBody.meta, {
+  const expectedMeta = {
     capabilities: {
       prekeysEnabled: false,
       prekeys: false,
       prekeyAlgorithm: "x25519",
     },
-  });
+    prekeyPolicy: {
+      oneTimePrekeys: {
+        lowWatermark: 10,
+        targetPoolSize: 100,
+      },
+      signedPrekey: {
+        maxAgeDays: 30,
+      },
+    },
+  };
+
+  assert.deepEqual(successBody.meta, expectedMeta);
   assert.deepEqual(successBody.user, {
     id: (successBody.user as Record<string, string>).id,
     username: "login_user",
@@ -109,13 +120,7 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
   assert.equal(meBody.id, (successBody.user as Record<string, string>).id);
   assert.equal(meBody.username, "login_user");
   assert.equal(meBody.displayName, "Login User");
-  assert.deepEqual(meBody.meta, {
-    capabilities: {
-      prekeysEnabled: false,
-      prekeys: false,
-      prekeyAlgorithm: "x25519",
-    },
-  });
+  assert.deepEqual(meBody.meta, expectedMeta);
 
   const authMeResponse = await fetch(`${API_BASE}/auth/me`, {
     headers: {
@@ -128,13 +133,7 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
   assert.equal(authMeBody.id, (successBody.user as Record<string, string>).id);
   assert.equal(authMeBody.username, "login_user");
   assert.equal(authMeBody.displayName, "Login User");
-  assert.deepEqual(authMeBody.meta, {
-    capabilities: {
-      prekeysEnabled: false,
-      prekeys: false,
-      prekeyAlgorithm: "x25519",
-    },
-  });
+  assert.deepEqual(authMeBody.meta, expectedMeta);
 
   const cookieMeResponse = await fetch(`${API_BASE}/auth/me`, {
     headers: {
@@ -147,13 +146,7 @@ test("POST /auth/login returns JWT payload and INVALID_CREDENTIALS for bad crede
   assert.equal(cookieMeBody.id, (successBody.user as Record<string, string>).id);
   assert.equal(cookieMeBody.username, "login_user");
   assert.equal(cookieMeBody.displayName, "Login User");
-  assert.deepEqual(cookieMeBody.meta, {
-    capabilities: {
-      prekeysEnabled: false,
-      prekeys: false,
-      prekeyAlgorithm: "x25519",
-    },
-  });
+  assert.deepEqual(cookieMeBody.meta, expectedMeta);
 
   const wrongPasswordResponse = await fetch(`${API_BASE}/auth/login`, {
     method: "POST",
