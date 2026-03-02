@@ -423,6 +423,9 @@
         showPrivateKeyDebug: "__SHOW_PRIVATE_KEY_DEBUG__",
         enablePrekeySessions: "__ENABLE_PREKEY_SESSIONS__",
       };
+      window.__APP_RUNTIME_ENV_BOOTSTRAP__ = {
+        enablePrekeySessions: "__ENABLE_PREKEY_SESSIONS_BOOTSTRAP__",
+      };
     </script>
     <script type="module">
       import React, { useMemo, useState } from "https://esm.sh/react@18.3.1";
@@ -448,9 +451,12 @@
       const QUEUE_FAILURE_BACKOFF_CAP_MS = 2500;
       const QUEUE_STOP_FLUSH_ON_ERROR = false;
       const LEGACY_SESSION_MIGRATION_NOTICE_KEY = "handoff_migration_note_v2_shown";
+      const PREKEY_RUNTIME_PLACEHOLDER_TOKEN = "__ENABLE_PREKEY_SESSIONS__";
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
+      const STATIC_RUNTIME_ENV = window.__APP_RUNTIME_ENV_BOOTSTRAP__ ?? window.__STATIC_RUNTIME_ENV__ ?? {};
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
-      const PREKEY_SESSION_FEATURE_FLAG = parseBooleanRuntimeFlag(RUNTIME_ENV.enablePrekeySessions, false);
+      const PREKEY_SESSION_FEATURE_FLAG = resolvePrekeySessionFeatureFlag();
+      const PREKEY_FEATURE_FLAG_DEBUG_LABEL = `prekeyFeatureFlag=${PREKEY_SESSION_FEATURE_FLAG ? "enabled" : "disabled"}`;
       const CANONICAL_PREKEY_ALGORITHM = "x25519";
       const X25519_WEBCRYPTO_NAME = "X25519";
       const PREKEY_MAINTENANCE_STORAGE_PREFIX = "device_prekey_maintenance_v1";
@@ -480,6 +486,11 @@
       }
 
       function parseBooleanRuntimeFlag(value, fallback = false) {
+        const parsed = parseBooleanRuntimeFlagValue(value);
+        return parsed === null ? fallback : parsed;
+      }
+
+      function parseBooleanRuntimeFlagValue(value) {
         if (typeof value === "boolean") {
           return value;
         }
@@ -494,7 +505,30 @@
           }
         }
 
-        return fallback;
+        return null;
+      }
+
+      function getRuntimePrekeyFlagFromQueryParam() {
+        const query = new URL(window.location.href).searchParams;
+        return query.get("prekeyFeatureFlag") ?? query.get("enablePrekeySessions");
+      }
+
+      function resolvePrekeySessionFeatureFlag() {
+        const runtimePrekeyCandidate = isUnreplacedRuntimeToken(RUNTIME_ENV.enablePrekeySessions) ? null : RUNTIME_ENV.enablePrekeySessions;
+        const staticBootstrapCandidate = isUnreplacedRuntimeToken(STATIC_RUNTIME_ENV.enablePrekeySessions)
+          ? null
+          : STATIC_RUNTIME_ENV.enablePrekeySessions;
+        const queryParamCandidate = getRuntimePrekeyFlagFromQueryParam();
+
+        const resolved = [runtimePrekeyCandidate, staticBootstrapCandidate, queryParamCandidate]
+          .map((candidate) => parseBooleanRuntimeFlagValue(candidate))
+          .find((candidate) => candidate !== null);
+
+        return typeof resolved === "boolean" ? resolved : false;
+      }
+
+      function isUnreplacedRuntimeToken(value) {
+        return typeof value === "string" && value.trim() === PREKEY_RUNTIME_PLACEHOLDER_TOKEN;
       }
 
       function getRouteData() {
@@ -1356,12 +1390,13 @@
 
       function formatSessionSupportMetadata(session) {
         const metadata = getSessionSupportMetadata(session);
+        const prekeyFeatureFlagSegment = ` ${PREKEY_FEATURE_FLAG_DEBUG_LABEL}`;
         const prekeyOutcomeSegment = metadata.prekeyBranchOutcome ? ` prekeyOutcome=${metadata.prekeyBranchOutcome}` : "";
         if (metadata.prekeyBootstrapSucceeded) {
-          return `debug: claimIdSuffix=${metadata.claimIdSuffix || "none"} keySessionRefSuffix=${metadata.keySessionRefSuffix || "none"}${prekeyOutcomeSegment}`;
+          return `debug: claimIdSuffix=${metadata.claimIdSuffix || "none"} keySessionRefSuffix=${metadata.keySessionRefSuffix || "none"}${prekeyOutcomeSegment}${prekeyFeatureFlagSegment}`;
         }
 
-        return `debug: claimIdSuffix=none keySessionRefSuffix=none${prekeyOutcomeSegment} fallbackReason=${metadata.fallbackReason}`;
+        return `debug: claimIdSuffix=none keySessionRefSuffix=none${prekeyOutcomeSegment}${prekeyFeatureFlagSegment} fallbackReason=${metadata.fallbackReason}`;
       }
 
       function summarizePrekeyFetchResponseShape(payload, status = null) {
@@ -4072,6 +4107,7 @@
           }
 
           nextBadges.push({ key: "support-metadata", className: "queued", label: supportMetadataLabel });
+          nextBadges.push({ key: "prekey-feature-flag", className: "queued", label: PREKEY_FEATURE_FLAG_DEBUG_LABEL });
 
           setQueueFailureCount(failedCount);
           setShowQueueRetryResetHint(failedCount > 0);
@@ -4803,6 +4839,7 @@
                       ),
                     recipientError && React.createElement("div", { className: "error-box" }, recipientError),
                     React.createElement("div", { className: "timestamp" }, `Conversation ID: ${conversationId || "Unavailable"}`),
+                    React.createElement("div", { className: "timestamp" }, PREKEY_FEATURE_FLAG_DEBUG_LABEL),
                     React.createElement(
                       "label",
                       null,
