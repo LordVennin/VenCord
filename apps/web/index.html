@@ -2951,6 +2951,20 @@
         };
       }
 
+      async function fetchAuthSessionStatus() {
+        const response = await fetch("/auth/me");
+
+        if (response.status === 401) {
+          return { status: "unauthorized" };
+        }
+
+        if (!response.ok) {
+          return { status: "error" };
+        }
+
+        return { status: "ok" };
+      }
+
 
       async function ensureKnownDeviceKeyMaterial(status) {
         if (!status || status.status !== "ok" || !status.isKnown) {
@@ -5195,6 +5209,23 @@
 
           async function runGuard() {
             setGateStatus("checking");
+
+            const authStatus = await fetchAuthSessionStatus().catch(() => ({ status: "error" }));
+
+            if (!isActive) {
+              return;
+            }
+
+            if (authStatus.status === "unauthorized") {
+              setGateStatus("blocked");
+              navigate("/login");
+              return;
+            }
+
+            if (authStatus.status === "error") {
+              setGateStatus("blocked");
+              return;
+            }
 
             const status = await fetchCurrentDeviceStatus().catch(() => ({ status: "error" }));
 
