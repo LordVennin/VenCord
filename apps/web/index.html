@@ -1493,6 +1493,19 @@
         );
       }
 
+      const MAX_INBOUND_SYNC_RECOVERY_ATTEMPTS = 1;
+
+      function getInboundSyncRecoveryMetadata(session) {
+        const metadata = session && typeof session === "object" && session.syncFailureMetadata && typeof session.syncFailureMetadata === "object"
+          ? session.syncFailureMetadata
+          : null;
+
+        return {
+          failureReason: typeof metadata?.failureReason === "string" ? metadata.failureReason : "",
+          retryAttempts: Number.isFinite(Number(metadata?.retryAttempts)) ? Math.max(0, Number(metadata.retryAttempts)) : 0,
+        };
+      }
+
       function getSessionSupportMetadata(session) {
         const prekeyRecord = readStoredPrekeyRecord(session);
         const claimId = typeof prekeyRecord?.claimId === "string" ? prekeyRecord.claimId : "";
@@ -4952,7 +4965,7 @@
             return;
           }
 
-          try {
+          async function runInboundSyncOnce() {
             setChatError("");
             const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
             const reconciled = await reconcileOutboundQueue(conversationId, localDeviceId, selectedRecipientDeviceId);
@@ -5045,26 +5058,85 @@
             }
 
             if (nextMessages.length > 0) {
-              await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, session);
+              await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
+                ...session,
+                syncFailureMetadata: {
+                  failureReason: "",
+                  retryAttempts: 0,
+                },
+              });
               setMessages((current) => [...current, ...nextMessages]);
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
               await refreshConversationSummaries();
             }
+          }
+
+          try {
+            await runInboundSyncOnce();
           } catch (error) {
             const message = error instanceof Error ? error.message : "Unable to sync messages.";
+            const recoverable = isRecoverableSessionErrorMessage(message);
+            const session = await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
+            const previousMetadata = getInboundSyncRecoveryMetadata(session);
+            const nextRetryAttempts = previousMetadata.retryAttempts + 1;
 
-            if (message.includes("Session keys are out of sync")) {
+            if (recoverable && nextRetryAttempts <= MAX_INBOUND_SYNC_RECOVERY_ATTEMPTS) {
+              const resetStage = message.toLowerCase().includes("counter") ? "pending_init" : "awaiting_response";
               await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
-                stage: "stale",
+                ...(session || {}),
+                stage: resetStage,
                 handshakeId: "",
+                ratchet: {
+                  sendCounter: 0,
+                  receiveCounter: 0,
+                  keyEpoch: 0,
+                  skippedMessageKeys: {},
+                },
+                syncFailureMetadata: {
+                  failureReason: message,
+                  retryAttempts: nextRetryAttempts,
+                },
+                outboundQueue: normalizeOutboundQueue(session),
               });
+
+              try {
+                const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
+                await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId, {
+                  recipientUsername: normalizedRecipientUsername,
+                  messageId: generateMessageId(),
+                  onStatus: setChatStatus,
+                  waitForHandshakeResponse: false,
+                });
+                await runInboundSyncOnce();
+                setShowSessionResetHint(false);
+                return;
+              } catch (retryError) {
+                const retryMessage = retryError instanceof Error ? retryError.message : "Unable to sync messages.";
+                await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
+                  ...(await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId) || {}),
+                  syncFailureMetadata: {
+                    failureReason: retryMessage,
+                    retryAttempts: nextRetryAttempts,
+                  },
+                });
+                setShowSessionResetHint(true);
+                setChatError(`${retryMessage} If this persists, use "Reset encrypted session" to recover locally and force a fresh handshake on next send.`);
+                return;
+              }
             }
 
-            const recoverable = isRecoverableSessionErrorMessage(message);
+            await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
+              ...(session || {}),
+              syncFailureMetadata: {
+                failureReason: message,
+                retryAttempts: nextRetryAttempts,
+              },
+            });
+
             setShowSessionResetHint(recoverable);
             setChatError(
               recoverable
-                ? `${message} You can use "Reset encrypted session" to recover locally and force a fresh handshake on next send.`
+                ? `${message} If this persists, use "Reset encrypted session" to recover locally and force a fresh handshake on next send.`
                 : message
             );
           } finally {
