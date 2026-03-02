@@ -345,7 +345,7 @@ test("sender can store encrypted message while recipient is offline and recipien
   assert.equal(inboxBody.envelopes[0]?.envelope.aad.messageId, "offline-msg-1");
 });
 
-test("prekey endpoints require auth, return expected bundle shape, and consume one-time prekeys once per claim id", async (t) => {
+test("prekey bundle claim is idempotent across retries and can be linked to an encrypted envelope delivery", async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
   const databasePath = join(tempDir, "api.sqlite");
 
@@ -453,6 +453,7 @@ test("prekey endpoints require auth, return expected bundle shape, and consume o
     identityKey: null;
     signedPrekey: { keyId: number; publicKey: string; signature: string; status: string };
     oneTimePrekey: { keyId: number; publicKey: string; status: string } | null;
+    meta: { capabilities: { prekeysEnabled: boolean; prekeys: boolean } };
   };
 
   assert.equal(firstBundleBody.recipientDeviceId, recipient.deviceId);
@@ -462,6 +463,8 @@ test("prekey endpoints require auth, return expected bundle shape, and consume o
   assert.equal(firstBundleBody.signedPrekey.publicKey, "signed-public-key");
   assert.equal(firstBundleBody.signedPrekey.signature, "signed-signature");
   assert.equal(firstBundleBody.signedPrekey.status, "current");
+  assert.equal(firstBundleBody.meta.capabilities.prekeysEnabled, true);
+  assert.equal(firstBundleBody.meta.capabilities.prekeys, true);
   assert.ok(firstBundleBody.oneTimePrekey);
   const firstOneTimeKey = firstBundleBody.oneTimePrekey;
 
@@ -477,9 +480,81 @@ test("prekey endpoints require auth, return expected bundle shape, and consume o
 
   assert.equal(repeatedClaimResponse.status, 200);
   const repeatedClaimBody = (await repeatedClaimResponse.json()) as {
+    claimId: string;
     oneTimePrekey: { keyId: number; publicKey: string; status: string } | null;
   };
+  assert.equal(repeatedClaimBody.claimId, firstClaimId);
   assert.deepEqual(repeatedClaimBody.oneTimePrekey, firstOneTimeKey);
+
+  const sendResponse = await fetch(`${API_BASE}/conversations/prekey-conv/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({
+      receiverDeviceId: recipient.deviceId,
+      envelope: {
+        envelopeVersion: "v1",
+        algorithmVersion: "aead-aes-256-gcm-v1",
+        senderDeviceId: sender.deviceId,
+        keySessionRef: `x3dh:${firstClaimId}:spk:${firstBundleBody.signedPrekey.keyId}:otpk:${firstOneTimeKey?.keyId ?? "none"}`,
+        nonce: "bm9uY2UtcHJla2V5LTE=",
+        ciphertext: "Y2lwaGVydGV4dC1wcmVrZXktMQ==",
+        authTag: "YXV0aC10YWctcHJla2V5LTE=",
+        aad: {
+          conversationId: "prekey-conv",
+          senderId: sender.deviceId,
+          messageId: "prekey-msg-1",
+          timestampBucket: "2026-03-06T14:00Z",
+        },
+        ratchet: {
+          messageCounter: 1,
+          receiveCounterHint: 0,
+          keyEpoch: 0,
+        },
+      },
+    }),
+  });
+
+  assert.equal(sendResponse.status, 201);
+
+  const recipientInboxResponse = await fetch(
+    `${API_BASE}/devices/${encodeURIComponent(recipient.deviceId)}/inbox?installationId=${encodeURIComponent(recipient.installationId)}&conversationId=${encodeURIComponent("prekey-conv")}&senderDeviceId=${encodeURIComponent(sender.deviceId)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${recipient.token}`,
+        "x-device-id": recipient.deviceId,
+      },
+    },
+  );
+
+  assert.equal(recipientInboxResponse.status, 200);
+  const recipientInboxBody = (await recipientInboxResponse.json()) as {
+    count: number;
+    envelopes: Array<{
+      messageId: string;
+      keySessionRef: string;
+      keyEpoch: number;
+      messageCounter: number;
+      receiveCounterHint: number;
+      createdAt: string;
+      envelope: { aad: { messageId: string } };
+    }>;
+  };
+
+  assert.equal(recipientInboxBody.count, 1);
+  assert.equal(recipientInboxBody.envelopes[0]?.messageId, "prekey-msg-1");
+  assert.equal(recipientInboxBody.envelopes[0]?.envelope.aad.messageId, "prekey-msg-1");
+  assert.equal(recipientInboxBody.envelopes[0]?.messageCounter, 1);
+  assert.equal(recipientInboxBody.envelopes[0]?.receiveCounterHint, 0);
+  assert.equal(recipientInboxBody.envelopes[0]?.keyEpoch, 0);
+  assert.equal(
+    recipientInboxBody.envelopes[0]?.keySessionRef,
+    `x3dh:${firstClaimId}:spk:${firstBundleBody.signedPrekey.keyId}:otpk:${firstOneTimeKey?.keyId ?? "none"}`,
+  );
+  assert.ok(Date.parse(recipientInboxBody.envelopes[0]?.createdAt ?? "") > 0);
 
   const secondClaimResponse = await fetch(
     `${API_BASE}/users/${encodeURIComponent(recipient.username)}/prekey-bundle?installationId=${encodeURIComponent(sender.installationId)}&claimId=claim-prekey-2&recipientDeviceId=${encodeURIComponent(recipient.deviceId)}`,
@@ -515,6 +590,78 @@ test("prekey endpoints require auth, return expected bundle shape, and consume o
   };
 
   assert.equal(exhaustedClaimBody.oneTimePrekey, null);
+});
+
+test("prekey endpoints return feature-disabled error with capability metadata when PREKEYS_ENABLED is false", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+      PREKEYS_ENABLED: "false",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const registerResponse = await fetch(`${API_BASE}/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "disabled_sender", displayName: "disabled_sender", password: "supersecret" }),
+  });
+  assert.equal(registerResponse.status, 201);
+
+  const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "disabled_sender", password: "supersecret", installationId: "disabled-install" }),
+  });
+  assert.equal(loginResponse.status, 200);
+  const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
+
+  const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ deviceName: "disabled-device", installationId: "disabled-install" }),
+  });
+  assert.equal(deviceResponse.status, 201);
+  const deviceId = ((await deviceResponse.json()) as { deviceId: string }).deviceId;
+
+  const uploadResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(deviceId)}/prekeys?installationId=disabled-install`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      "x-device-id": deviceId,
+    },
+    body: JSON.stringify({
+      signedPrekey: { keyId: 10, algorithm: "x25519", publicKey: "spk", signature: "sig" },
+      oneTimePrekeys: [{ keyId: 11, algorithm: "x25519", publicKey: "otpk" }],
+    }),
+  });
+
+  assert.equal(uploadResponse.status, 404);
+  const uploadBody = (await uploadResponse.json()) as {
+    code: string;
+    meta: { capabilities: { prekeysEnabled: boolean; prekeys: boolean } };
+  };
+  assert.equal(uploadBody.code, "FEATURE_DISABLED");
+  assert.equal(uploadBody.meta.capabilities.prekeysEnabled, false);
+  assert.equal(uploadBody.meta.capabilities.prekeys, false);
 });
 
 
