@@ -1845,6 +1845,50 @@
         }
       }
 
+      function normalizeLocalPrekeyMaintenanceState(state) {
+        const source = state && typeof state === "object" ? state : {};
+        const signedPrekeyPrivateById =
+          source.signedPrekeyPrivateById && typeof source.signedPrekeyPrivateById === "object" ? { ...source.signedPrekeyPrivateById } : {};
+        const oneTimePrekeyPrivateById =
+          source.oneTimePrekeyPrivateById && typeof source.oneTimePrekeyPrivateById === "object" ? { ...source.oneTimePrekeyPrivateById } : {};
+
+        let missingPrivateEntriesMigrated = false;
+        const signedPrekey = source.signedPrekey && typeof source.signedPrekey === "object" ? source.signedPrekey : null;
+        if (Number.isSafeInteger(signedPrekey?.keyId) && signedPrekey?.privateKeyJwk && typeof signedPrekey.privateKeyJwk === "object") {
+          if (!signedPrekeyPrivateById[String(signedPrekey.keyId)]) {
+            signedPrekeyPrivateById[String(signedPrekey.keyId)] = {
+              privateKeyJwk: signedPrekey.privateKeyJwk,
+              generatedAt: signedPrekey.generatedAt || null,
+            };
+            missingPrivateEntriesMigrated = true;
+          }
+        }
+
+        const oneTimePrekeys = Array.isArray(source.oneTimePrekeys) ? source.oneTimePrekeys : [];
+        for (const entry of oneTimePrekeys) {
+          if (!Number.isSafeInteger(entry?.keyId)) {
+            continue;
+          }
+
+          if (entry?.privateKeyJwk && typeof entry.privateKeyJwk === "object" && !oneTimePrekeyPrivateById[String(entry.keyId)]) {
+            oneTimePrekeyPrivateById[String(entry.keyId)] = {
+              privateKeyJwk: entry.privateKeyJwk,
+              generatedAt: entry.generatedAt || null,
+              retiredAt: entry.retiredAt || null,
+              retirementReason: entry.retirementReason || "",
+            };
+            missingPrivateEntriesMigrated = true;
+          }
+        }
+
+        return {
+          ...source,
+          signedPrekeyPrivateById,
+          oneTimePrekeyPrivateById,
+          missingPrivateEntriesMigrated,
+        };
+      }
+
       function getPrekeyPolicyFromStatus(status) {
         const policy = status?.meta?.prekeyPolicy;
 
@@ -1892,10 +1936,12 @@
           const keyId = startKeyId + index;
           const keyPair = await crypto.subtle.generateKey({ name: X25519_WEBCRYPTO_NAME }, true, ["deriveBits"]);
           const publicKeyRaw = await crypto.subtle.exportKey("raw", keyPair.publicKey);
+          const privateKeyJwk = await crypto.subtle.exportKey("jwk", keyPair.privateKey);
           generated.push({
             keyId,
             algorithm: CANONICAL_PREKEY_ALGORITHM,
             publicKey: toBase64(publicKeyRaw),
+            privateKeyJwk,
             generatedAt: new Date().toISOString(),
           });
         }
@@ -1936,14 +1982,26 @@
           return { status: "ok" };
         }
 
-        const existingState = readLocalPrekeyMaintenanceState(deviceId) || {};
+        const existingState = normalizeLocalPrekeyMaintenanceState(readLocalPrekeyMaintenanceState(deviceId) || {});
+        if (existingState.missingPrivateEntriesMigrated) {
+          saveLocalPrekeyMaintenanceState(deviceId, {
+            ...existingState,
+            updatedAt: new Date().toISOString(),
+          });
+        }
         let nextSignedPrekeyId = Number.isSafeInteger(existingState.nextSignedPrekeyId) ? existingState.nextSignedPrekeyId : 1;
         let nextOneTimePrekeyId = Number.isSafeInteger(existingState.nextOneTimePrekeyId) ? existingState.nextOneTimePrekeyId : 1;
+        const signedPrekeyPrivateById = { ...(existingState.signedPrekeyPrivateById || {}) };
+        const oneTimePrekeyPrivateById = { ...(existingState.oneTimePrekeyPrivateById || {}) };
 
         let signedPrekey = existingState.signedPrekey && typeof existingState.signedPrekey === "object" ? existingState.signedPrekey : null;
 
         if (!signedPrekey || needsSignedPrekeyRotation) {
           signedPrekey = await generateSignedPrekeyForUpload(deviceRecord, nextSignedPrekeyId);
+          signedPrekeyPrivateById[String(signedPrekey.keyId)] = {
+            privateKeyJwk: signedPrekey.privateKeyJwk,
+            generatedAt: signedPrekey.generatedAt,
+          };
           nextSignedPrekeyId += 1;
         }
 
@@ -1952,6 +2010,14 @@
 
         if (needsRefill && oneTimePrekeys.length < refillTarget) {
           const generated = await generateOneTimePrekeysForUpload(nextOneTimePrekeyId, refillTarget - oneTimePrekeys.length);
+          for (const entry of generated) {
+            oneTimePrekeyPrivateById[String(entry.keyId)] = {
+              privateKeyJwk: entry.privateKeyJwk,
+              generatedAt: entry.generatedAt,
+              retiredAt: null,
+              retirementReason: "",
+            };
+          }
           nextOneTimePrekeyId += generated.length;
           oneTimePrekeys = [...oneTimePrekeys, ...generated];
         }
@@ -1975,6 +2041,8 @@
           nextOneTimePrekeyId,
           signedPrekey,
           oneTimePrekeys,
+          signedPrekeyPrivateById,
+          oneTimePrekeyPrivateById,
           updatedAt: new Date().toISOString(),
         });
 
@@ -2002,6 +2070,8 @@
           nextOneTimePrekeyId,
           signedPrekey,
           oneTimePrekeys: [],
+          signedPrekeyPrivateById,
+          oneTimePrekeyPrivateById,
           updatedAt: new Date().toISOString(),
           lastUpload: body,
         });
@@ -2648,12 +2718,20 @@
         return Number.isSafeInteger(keyId) ? keyId : null;
       }
 
+      function extractOneTimePrekeyKeyIdFromSessionRef(keySessionRef) {
+        const normalized = typeof keySessionRef === "string" ? keySessionRef.trim() : "";
+        const match = normalized.match(/:otpk:(\d+)(?::|$)/);
+        const keyId = match ? Number(match[1]) : NaN;
+        return Number.isSafeInteger(keyId) ? keyId : null;
+      }
+
       function getInboundPrekeyBootstrapMetadata(envelope) {
         const metadata = envelope?.metadata && typeof envelope.metadata === "object" ? envelope.metadata : null;
         const bootstrap = envelope?.prekeyBootstrap && typeof envelope.prekeyBootstrap === "object" ? envelope.prekeyBootstrap : null;
         const prekeyMetadata = metadata?.prekey && typeof metadata.prekey === "object" ? metadata.prekey : null;
         const keySessionRef = typeof envelope?.keySessionRef === "string" ? envelope.keySessionRef : "";
         const keySessionPrekeyKeyId = extractSignedPrekeyKeyIdFromSessionRef(keySessionRef);
+        const keySessionOneTimePrekeyKeyId = extractOneTimePrekeyKeyIdFromSessionRef(keySessionRef);
         const keySessionRefIndicatesPrekey = Number.isSafeInteger(keySessionPrekeyKeyId);
         const metadataIndicatesPrekey = Boolean(metadata?.prekeySession === true || prekeyMetadata || bootstrap);
         const indicated = keySessionRefIndicatesPrekey || metadataIndicatesPrekey;
@@ -2680,6 +2758,13 @@
             : Number.isSafeInteger(metadata?.signedPrekeyKeyId)
               ? metadata.signedPrekeyKeyId
               : keySessionPrekeyKeyId;
+        const oneTimePrekeyKeyId = Number.isSafeInteger(bootstrap?.oneTimePrekeyKeyId)
+          ? bootstrap.oneTimePrekeyKeyId
+          : Number.isSafeInteger(prekeyMetadata?.oneTimePrekeyKeyId)
+            ? prekeyMetadata.oneTimePrekeyKeyId
+            : Number.isSafeInteger(metadata?.oneTimePrekeyKeyId)
+              ? metadata.oneTimePrekeyKeyId
+              : keySessionOneTimePrekeyKeyId;
 
         return {
           indicated,
@@ -2687,6 +2772,7 @@
           senderEphemeralPublicKey,
           prekeyAlgorithm,
           signedPrekeyKeyId,
+          oneTimePrekeyKeyId,
         };
       }
 
@@ -2716,21 +2802,28 @@
         }
 
         const prekeyAlgorithm = assertCanonicalPrekeyAlgorithm(metadata.prekeyAlgorithm, "inbound prekey algorithm");
-        const localPrekeyState = readLocalPrekeyMaintenanceState(localDeviceId) || {};
+        const localPrekeyState = normalizeLocalPrekeyMaintenanceState(readLocalPrekeyMaintenanceState(localDeviceId) || {});
+        if (localPrekeyState.missingPrivateEntriesMigrated) {
+          saveLocalPrekeyMaintenanceState(localDeviceId, {
+            ...localPrekeyState,
+            updatedAt: new Date().toISOString(),
+          });
+        }
         const localSignedPrekey =
           localPrekeyState?.signedPrekey && typeof localPrekeyState.signedPrekey === "object" ? localPrekeyState.signedPrekey : null;
+        const signedPrivateEntry = localPrekeyState?.signedPrekeyPrivateById?.[String(metadata.signedPrekeyKeyId)] || null;
 
         if (!localSignedPrekey || localSignedPrekey.keyId !== metadata.signedPrekeyKeyId) {
-          throw new Error(`Missing local signed prekey private material for key id ${metadata.signedPrekeyKeyId}.`);
+          throw new Error(`Prekey storage migration required: missing local signed prekey key record ${metadata.signedPrekeyKeyId}; fallback to explicit handshake required.`);
         }
 
-        if (!localSignedPrekey.privateKeyJwk || typeof localSignedPrekey.privateKeyJwk !== "object") {
-          throw new Error(`Missing local signed prekey private material for key id ${metadata.signedPrekeyKeyId}.`);
+        if (!signedPrivateEntry?.privateKeyJwk || typeof signedPrivateEntry.privateKeyJwk !== "object") {
+          throw new Error(`Prekey storage migration required: missing local signed prekey private material for key id ${metadata.signedPrekeyKeyId}; fallback to explicit handshake required.`);
         }
 
         const localSignedPrekeyPrivate = await crypto.subtle.importKey(
           "jwk",
-          localSignedPrekey.privateKeyJwk,
+          signedPrivateEntry.privateKeyJwk,
           { name: X25519_WEBCRYPTO_NAME },
           false,
           ["deriveBits"]
@@ -2753,6 +2846,36 @@
         );
         const keys = await deriveConversationSymmetricMaterial(sharedSecret, bootstrapSalt, "responder");
 
+        if (Number.isSafeInteger(metadata.oneTimePrekeyKeyId)) {
+          const otpkKey = String(metadata.oneTimePrekeyKeyId);
+          const otpkEntry = localPrekeyState?.oneTimePrekeyPrivateById?.[otpkKey] || null;
+
+          if (!otpkEntry?.privateKeyJwk || typeof otpkEntry.privateKeyJwk !== "object") {
+            throw new Error(
+              `Prekey storage migration required: missing local one-time prekey private material for key id ${metadata.oneTimePrekeyKeyId}; fallback to explicit handshake required.`
+            );
+          }
+
+          if (otpkEntry.retiredAt) {
+            throw new Error(
+              `Inbound prekey envelope referenced retired one-time prekey key id ${metadata.oneTimePrekeyKeyId}; fallback to explicit handshake required.`
+            );
+          }
+
+          saveLocalPrekeyMaintenanceState(localDeviceId, {
+            ...localPrekeyState,
+            oneTimePrekeyPrivateById: {
+              ...localPrekeyState.oneTimePrekeyPrivateById,
+              [otpkKey]: {
+                ...otpkEntry,
+                retiredAt: new Date().toISOString(),
+                retirementReason: "inbound_prekey_session_established",
+              },
+            },
+            updatedAt: new Date().toISOString(),
+          });
+        }
+
         const establishedSession = {
           stage: "established",
           handshakeId: typeof metadata.keySessionRef === "string" && metadata.keySessionRef ? metadata.keySessionRef : `prekey:${prekeyAlgorithm}:${remoteDeviceId}:${metadata.signedPrekeyKeyId}`,
@@ -2772,7 +2895,7 @@
             algorithm: prekeyAlgorithm,
             recipientDeviceId: remoteDeviceId,
             signedPrekeyKeyId: metadata.signedPrekeyKeyId,
-            oneTimePrekeyKeyId: null,
+            oneTimePrekeyKeyId: Number.isSafeInteger(metadata.oneTimePrekeyKeyId) ? metadata.oneTimePrekeyKeyId : null,
             claimId: "",
             senderEphemeralPublicKey: metadata.senderEphemeralPublicKey,
           },
