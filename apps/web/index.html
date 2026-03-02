@@ -1375,6 +1375,8 @@
         const prekeyBranchOutcome = typeof session?.prekeyBranchOutcome === "string" ? session.prekeyBranchOutcome : "";
         const prekeyFallbackReason = typeof session?.prekeyFallbackReason === "string" ? session.prekeyFallbackReason : "";
         const prekeyUnavailableReason = typeof session?.prekeyUnavailableReason === "string" ? session.prekeyUnavailableReason : "";
+        const prekeyUnavailableReasonDetail =
+          typeof session?.prekeyUnavailableReasonDetail === "string" ? session.prekeyUnavailableReasonDetail : "";
         const prekeyBootstrapSucceeded = prekeyBranchOutcome === PREKEY_BRANCH_OUTCOME_SUCCEEDED;
         const claimIdSuffix = prekeyBootstrapSucceeded && claimId ? claimId.slice(-8) : "";
         const keySessionRefSuffix = prekeyBootstrapSucceeded ? buildPrekeySessionRefSuffix(prekeyRecord) : "";
@@ -1396,6 +1398,7 @@
           prekeyBranchOutcome,
           fallbackReason,
           prekeyUnavailableReason,
+          prekeyUnavailableReasonDetail,
         };
       }
 
@@ -1406,11 +1409,14 @@
         const prekeyUnavailableReasonSegment = metadata.prekeyUnavailableReason
           ? ` prekeyUnavailableReason=${metadata.prekeyUnavailableReason}`
           : "";
+        const prekeyUnavailableReasonDetailSegment = metadata.prekeyUnavailableReasonDetail
+          ? ` prekeyUnavailableReasonDetail=${metadata.prekeyUnavailableReasonDetail}`
+          : "";
         if (metadata.prekeyBootstrapSucceeded) {
-          return `debug: claimIdSuffix=${metadata.claimIdSuffix || "none"} keySessionRefSuffix=${metadata.keySessionRefSuffix || "none"}${prekeyOutcomeSegment}${prekeyUnavailableReasonSegment}${prekeyFeatureFlagSegment}`;
+          return `debug: claimIdSuffix=${metadata.claimIdSuffix || "none"} keySessionRefSuffix=${metadata.keySessionRefSuffix || "none"}${prekeyOutcomeSegment}${prekeyUnavailableReasonSegment}${prekeyUnavailableReasonDetailSegment}${prekeyFeatureFlagSegment}`;
         }
 
-        return `debug: claimIdSuffix=none keySessionRefSuffix=none${prekeyOutcomeSegment}${prekeyUnavailableReasonSegment}${prekeyFeatureFlagSegment} fallbackReason=${metadata.fallbackReason}`;
+        return `debug: claimIdSuffix=none keySessionRefSuffix=none${prekeyOutcomeSegment}${prekeyUnavailableReasonSegment}${prekeyUnavailableReasonDetailSegment}${prekeyFeatureFlagSegment} fallbackReason=${metadata.fallbackReason}`;
       }
 
       function normalizePrekeyUnavailableReason(error) {
@@ -1426,6 +1432,10 @@
         if (category === "endpoint_non_200") {
           if (apiErrorCode) {
             return apiErrorCode.toLowerCase();
+          }
+
+          if (Number.isInteger(error.prekeyApiStatus) && error.prekeyApiStatus > 0) {
+            return `http_${error.prekeyApiStatus}`;
           }
 
           if (apiErrorField) {
@@ -2225,6 +2235,7 @@
 
       async function claimRecipientPrekeyBundle(recipientUsername, installationId, localDeviceId, recipientDeviceId, messageContext) {
         const generatedClaimId = buildStablePrekeyClaimId(localDeviceId, messageContext);
+        const generatedClaimIdSuffix = generatedClaimId.slice(-8);
         const search = new URLSearchParams({
           installationId,
           claimId: generatedClaimId,
@@ -2239,15 +2250,27 @@
           const responseObject = body && typeof body === "object" && !Array.isArray(body) ? body : null;
           const firstValidationError = Array.isArray(responseObject?.errors) ? responseObject.errors[0] : null;
           const prekeyApiErrorCode = typeof responseObject?.code === "string" ? responseObject.code.trim() : "";
+          const prekeyApiErrorMessage = typeof responseObject?.message === "string" ? responseObject.message.trim() : "";
           const prekeyApiErrorField =
             firstValidationError && typeof firstValidationError === "object" && typeof firstValidationError.field === "string"
               ? firstValidationError.field.trim()
               : "";
+          const prekeyUnavailableReasonDetail = [
+            `status=${response.status}`,
+            `code=${prekeyApiErrorCode || "none"}`,
+            `message=${prekeyApiErrorMessage || "none"}`,
+            `installationId=${installationId || "none"}`,
+            `recipientDeviceId=${recipientDeviceId || "none"}`,
+            `claimIdSuffix=${generatedClaimIdSuffix || "none"}`,
+          ].join(" ");
           throw buildPrekeyError(getApiErrorMessage(body, "Failed to claim recipient prekey bundle."), {
             prekeyFallbackCategory: "endpoint_non_200",
             prekeyFetchResponseShape: summarizePrekeyFetchResponseShape(body, response.status),
             prekeyApiErrorCode,
+            prekeyApiStatus: response.status,
+            prekeyApiErrorMessage,
             prekeyApiErrorField,
+            prekeyUnavailableReasonDetail,
           });
         }
 
@@ -4354,6 +4377,7 @@
           let prekeyFallbackReason = "";
           let prekeyBranchOutcome = PREKEY_BRANCH_OUTCOME_DISABLED;
           let prekeyUnavailableReason = "";
+          let prekeyUnavailableReasonDetail = "";
           const hasPrekeyContext = Boolean(recipientUsername && installationId && localDeviceId && remoteDeviceId && messageId);
           const prekeyTransitionContext = buildPrekeyTransitionContext(
             PREKEY_SESSION_FEATURE_FLAG,
@@ -4401,6 +4425,7 @@
                 prekeyBranchOutcome,
                 prekeyFallbackReason: "",
                 prekeyUnavailableReason: "",
+                prekeyUnavailableReasonDetail: "",
                 outboundQueue: normalizeOutboundQueue(session),
               });
               await saveStoredPrekeyRecord(conversationId, localDeviceId, remoteDeviceId, validatedPrekeyRecord);
@@ -4424,11 +4449,14 @@
               const reason = error instanceof Error ? error.message : "Unknown prekey bootstrap failure.";
               const prekeyFetchResponseShape = error && typeof error === "object" ? error.prekeyFetchResponseShape : null;
               const normalizedUnavailableReason = normalizePrekeyUnavailableReason(error);
+              const normalizedUnavailableReasonDetail =
+                error && typeof error.prekeyUnavailableReasonDetail === "string" ? error.prekeyUnavailableReasonDetail.trim() : "";
               logPrekeyStateTransition("prekey_fallback_selected", {
                 ...prekeyTransitionContext,
                 prekeyFetchResponseShape,
                 fallbackReason: reason,
                 prekeyUnavailableReason: normalizedUnavailableReason,
+                prekeyUnavailableReasonDetail: normalizedUnavailableReasonDetail,
                 fallbackCategory: error && typeof error === "object" ? error.prekeyFallbackCategory || "unknown" : "unknown",
               });
 
@@ -4438,6 +4466,7 @@
 
               prekeyFallbackReason = PREKEY_FALLBACK_REASON_NOT_USED;
               prekeyUnavailableReason = normalizedUnavailableReason;
+              prekeyUnavailableReasonDetail = normalizedUnavailableReasonDetail;
             }
           } else if (PREKEY_SESSION_FEATURE_FLAG) {
             prekeyBranchOutcome = PREKEY_BRANCH_OUTCOME_MISSING_CONTEXT;
@@ -4477,6 +4506,7 @@
               prekeyBranchOutcome,
               prekeyFallbackReason,
               prekeyUnavailableReason,
+              prekeyUnavailableReasonDetail,
               outboundQueue: normalizeOutboundQueue(session),
             });
             session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
@@ -4486,6 +4516,7 @@
               prekeyBranchOutcome,
               prekeyFallbackReason,
               prekeyUnavailableReason,
+              prekeyUnavailableReasonDetail,
               outboundQueue: normalizeOutboundQueue(session),
             });
             session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
