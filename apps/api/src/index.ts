@@ -1016,6 +1016,19 @@ function prekeysFeatureDisabledResponse(res: ServerResponse): void {
   });
 }
 
+function logPrekeyBundleEvent(req: IncomingMessage, payload: Record<string, unknown>): void {
+  const hasAuthorizationHeader = typeof req.headers.authorization === "string" && req.headers.authorization.trim().length > 0;
+  const hasCookieHeader = typeof req.headers.cookie === "string" && req.headers.cookie.trim().length > 0;
+  console.info("Prekey bundle request", {
+    path: req.url ?? "",
+    method: req.method ?? "",
+    hasAuthorizationHeader,
+    hasCookieHeader,
+    requestDeviceId: getDeviceIdFromHeader(req),
+    ...payload,
+  });
+}
+
 
 
 const server = createServer(async (req, res) => {
@@ -1613,6 +1626,10 @@ const server = createServer(async (req, res) => {
 
     if (userPrekeyBundleMatch) {
       if (!PREKEYS_ENABLED) {
+        logPrekeyBundleEvent(req, {
+          outcome: "rejected",
+          code: "PREKEYS_DISABLED",
+        });
         prekeysFeatureDisabledResponse(res);
         return;
       }
@@ -1626,7 +1643,16 @@ const server = createServer(async (req, res) => {
       const installationId = requestUrl.searchParams.get("installationId")?.trim();
 
       if (!installationId) {
-        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        logPrekeyBundleEvent(req, {
+          outcome: "rejected",
+          code: "INSTALLATION_ID_REQUIRED",
+        });
+        sendJson(res, 400, {
+          code: "INSTALLATION_ID_REQUIRED",
+          message: "installationId query param is required",
+          errors: [{ field: "installationId", message: "installationId query param is required" }],
+          meta: buildResponseMeta(),
+        });
         return;
       }
 
@@ -1636,7 +1662,19 @@ const server = createServer(async (req, res) => {
         claimId = validatePrekeyClaimId(requestUrl.searchParams.get("claimId"));
       } catch (error) {
         if (error instanceof BadRequestError) {
-          sendValidationError(res, [{ field: "claimId", message: error.message }]);
+          logPrekeyBundleEvent(req, {
+            outcome: "rejected",
+            code: "INVALID_CLAIM_ID",
+            installationId,
+            claimId: requestUrl.searchParams.get("claimId") ?? null,
+            detail: error.message,
+          });
+          sendJson(res, 400, {
+            code: "INVALID_CLAIM_ID",
+            message: error.message,
+            errors: [{ field: "claimId", message: error.message }],
+            meta: buildResponseMeta(),
+          });
           return;
         }
 
@@ -1646,9 +1684,18 @@ const server = createServer(async (req, res) => {
       const deviceContext = resolveDeviceContext(req, session.userId, installationId);
 
       if ("error" in deviceContext) {
+        logPrekeyBundleEvent(req, {
+          outcome: "rejected",
+          code: "DEVICE_CONTEXT_MISMATCH",
+          installationId,
+          claimId,
+          recipientDeviceId: requestUrl.searchParams.get("recipientDeviceId")?.trim() ?? "",
+          detailCode: deviceContext.error.code,
+        });
         sendJson(res, deviceContext.error.status, {
-          code: deviceContext.error.code,
+          code: "DEVICE_CONTEXT_MISMATCH",
           message: deviceContext.error.message,
+          detailCode: deviceContext.error.code,
           meta: buildResponseMeta(),
         });
         return;
@@ -1669,6 +1716,13 @@ const server = createServer(async (req, res) => {
         : recipientDevices[0];
 
       if (!recipientDevice) {
+        logPrekeyBundleEvent(req, {
+          outcome: "rejected",
+          code: "RECIPIENT_DEVICE_NOT_FOUND",
+          installationId,
+          claimId,
+          recipientDeviceId: requestedRecipientDeviceId,
+        });
         sendJson(res, 404, {
           code: "RECIPIENT_DEVICE_NOT_FOUND",
           message: "Recipient device not found.",
@@ -1715,6 +1769,14 @@ const server = createServer(async (req, res) => {
         });
       } catch (error) {
         if (error instanceof BadRequestError) {
+          logPrekeyBundleEvent(req, {
+            outcome: "rejected",
+            code: "INVALID_CLAIM_ID",
+            installationId,
+            claimId,
+            recipientDeviceId: recipientDevice.id,
+            detail: error.message,
+          });
           sendValidationError(res, [{ field: "claimId", message: error.message }]);
           return;
         }
@@ -1722,6 +1784,13 @@ const server = createServer(async (req, res) => {
         throw error;
       }
 
+      logPrekeyBundleEvent(req, {
+        outcome: "success",
+        code: "OK",
+        installationId,
+        claimId,
+        recipientDeviceId: recipientDevice.id,
+      });
       sendJson(res, 200, {
         username: recipientUser.username,
         recipientDeviceId: recipientDevice.id,

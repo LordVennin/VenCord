@@ -1412,9 +1412,19 @@
         }
 
         const category = typeof error.prekeyFallbackCategory === "string" ? error.prekeyFallbackCategory : "";
+        const apiErrorCode = typeof error.prekeyApiErrorCode === "string" ? error.prekeyApiErrorCode.trim() : "";
+        const apiErrorField = typeof error.prekeyApiErrorField === "string" ? error.prekeyApiErrorField.trim() : "";
         const message = error instanceof Error ? error.message.toLowerCase() : "";
 
         if (category === "endpoint_non_200") {
+          if (apiErrorCode) {
+            return apiErrorCode.toLowerCase();
+          }
+
+          if (apiErrorField) {
+            return `validation_${apiErrorField.toLowerCase()}`;
+          }
+
           return "claim_failed_non_200";
         }
 
@@ -2130,9 +2140,18 @@
         const body = await response.json().catch(() => ({}));
 
         if (!response.ok) {
+          const responseObject = body && typeof body === "object" && !Array.isArray(body) ? body : null;
+          const firstValidationError = Array.isArray(responseObject?.errors) ? responseObject.errors[0] : null;
+          const prekeyApiErrorCode = typeof responseObject?.code === "string" ? responseObject.code.trim() : "";
+          const prekeyApiErrorField =
+            firstValidationError && typeof firstValidationError === "object" && typeof firstValidationError.field === "string"
+              ? firstValidationError.field.trim()
+              : "";
           throw buildPrekeyError(getApiErrorMessage(body, "Failed to claim recipient prekey bundle."), {
             prekeyFallbackCategory: "endpoint_non_200",
             prekeyFetchResponseShape: summarizePrekeyFetchResponseShape(body, response.status),
+            prekeyApiErrorCode,
+            prekeyApiErrorField,
           });
         }
 
