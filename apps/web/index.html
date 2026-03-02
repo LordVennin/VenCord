@@ -1175,6 +1175,7 @@
           return { delivered: 0, failed: 0, pending: 0, session: workingSession };
         }
 
+        const { prekeyRecord, deterministicOtpkSuffix } = assertPrekeyQueueFlushMetadata(workingSession);
         let delivered = 0;
         let failed = 0;
         let pending = 0;
@@ -1233,10 +1234,13 @@
           attemptsThisFlush += 1;
 
           try {
-            const deterministicKeySessionRef =
+            const deterministicKeySessionRefBase =
               typeof normalized.keySessionRef === "string" && normalized.keySessionRef
                 ? normalized.keySessionRef
-                : "";
+                : deterministicOtpkSuffix
+                  ? `${workingSession.handshakeId}:epoch:${Number(workingSession?.ratchet?.keyEpoch || 0)}${buildPrekeySessionRefSuffix(prekeyRecord)}`
+                  : "";
+            const deterministicKeySessionRef = appendPrekeyOtpkSessionRefSuffix(deterministicKeySessionRefBase, prekeyRecord);
             const encrypted = await encryptConversationMessage(workingSession, normalized.plaintext, localDeviceId, conversationId, {
               messageId: normalized.messageId,
               keySessionRef: deterministicKeySessionRef,
@@ -1285,8 +1289,11 @@
               ...normalized,
               state: exhausted ? "failed" : "queued",
               keySessionRef:
-                (typeof normalized.keySessionRef === "string" && normalized.keySessionRef) ||
-                `${workingSession.handshakeId}:epoch:${Number(workingSession?.ratchet?.keyEpoch || 0)}${buildPrekeySessionRefSuffix(readStoredPrekeyRecord(workingSession))}`,
+                appendPrekeyOtpkSessionRefSuffix(
+                  (typeof normalized.keySessionRef === "string" && normalized.keySessionRef) ||
+                    `${workingSession.handshakeId}:epoch:${Number(workingSession?.ratchet?.keyEpoch || 0)}${buildPrekeySessionRefSuffix(readStoredPrekeyRecord(workingSession))}`,
+                  readStoredPrekeyRecord(workingSession)
+                ),
               retryCount: safeRetryCount,
               lastAttemptAt: attemptIso,
               nextRetryAt: exhausted ? "" : computeNextQueueRetryAt(safeRetryCount, Date.parse(attemptIso) || Date.now()),
@@ -1432,6 +1439,22 @@
           return "bundle_missing_signed_prekey";
         }
 
+        if (category === "post_derivation_prekey_assertion_failed") {
+          return "post_derivation_prekey_assertion_failed";
+        }
+
+        if (category === "queue_flush_prekey_assertion_failed") {
+          return "queue_flush_prekey_assertion_failed";
+        }
+
+        if (category === "queue_flush_prekey_missing_claim_suffix") {
+          return "queue_flush_prekey_missing_claim_suffix";
+        }
+
+        if (category === "queue_flush_prekey_missing_otpk_suffix") {
+          return "queue_flush_prekey_missing_otpk_suffix";
+        }
+
         if (
           message.includes("x25519") &&
           (message.includes("unavailable") || message.includes("not supported") || message.includes("runtime"))
@@ -1478,8 +1501,81 @@
 
       function buildPrekeyError(message, metadata = {}) {
         const error = new Error(message);
+        error.name = "PrekeyBootstrapError";
         Object.assign(error, metadata);
         return error;
+      }
+
+      function assertSuccessfulPrekeySessionState(session, fallbackCategory, contextLabel) {
+        if (!session || typeof session !== "object") {
+          throw buildPrekeyError(`Prekey assertion failed (${contextLabel}): session is missing.`, {
+            prekeyFallbackCategory: fallbackCategory,
+          });
+        }
+
+        if (session.prekeyBranchOutcome !== PREKEY_BRANCH_OUTCOME_SUCCEEDED) {
+          throw buildPrekeyError(`Prekey assertion failed (${contextLabel}): prekey branch outcome must be succeeded.`, {
+            prekeyFallbackCategory: fallbackCategory,
+          });
+        }
+
+        const prekeyRecord = readStoredPrekeyRecord(session);
+        const claimId = typeof prekeyRecord?.claimId === "string" ? prekeyRecord.claimId.trim() : "";
+        const signedPrekeyKeyId = Number.isSafeInteger(prekeyRecord?.signedPrekeyKeyId)
+          ? prekeyRecord.signedPrekeyKeyId
+          : null;
+
+        if (!claimId) {
+          throw buildPrekeyError(`Prekey assertion failed (${contextLabel}): claim id is missing.`, {
+            prekeyFallbackCategory: fallbackCategory,
+          });
+        }
+
+        if (!Number.isSafeInteger(signedPrekeyKeyId)) {
+          throw buildPrekeyError(`Prekey assertion failed (${contextLabel}): signed prekey key id is missing.`, {
+            prekeyFallbackCategory: fallbackCategory,
+          });
+        }
+
+        if (
+          prekeyRecord?.oneTimePrekeyKeyId !== null &&
+          prekeyRecord?.oneTimePrekeyKeyId !== undefined &&
+          !Number.isSafeInteger(prekeyRecord.oneTimePrekeyKeyId)
+        ) {
+          throw buildPrekeyError(`Prekey assertion failed (${contextLabel}): one-time prekey key id is invalid.`, {
+            prekeyFallbackCategory: fallbackCategory,
+          });
+        }
+
+        return prekeyRecord;
+      }
+
+      function assertPrekeyQueueFlushMetadata(session) {
+        if (!session || session.prekeyBranchOutcome !== PREKEY_BRANCH_OUTCOME_SUCCEEDED) {
+          return { prekeyRecord: null, deterministicOtpkSuffix: "" };
+        }
+
+        const prekeyRecord = assertSuccessfulPrekeySessionState(
+          session,
+          "queue_flush_prekey_assertion_failed",
+          "before queue flush"
+        );
+        const supportMetadata = getSessionSupportMetadata(session);
+
+        if (!supportMetadata.claimIdSuffix) {
+          throw buildPrekeyError("Prekey assertion failed (before queue flush): missing claimIdSuffix debug metadata.", {
+            prekeyFallbackCategory: "queue_flush_prekey_missing_claim_suffix",
+          });
+        }
+
+        const deterministicOtpkSuffix = buildPrekeyOtpkSessionRefSuffix(prekeyRecord);
+        if (deterministicOtpkSuffix && !supportMetadata.keySessionRefSuffix.includes(deterministicOtpkSuffix.slice(1))) {
+          throw buildPrekeyError("Prekey assertion failed (before queue flush): missing deterministic OTPK keySessionRef suffix.", {
+            prekeyFallbackCategory: "queue_flush_prekey_missing_otpk_suffix",
+          });
+        }
+
+        return { prekeyRecord, deterministicOtpkSuffix };
       }
 
       async function importDeviceIdentityPrivateKey(deviceRecord) {
@@ -2324,7 +2420,11 @@
         return (
           error.prekeyFallbackCategory === "endpoint_non_200" ||
           error.prekeyFallbackCategory === "payload_missing_required_signed_prekey_fields" ||
-          error.prekeyFallbackCategory === "cryptographic_derivation_failed"
+          error.prekeyFallbackCategory === "cryptographic_derivation_failed" ||
+          error.prekeyFallbackCategory === "post_derivation_prekey_assertion_failed" ||
+          error.prekeyFallbackCategory === "queue_flush_prekey_assertion_failed" ||
+          error.prekeyFallbackCategory === "queue_flush_prekey_missing_claim_suffix" ||
+          error.prekeyFallbackCategory === "queue_flush_prekey_missing_otpk_suffix"
         );
       }
 
@@ -4286,9 +4386,14 @@
               }
 
               const prekeySession = await deriveSessionFromRecipientPrekeyBundle(claimedBundle, conversationId, localDeviceId);
-              if (!prekeySession?.prekeyRecord?.claimId) {
-                throw new Error("Prekey derivation succeeded without claim id traceability metadata.");
-              }
+              const validatedPrekeyRecord = assertSuccessfulPrekeySessionState(
+                {
+                  ...prekeySession,
+                  prekeyBranchOutcome: PREKEY_BRANCH_OUTCOME_SUCCEEDED,
+                },
+                "post_derivation_prekey_assertion_failed",
+                "after prekey derivation"
+              );
               prekeyBranchOutcome = PREKEY_BRANCH_OUTCOME_SUCCEEDED;
               await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
                 ...(session || {}),
@@ -4298,7 +4403,7 @@
                 prekeyUnavailableReason: "",
                 outboundQueue: normalizeOutboundQueue(session),
               });
-              await saveStoredPrekeyRecord(conversationId, localDeviceId, remoteDeviceId, prekeySession.prekeyRecord);
+              await saveStoredPrekeyRecord(conversationId, localDeviceId, remoteDeviceId, validatedPrekeyRecord);
               logPrekeyStateTransition("prekey_derive_succeeded", {
                 ...prekeyTransitionContext,
                 prekeyFetchResponseShape: responseShape,
