@@ -52,7 +52,7 @@ The web server cookie is configurable so local localhost development keeps worki
 - `COOKIE_DOMAIN` optionally scopes the session cookie domain for shared hostnames/subdomains.
 - `COOKIE_PATH` overrides cookie path (`/` by default).
 - `SESSION_COOKIE_NAME` overrides the cookie name (`session_token` by default).
-- `ENABLE_PREKEY_SESSIONS=true` (required for embedded/API-served web mode) enables the prekey session runtime flag injected into the embedded web app (`window.__APP_RUNTIME_ENV__.enablePrekeySessions` / `PREKEY_SESSION_FEATURE_FLAG`). Defaults to `false`.
+- `ENABLE_PREKEY_SESSIONS=true` (required for embedded/API-served web mode) enables the prekey session runtime flag injected into the embedded web app (`window.__APP_RUNTIME_ENV__.enablePrekeySessions` / `PREKEY_SESSION_FEATURE_FLAG`). The startup scripts now default this to `true` and pass it to both API and web processes unless overridden.
 - Standalone/static web mode also supports fallback runtime overrides so `PREKEY_SESSION_FEATURE_FLAG` is never left as an unreplaced build token: `?prekeyFeatureFlag=true|false` (or `?enablePrekeySessions=true|false`) and `window.__APP_RUNTIME_ENV_BOOTSTRAP__ = { enablePrekeySessions: true|false }`.
 - `WEB_HTTPS=true` (or `HTTPS=true`) can be set when the app is effectively running behind HTTPS so cookies are marked secure in forwarded/proxied setups.
 
