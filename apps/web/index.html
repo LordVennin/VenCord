@@ -953,6 +953,24 @@
         return prekeyRecord;
       }
 
+      function buildPrekeySessionRefSuffix(prekeyRecord) {
+        if (!prekeyRecord || typeof prekeyRecord !== "object") {
+          return "";
+        }
+
+        const suffixSegments = [];
+
+        if (Number.isSafeInteger(prekeyRecord.signedPrekeyKeyId)) {
+          suffixSegments.push(`spk:${prekeyRecord.signedPrekeyKeyId}`);
+        }
+
+        if (Number.isSafeInteger(prekeyRecord.oneTimePrekeyKeyId)) {
+          suffixSegments.push(`otpk:${prekeyRecord.oneTimePrekeyKeyId}`);
+        }
+
+        return suffixSegments.length > 0 ? `:${suffixSegments.join(":")}` : "";
+      }
+
       async function saveStoredPrekeyRecord(conversationId, localDeviceId, remoteDeviceId, record) {
         const session = (await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId)) || {
           stage: "pending_init",
@@ -1179,8 +1197,13 @@
           attemptsThisFlush += 1;
 
           try {
+            const deterministicKeySessionRef =
+              typeof normalized.keySessionRef === "string" && normalized.keySessionRef
+                ? normalized.keySessionRef
+                : "";
             const encrypted = await encryptConversationMessage(workingSession, normalized.plaintext, localDeviceId, conversationId, {
               messageId: normalized.messageId,
+              keySessionRef: deterministicKeySessionRef,
             });
             const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(installationId)}`, {
               method: "POST",
@@ -1199,6 +1222,7 @@
             const deliveredEntry = {
               ...normalized,
               state: "delivered",
+              keySessionRef: encrypted.envelope.keySessionRef,
               retryCount: attemptCount,
               lastAttemptAt: attemptIso,
               nextRetryAt: "",
@@ -1224,6 +1248,9 @@
             const failedEntry = {
               ...normalized,
               state: exhausted ? "failed" : "queued",
+              keySessionRef:
+                (typeof normalized.keySessionRef === "string" && normalized.keySessionRef) ||
+                `${workingSession.handshakeId}:epoch:${Number(workingSession?.ratchet?.keyEpoch || 0)}${buildPrekeySessionRefSuffix(readStoredPrekeyRecord(workingSession))}`,
               retryCount: safeRetryCount,
               lastAttemptAt: attemptIso,
               nextRetryAt: exhausted ? "" : computeNextQueueRetryAt(safeRetryCount, Date.parse(attemptIso) || Date.now()),
@@ -1302,23 +1329,39 @@
       function getSessionSupportMetadata(session) {
         const prekeyRecord = readStoredPrekeyRecord(session);
         const claimId = typeof prekeyRecord?.claimId === "string" ? prekeyRecord.claimId : "";
-        const claimIdSuffix = claimId ? claimId.slice(-8) : "none";
-        const hasKeySessionRefSuffix = Number.isSafeInteger(prekeyRecord?.oneTimePrekeyKeyId);
-        const prekeyFallbackReason = typeof session?.prekeyFallbackReason === "string" ? session.prekeyFallbackReason : "";
         const prekeyBranchOutcome = typeof session?.prekeyBranchOutcome === "string" ? session.prekeyBranchOutcome : "";
+        const prekeyFallbackReason = typeof session?.prekeyFallbackReason === "string" ? session.prekeyFallbackReason : "";
+        const prekeyBootstrapSucceeded = prekeyBranchOutcome === PREKEY_BRANCH_OUTCOME_SUCCEEDED;
+        const claimIdSuffix = prekeyBootstrapSucceeded && claimId ? claimId.slice(-8) : "";
+        const keySessionRefSuffix = prekeyBootstrapSucceeded ? buildPrekeySessionRefSuffix(prekeyRecord) : "";
+        const fallbackReason =
+          prekeyBootstrapSucceeded
+            ? ""
+            : prekeyFallbackReason ||
+              (prekeyBranchOutcome === PREKEY_BRANCH_OUTCOME_UNAVAILABLE
+                ? "prekey unavailable"
+                : prekeyBranchOutcome === PREKEY_BRANCH_OUTCOME_DISABLED
+                  ? "prekey disabled"
+                  : prekeyBranchOutcome === PREKEY_BRANCH_OUTCOME_MISSING_CONTEXT
+                    ? "missing prekey context"
+                    : "prekey bootstrap not used");
         return {
+          prekeyBootstrapSucceeded,
           claimIdSuffix,
-          hasKeySessionRefSuffix,
+          keySessionRefSuffix,
           prekeyBranchOutcome,
-          prekeyFallbackReason,
+          fallbackReason,
         };
       }
 
       function formatSessionSupportMetadata(session) {
         const metadata = getSessionSupportMetadata(session);
         const prekeyOutcomeSegment = metadata.prekeyBranchOutcome ? ` prekeyOutcome=${metadata.prekeyBranchOutcome}` : "";
-        const fallbackReasonSegment = metadata.prekeyFallbackReason ? ` fallbackReason=${metadata.prekeyFallbackReason}` : "";
-        return `debug: claimIdSuffix=${metadata.claimIdSuffix} keySessionRefSuffix=${metadata.hasKeySessionRefSuffix ? "present" : "absent"}${prekeyOutcomeSegment}${fallbackReasonSegment}`;
+        if (metadata.prekeyBootstrapSucceeded) {
+          return `debug: claimIdSuffix=${metadata.claimIdSuffix || "none"} keySessionRefSuffix=${metadata.keySessionRefSuffix || "none"}${prekeyOutcomeSegment}`;
+        }
+
+        return `debug: claimIdSuffix=none keySessionRefSuffix=none${prekeyOutcomeSegment} fallbackReason=${metadata.fallbackReason}`;
       }
 
       function summarizePrekeyFetchResponseShape(payload, status = null) {
@@ -2028,10 +2071,15 @@
         }
 
         const returnedClaimId = typeof match.claimId === "string" ? match.claimId.trim() : "";
+        const resolvedRecipientDeviceId =
+          typeof match.recipientDeviceId === "string" && match.recipientDeviceId.trim()
+            ? match.recipientDeviceId.trim()
+            : recipientDeviceId;
 
         return {
           ...match,
           claimId: returnedClaimId || generatedClaimId,
+          recipientDeviceId: resolvedRecipientDeviceId,
         };
       }
 
@@ -2179,16 +2227,18 @@
         const ciphertext = cipherBytes.slice(0, cipherBytes.length - 16);
 
         const prekeyRecord = readStoredPrekeyRecord(session);
-        const prekeyRefSuffix = Number.isSafeInteger(prekeyRecord?.oneTimePrekeyKeyId)
-          ? `:otpk:${prekeyRecord.oneTimePrekeyKeyId}`
-          : "";
+        const prekeyRefSuffix = buildPrekeySessionRefSuffix(prekeyRecord);
+        const keySessionRef =
+          typeof options.keySessionRef === "string" && options.keySessionRef
+            ? options.keySessionRef
+            : `${session.handshakeId}:epoch:${keyEpoch}${prekeyRefSuffix}`;
 
         return {
           envelope: {
             envelopeVersion: "v1",
             algorithmVersion: "aead-aes-256-gcm-v1",
             senderDeviceId: localDeviceId,
-            keySessionRef: `${session.handshakeId}:epoch:${keyEpoch}${prekeyRefSuffix}`,
+            keySessionRef,
             nonce: toBase64(nonce),
             ciphertext: toBase64(ciphertext),
             authTag: toBase64(authTag),
