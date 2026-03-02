@@ -1329,6 +1329,10 @@ const server = createServer(async (req, res) => {
       const session = requireAuth(req, res);
 
       if (!session) {
+        logPrekeyBundleEvent(req, {
+          outcome: "rejected",
+          code: "UNAUTHENTICATED",
+        });
         return;
       }
 
@@ -1392,6 +1396,10 @@ const server = createServer(async (req, res) => {
       const session = requireAuth(req, res);
 
       if (!session) {
+        logPrekeyBundleEvent(req, {
+          outcome: "rejected",
+          code: "UNAUTHENTICATED",
+        });
         return;
       }
 
@@ -1548,6 +1556,10 @@ const server = createServer(async (req, res) => {
       const session = requireAuth(req, res);
 
       if (!session) {
+        logPrekeyBundleEvent(req, {
+          outcome: "rejected",
+          code: "UNAUTHENTICATED",
+        });
         return;
       }
 
@@ -1568,6 +1580,14 @@ const server = createServer(async (req, res) => {
         });
         return;
       }
+
+      logPrekeyBundleEvent(req, {
+        outcome: "validated_sender_context",
+        code: "SENDER_DEVICE_CONTEXT_RESOLVED",
+        installationId,
+        claimId,
+        senderDeviceId: deviceContext.deviceId,
+      });
 
       const username = decodeURIComponent(claimOneTimePrekeyMatch[1] ?? "").trim();
       const recipientUser = userRepository.getByUsername(username);
@@ -1637,6 +1657,10 @@ const server = createServer(async (req, res) => {
       const session = requireAuth(req, res);
 
       if (!session) {
+        logPrekeyBundleEvent(req, {
+          outcome: "rejected",
+          code: "UNAUTHENTICATED",
+        });
         return;
       }
 
@@ -1701,6 +1725,14 @@ const server = createServer(async (req, res) => {
         return;
       }
 
+      logPrekeyBundleEvent(req, {
+        outcome: "validated_sender_context",
+        code: "SENDER_DEVICE_CONTEXT_RESOLVED",
+        installationId,
+        claimId,
+        senderDeviceId: deviceContext.deviceId,
+      });
+
       const username = decodeURIComponent(userPrekeyBundleMatch[1] ?? "").trim();
       const recipientUser = userRepository.getByUsername(username);
 
@@ -1731,6 +1763,14 @@ const server = createServer(async (req, res) => {
         return;
       }
 
+      logPrekeyBundleEvent(req, {
+        outcome: "validated_recipient_context",
+        code: "RECIPIENT_DEVICE_FOUND",
+        installationId,
+        claimId,
+        recipientDeviceId: recipientDevice.id,
+      });
+
       const identityKey = deviceKeyRepository.findByDeviceIdAndUserId(recipientDevice.id, recipientUser.id);
 
       const signedPrekey = db.prepare(
@@ -1755,6 +1795,20 @@ const server = createServer(async (req, res) => {
             WHERE id = ?
           `,
         ).run(new Date().toISOString(), signedPrekey.id);
+      } else {
+        logPrekeyBundleEvent(req, {
+          outcome: "rejected",
+          code: "RECIPIENT_SIGNED_PREKEY_MISSING",
+          installationId,
+          claimId,
+          recipientDeviceId: recipientDevice.id,
+        });
+        sendJson(res, 409, {
+          code: "RECIPIENT_SIGNED_PREKEY_MISSING",
+          message: "Recipient device is missing a current signed prekey.",
+          meta: buildResponseMeta(),
+        });
+        return;
       }
 
       let oneTimePrekey: { keyId: number; algorithm: string; publicKey: string; status: string } | null;
