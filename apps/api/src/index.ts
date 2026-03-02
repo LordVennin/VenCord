@@ -108,7 +108,8 @@ async function serveEmbeddedWebApp(res: ServerResponse): Promise<boolean> {
     const html = htmlTemplate
       .replace("__NODE_ENV__", String(process.env.NODE_ENV ?? "production"))
       .replace("__SHOW_PRIVATE_KEY_DEBUG__", String(process.env.VITE_SHOW_PRIVATE_KEY_DEBUG ?? "false"))
-      .replace("__ENABLE_PREKEY_SESSIONS__", ENABLE_PREKEY_SESSIONS);
+      .replace("__ENABLE_PREKEY_SESSIONS__", ENABLE_PREKEY_SESSIONS)
+      .replace("__ENABLE_PREKEY_SESSIONS_BOOTSTRAP__", ENABLE_PREKEY_SESSIONS);
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(html);
     return true;

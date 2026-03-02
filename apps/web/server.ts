@@ -218,7 +218,8 @@ const server = createServer(async (req, res) => {
     const html = htmlTemplate
       .replace("__NODE_ENV__", String(process.env.NODE_ENV ?? "production"))
       .replace("__SHOW_PRIVATE_KEY_DEBUG__", String(process.env.VITE_SHOW_PRIVATE_KEY_DEBUG ?? "false"))
-      .replace("__ENABLE_PREKEY_SESSIONS__", String(process.env.ENABLE_PREKEY_SESSIONS ?? "false"));
+      .replace("__ENABLE_PREKEY_SESSIONS__", String(process.env.ENABLE_PREKEY_SESSIONS ?? "false"))
+      .replace("__ENABLE_PREKEY_SESSIONS_BOOTSTRAP__", String(process.env.ENABLE_PREKEY_SESSIONS ?? "false"));
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(html);
     return;
