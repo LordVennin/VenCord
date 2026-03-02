@@ -687,6 +687,60 @@ const server = createServer(async (req, res) => {
     }
   }
 
+  if ((req.method === "GET" || req.method === "POST") && req.url) {
+    const pathname = new URL(req.url, `http://localhost:${port}`).pathname;
+    const devicePrekeysMatch = req.method === "POST" ? pathname.match(/^\/devices\/([^/]+)\/prekeys$/) : null;
+    const prekeyBundleMatch = req.method === "GET" ? pathname.match(/^\/users\/([^/]+)\/prekey-bundle$/) : null;
+    const claimOneTimePrekeyMatch =
+      req.method === "POST" ? pathname.match(/^\/users\/([^/]+)\/one-time-prekey\/claim$/) : null;
+
+    if (devicePrekeysMatch || prekeyBundleMatch || claimOneTimePrekeyMatch) {
+      const token = getSessionToken(req);
+
+      if (!token) {
+        respondUnauthorized(res);
+        return;
+      }
+
+      try {
+        const requestBody = req.method === "POST" ? await readRequestBody(req) : undefined;
+        const incomingDeviceIdHeader = req.headers["x-device-id"];
+        const deviceId =
+          typeof incomingDeviceIdHeader === "string"
+            ? incomingDeviceIdHeader.trim()
+            : Array.isArray(incomingDeviceIdHeader)
+              ? (incomingDeviceIdHeader[0] ?? "").trim()
+              : "";
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${token}`,
+        };
+
+        if (req.method === "POST") {
+          headers["Content-Type"] = "application/json";
+        }
+
+        if (deviceId) {
+          headers["x-device-id"] = deviceId;
+        }
+
+        const response = await fetch(`${apiBase}${req.url}`, {
+          method: req.method,
+          headers,
+          body: requestBody,
+        });
+
+        const body = await response.text();
+        res.writeHead(response.status, { "Content-Type": "application/json" });
+        res.end(body);
+      } catch {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "upstream_error", message: "failed to proxy prekey request" }));
+      }
+
+      return;
+    }
+  }
+
 
   if ((req.method === "GET" || req.method === "POST") && req.url) {
     const conversationActionMatch = new URL(req.url, `http://localhost:${port}`).pathname.match(
