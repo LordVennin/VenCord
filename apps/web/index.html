@@ -467,6 +467,7 @@
       const PREKEY_BRANCH_OUTCOME_DISABLED = "prekey_disabled";
       const PREKEY_BRANCH_OUTCOME_MISSING_CONTEXT = "prekey_skipped_missing_context";
       const PREKEY_UNAVAILABLE_REASON_UNKNOWN = "unknown_prekey_unavailable";
+      const PREKEY_ENVELOPE_METADATA_STRICT_VERSION = 1;
       const DEFAULT_PREKEY_POLICY = {
         oneTimePrekeys: { lowWatermark: 10, targetPoolSize: 100 },
         signedPrekey: { maxAgeDays: 30 },
@@ -1757,6 +1758,24 @@
         return error;
       }
 
+      class InboundPrekeyEnvelopeMetadataError extends Error {
+        constructor({ envelopeId, keySessionRef, missingFields = [], strictMetadataVersion = null }) {
+          const envelopeLabel = envelopeId || "unknown-envelope";
+          const keySessionLabel = keySessionRef || "unknown-key-session-ref";
+          const missingFieldsLabel = missingFields.length > 0 ? `missing fields: ${missingFields.join(", ")}. ` : "";
+          super(
+            `Inbound prekey bootstrap metadata is incomplete (${missingFieldsLabel}envelopeId=${envelopeLabel}, keySessionRef=${keySessionLabel}). Remediation: reset encrypted session and ask sender to resend the message.`
+          );
+          this.name = "InboundPrekeyEnvelopeMetadataError";
+          this.code = "ERR_INBOUND_PREKEY_METADATA_MISSING";
+          this.remediation = "Reset encrypted session and ask sender to resend the message.";
+          this.envelopeId = envelopeLabel;
+          this.keySessionRef = keySessionLabel;
+          this.missingFields = missingFields;
+          this.strictMetadataVersion = strictMetadataVersion;
+        }
+      }
+
       function assertSuccessfulPrekeySessionState(session, fallbackCategory, contextLabel) {
         if (!session || typeof session !== "object") {
           throw buildPrekeyError(`Prekey assertion failed (${contextLabel}): session is missing.`, {
@@ -2797,11 +2816,21 @@
         const bootstrap = envelope?.prekeyBootstrap && typeof envelope.prekeyBootstrap === "object" ? envelope.prekeyBootstrap : null;
         const prekeyMetadata = metadata?.prekey && typeof metadata.prekey === "object" ? metadata.prekey : null;
         const keySessionRef = typeof envelope?.keySessionRef === "string" ? envelope.keySessionRef : "";
+        const envelopeId = typeof envelope?.aad?.messageId === "string" ? envelope.aad.messageId : "";
         const keySessionPrekeyKeyId = extractSignedPrekeyKeyIdFromSessionRef(keySessionRef);
         const keySessionOneTimePrekeyKeyId = extractOneTimePrekeyKeyIdFromSessionRef(keySessionRef);
         const keySessionRefIndicatesPrekey = Number.isSafeInteger(keySessionPrekeyKeyId);
         const metadataIndicatesPrekey = Boolean(metadata?.prekeySession === true || prekeyMetadata || bootstrap);
         const indicated = keySessionRefIndicatesPrekey || metadataIndicatesPrekey;
+        const strictMetadataVersionRaw = Number.isSafeInteger(metadata?.prekeyMetadataVersion)
+          ? metadata.prekeyMetadataVersion
+          : Number.isSafeInteger(prekeyMetadata?.metadataVersion)
+            ? prekeyMetadata.metadataVersion
+            : Number.isSafeInteger(bootstrap?.metadataVersion)
+              ? bootstrap.metadataVersion
+              : null;
+        const strictMetadataVersion = Number.isSafeInteger(strictMetadataVersionRaw) ? strictMetadataVersionRaw : null;
+        const shouldEnforceStrictMetadata = strictMetadataVersion !== null && strictMetadataVersion >= PREKEY_ENVELOPE_METADATA_STRICT_VERSION;
         const senderEphemeralPublicKey =
           typeof bootstrap?.senderEphemeralPublicKey === "string"
             ? bootstrap.senderEphemeralPublicKey
@@ -2835,7 +2864,10 @@
 
         return {
           indicated,
+          envelopeId,
           keySessionRef,
+          strictMetadataVersion,
+          shouldEnforceStrictMetadata,
           senderEphemeralPublicKey,
           prekeyAlgorithm,
           signedPrekeyKeyId,
@@ -2865,7 +2897,16 @@
         }
 
         if (missingFields.length > 0) {
-          throw new Error(`Inbound prekey envelope missing bootstrap metadata: ${missingFields.join(", ")}.`);
+          if (!metadata.shouldEnforceStrictMetadata) {
+            return null;
+          }
+
+          throw new InboundPrekeyEnvelopeMetadataError({
+            envelopeId: metadata.envelopeId,
+            keySessionRef: metadata.keySessionRef,
+            missingFields,
+            strictMetadataVersion: metadata.strictMetadataVersion,
+          });
         }
 
         const prekeyAlgorithm = assertCanonicalPrekeyAlgorithm(metadata.prekeyAlgorithm, "inbound prekey algorithm");
@@ -3021,7 +3062,9 @@
               ...(Number.isSafeInteger(prekeyBootstrap.oneTimePrekeyKeyId)
                 ? { oneTimePrekeyKeyId: prekeyBootstrap.oneTimePrekeyKeyId }
                 : {}),
+              prekeyMetadataVersion: PREKEY_ENVELOPE_METADATA_STRICT_VERSION,
               prekey: {
+                metadataVersion: PREKEY_ENVELOPE_METADATA_STRICT_VERSION,
                 algorithm: prekeyBootstrap.algorithm,
                 senderEphemeralPublicKey: prekeyBootstrap.senderEphemeralPublicKey,
                 signedPrekeyKeyId: prekeyBootstrap.signedPrekeyKeyId,
@@ -5432,7 +5475,12 @@
                 continue;
               }
 
-              if (!session || session.stage !== "established") {
+              const inboundPrekeyMetadata = getInboundPrekeyBootstrapMetadata(envelope);
+
+              if (
+                (!session || session.stage !== "established") &&
+                inboundPrekeyMetadata.indicated
+              ) {
                 session = await deriveResponderSessionFromInboundPrekeyEnvelope(
                   conversationId,
                   localDeviceId,
@@ -5443,7 +5491,12 @@
               }
 
               if (!session || session.stage !== "established") {
-                throw new Error("Missing established session for inbound message and no prekey bootstrap metadata was provided.");
+                throw new InboundPrekeyEnvelopeMetadataError({
+                  envelopeId: inboundPrekeyMetadata.envelopeId,
+                  keySessionRef: inboundPrekeyMetadata.keySessionRef,
+                  missingFields: inboundPrekeyMetadata.indicated ? ["establishedSession"] : ["session"],
+                  strictMetadataVersion: inboundPrekeyMetadata.strictMetadataVersion,
+                });
               }
 
               try {

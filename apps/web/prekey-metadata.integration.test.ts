@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { chromium, type Page } from "playwright";
+
+const API_PORT = 3911;
+const WEB_PORT = 3910;
+const API_BASE = `http://127.0.0.1:${API_PORT}`;
+const WEB_BASE = `http://127.0.0.1:${WEB_PORT}`;
+
+async function waitForOk(url: string, timeoutMs = 20_000): Promise<void> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const response = await fetch(url);
+      if (response.ok) {
+        return;
+      }
+    } catch {
+      // server booting
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  throw new Error(`Timed out waiting for ${url}`);
+}
+
+async function registerUser(username: string): Promise<void> {
+  const response = await fetch(`${API_BASE}/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, displayName: username, password: "supersecret" }),
+  });
+  assert.equal(response.status, 201);
+}
+
+async function loginAndReachApp(page: Page, username: string): Promise<void> {
+  await page.goto(`${WEB_BASE}/login`, { waitUntil: "domcontentloaded" });
+  await page.fill('input[name="username"]', username);
+  await page.fill('input[name="password"]', "supersecret");
+  await page.click('button[type="submit"]');
+  await page.waitForURL((url) => url.pathname === "/app" || url.pathname === "/device-setup", { timeout: 20_000 });
+
+  if (page.url().includes("/device-setup")) {
+    await page.fill('input[name="deviceName"]', `${username}-device`);
+    await page.click('button[type="submit"]');
+    await page.waitForURL("**/app", { timeout: 20_000 });
+  }
+
+  await page.waitForSelector('text=1:1 conversation');
+}
+
+async function selectFirstRecipientDevice(page: Page): Promise<void> {
+  await page.waitForSelector('select');
+  await page.evaluate(() => {
+    const select = Array.from(document.querySelectorAll("select")).find((entry) =>
+      Array.from(entry.options).some((option) => option.value)
+    );
+    if (!select) {
+      throw new Error("Recipient device selector was unavailable.");
+    }
+
+    const first = Array.from(select.options).find((option) => option.value);
+    if (!first) {
+      throw new Error("No selectable recipient device found.");
+    }
+
+    select.value = first.value;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+test("prekey-established envelope includes metadata and enables receiver derive+respond", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "web-prekey-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const apiProcess = spawn("node", ["--experimental-strip-types", "apps/api/src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      HOST: "127.0.0.1",
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+      PREKEYS_ENABLED: "true",
+    },
+    stdio: "pipe",
+  });
+
+  const webProcess = spawn("node", ["--experimental-strip-types", "apps/web/server.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      HOST: "127.0.0.1",
+      PORT: String(WEB_PORT),
+      API_BASE_URL: API_BASE,
+      ENABLE_PREKEY_SESSIONS: "true",
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  t.after(() => {
+    apiProcess.kill("SIGTERM");
+    webProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  await waitForOk(`${API_BASE}/health`);
+  await waitForOk(`${WEB_BASE}/login`);
+
+  const sender = `sender_${Date.now()}`;
+  const receiver = `receiver_${Date.now()}`;
+  await registerUser(sender);
+  await registerUser(receiver);
+
+  const browser = await chromium.launch({ headless: true });
+  t.after(async () => {
+    await browser.close();
+  });
+
+  const senderContext = await browser.newContext();
+  const receiverContext = await browser.newContext();
+  const senderPage = await senderContext.newPage();
+  const receiverPage = await receiverContext.newPage();
+
+  await loginAndReachApp(senderPage, sender);
+  await loginAndReachApp(receiverPage, receiver);
+
+  await senderPage.fill('input[placeholder="Search by username or display name"]', receiver);
+  await senderPage.waitForSelector(`.search-result-item:has-text("@${receiver}")`);
+  await senderPage.locator(`.search-result-item:has-text("@${receiver}") button:has-text("Start conversation")`).click();
+  await senderPage.waitForSelector(`.conversation-list-item:has-text("@${receiver}")`);
+  await senderPage.locator(`.conversation-list-item:has-text("@${receiver}")`).click();
+  await selectFirstRecipientDevice(senderPage);
+
+  const outboundRequestPromise = senderPage.waitForRequest((request) => {
+    if (request.method() !== "POST") return false;
+    if (!/\/conversations\/[^/]+\/messages/.test(new URL(request.url()).pathname)) return false;
+    const payload = request.postDataJSON() as { envelope?: { metadata?: { prekeySession?: boolean } } };
+    return payload?.envelope?.metadata?.prekeySession === true;
+  });
+
+  await senderPage.fill('textarea[placeholder="Write encrypted message"]', "bootstrap hello");
+  await senderPage.click('button:has-text("Queue encrypted")');
+  const outboundRequest = await outboundRequestPromise;
+  const outboundBody = outboundRequest.postDataJSON() as {
+    envelope?: {
+      metadata?: {
+        prekeyMetadataVersion?: number;
+        prekey?: { metadataVersion?: number; senderEphemeralPublicKey?: string; signedPrekeyKeyId?: number };
+      };
+      prekeyBootstrap?: { senderEphemeralPublicKey?: string; signedPrekeyKeyId?: number };
+    };
+  };
+
+  assert.equal(outboundBody.envelope?.metadata?.prekeyMetadataVersion, 1);
+  assert.equal(outboundBody.envelope?.metadata?.prekey?.metadataVersion, 1);
+  assert.equal(typeof outboundBody.envelope?.metadata?.prekey?.senderEphemeralPublicKey, "string");
+  assert.equal(typeof outboundBody.envelope?.metadata?.prekey?.signedPrekeyKeyId, "number");
+  assert.equal(typeof outboundBody.envelope?.prekeyBootstrap?.senderEphemeralPublicKey, "string");
+
+  await receiverPage.waitForSelector(`.conversation-list-item:has-text("@${sender}")`, { timeout: 20_000 });
+  await receiverPage.locator(`.conversation-list-item:has-text("@${sender}")`).click();
+  await selectFirstRecipientDevice(receiverPage);
+  await receiverPage.click('button:has-text("Sync inbound")');
+  await receiverPage.waitForSelector('.message-item:not(.me):has-text("bootstrap hello")', { timeout: 20_000 });
+
+  await receiverPage.fill('textarea[placeholder="Write encrypted message"]', "bootstrap reply");
+  await receiverPage.click('button:has-text("Queue encrypted")');
+
+  await senderPage.click('button:has-text("Sync inbound")');
+  await senderPage.waitForSelector('.message-item:not(.me):has-text("bootstrap reply")', { timeout: 20_000 });
+
+  await senderContext.close();
+  await receiverContext.close();
+});
