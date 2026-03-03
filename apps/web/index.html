@@ -3117,6 +3117,49 @@
         };
       }
 
+      function buildExpectedInboundPrekeySessionRefPrefix(session) {
+        if (!session || session.stage !== "established") {
+          return "";
+        }
+
+        const handshakeId = typeof session.handshakeId === "string" ? session.handshakeId.trim() : "";
+
+        if (!handshakeId) {
+          return "";
+        }
+
+        const keyEpoch = Number(session?.ratchet?.keyEpoch || 0);
+        const prekeySuffix = buildPrekeySessionRefSuffix(readStoredPrekeyRecord(session));
+        return `${handshakeId}:epoch:${keyEpoch}${prekeySuffix}`;
+      }
+
+      function doesEstablishedSessionMatchInboundPrekeyContext(session, inboundPrekeyMetadata) {
+        if (!session || session.stage !== "established" || !inboundPrekeyMetadata?.indicated) {
+          return false;
+        }
+
+        const inboundKeySessionRef =
+          typeof inboundPrekeyMetadata.keySessionRef === "string" ? inboundPrekeyMetadata.keySessionRef.trim() : "";
+        const handshakeId = typeof session.handshakeId === "string" ? session.handshakeId.trim() : "";
+        const expectedKeySessionPrefix = buildExpectedInboundPrekeySessionRefPrefix(session);
+
+        if (inboundKeySessionRef && handshakeId) {
+          if (
+            inboundKeySessionRef === handshakeId ||
+            inboundKeySessionRef.startsWith(`${handshakeId}:epoch:`) ||
+            handshakeId.startsWith(`${inboundKeySessionRef}:epoch:`)
+          ) {
+            return true;
+          }
+        }
+
+        if (inboundKeySessionRef && expectedKeySessionPrefix) {
+          return inboundKeySessionRef.startsWith(expectedKeySessionPrefix);
+        }
+
+        return false;
+      }
+
       async function deriveResponderSessionFromInboundPrekeyEnvelope(conversationId, localDeviceId, remoteDeviceId, senderFingerprint, envelope, envelopeOrigin) {
         const metadata = getInboundPrekeyBootstrapMetadata(envelope);
 
@@ -5925,10 +5968,11 @@
                 continue;
               }
 
-              if (
-                (!session || session.stage !== "established") &&
-                inboundPrekeyMetadata.indicated
-              ) {
+              const sessionMatchesInboundPrekeyContext = doesEstablishedSessionMatchInboundPrekeyContext(session, inboundPrekeyMetadata);
+              const shouldDeriveResponderSessionFromInboundPrekeyEnvelope =
+                inboundPrekeyMetadata.indicated && (!session || session.stage !== "established" || !sessionMatchesInboundPrekeyContext);
+
+              if (shouldDeriveResponderSessionFromInboundPrekeyEnvelope) {
                 session = await deriveResponderSessionFromInboundPrekeyEnvelope(
                   conversationId,
                   localDeviceId,

@@ -363,6 +363,8 @@ test("near-simultaneous sends do not create stale legacy quarantine for newly ge
     bobPage.waitForSelector('text=stale legacy envelope quarantined; ask sender to resend this message.', { timeout: 1_500 }),
     /Timeout/
   );
+  await assert.rejects(alicePage.waitForSelector('text=Session keys are out of sync', { timeout: 1_500 }), /Timeout/);
+  await assert.rejects(bobPage.waitForSelector('text=Session keys are out of sync', { timeout: 1_500 }), /Timeout/);
 
   await aliceContext.close();
   await bobContext.close();
