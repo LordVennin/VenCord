@@ -41,3 +41,43 @@ Existing users do **not** need to wipe local keys.
 7. Wait for backoff or click retry trigger (send another message / sync action that flushes queue).
 8. Verify remaining queue drains in order, with no stale-session/counter drift errors and without resetting session keys.
 9. Validate recipient receives each message exactly once.
+
+## Dev-only API utility: purge poisoned legacy replay envelopes
+
+For migration testing, a development-only endpoint is available to remove specific replay poison pills from both `message_envelopes` and `message_delivery_ordering`.
+
+- Endpoint: `POST /dev/ratchet/message-envelopes/delete`
+- Availability: **only when** `NODE_ENV=development` on the API process.
+- Disabled in production builds/environments (route is not registered unless dev mode is active).
+
+Delete by quarantine ID (`message_envelopes.id`):
+
+```bash
+curl -sS -X POST http://localhost:3001/dev/ratchet/message-envelopes/delete \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "quarantineId": "<message_envelopes.id>"
+  }'
+```
+
+Delete by tuple (`conversationId + receiverDeviceId + messageId`):
+
+```bash
+curl -sS -X POST http://localhost:3001/dev/ratchet/message-envelopes/delete \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "conversationId": "<conversation-id>",
+    "receiverDeviceId": "<receiver-device-id>",
+    "messageId": "<message-id>"
+  }'
+```
+
+Successful response returns deleted row counts:
+
+```json
+{
+  "ok": true,
+  "removedEnvelopes": 1,
+  "removedOrderingRows": 1
+}
+```
