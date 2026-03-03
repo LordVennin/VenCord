@@ -1412,7 +1412,8 @@
         return { session: nextSession, updated: true, resetCount, failedCount };
       }
 
-      async function flushQueuedOutboundMessages(conversationId, localDeviceId, remoteDeviceId, installationId, session) {
+      async function flushQueuedOutboundMessages(conversationId, localDeviceId, remoteDeviceId, installationId, session, options = {}) {
+        const onEnvelopeSent = typeof options?.onEnvelopeSent === "function" ? options.onEnvelopeSent : null;
         if (!session || session.stage !== "established") {
           return { delivered: 0, failed: 0, pending: 0, session };
         }
@@ -1532,6 +1533,11 @@
             };
 
             nextQueue[index] = deliveredEntry;
+            onEnvelopeSent?.({
+              conversationId,
+              receiverDeviceId: remoteDeviceId,
+              messageId: normalized.messageId,
+            });
             delivered += 1;
             const nextRatchet = {
               ...(workingSession.ratchet || {}),
@@ -5026,6 +5032,8 @@
         const [deliveryBadges, setDeliveryBadges] = useState([]);
         const [queueFailureCount, setQueueFailureCount] = useState(0);
         const [showQueueRetryResetHint, setShowQueueRetryResetHint] = useState(false);
+        const [lastSendTargetDeviceId, setLastSendTargetDeviceId] = useState("");
+        const [sendCorrelationLines, setSendCorrelationLines] = useState([]);
         const [showMigrationNote] = useState(() => !hasSeenLegacySessionMigrationNotice());
         const inboundSyncInFlightRef = React.useRef(false);
         const conversationRefreshTimeoutRef = React.useRef(null);
@@ -5944,8 +5952,11 @@
           const recipientUsername = typeof options?.recipientUsername === "string" ? options.recipientUsername.trim().toLowerCase() : "";
           const messageId = typeof options?.messageId === "string" ? options.messageId : "";
           const onStatus = typeof options?.onStatus === "function" ? options.onStatus : null;
+          const onEnvelopeSent = typeof options?.onEnvelopeSent === "function" ? options.onEnvelopeSent : null;
           const initialSession = options?.session;
-          const first = await flushQueuedOutboundMessages(conversationId, localDeviceId, remoteDeviceId, installationId, initialSession);
+          const first = await flushQueuedOutboundMessages(conversationId, localDeviceId, remoteDeviceId, installationId, initialSession, {
+            onEnvelopeSent,
+          });
 
           if (!queueContainsRecoverableFailure(first.session)) {
             return first;
@@ -5976,7 +5987,9 @@
             return first;
           }
 
-          const second = await flushQueuedOutboundMessages(conversationId, localDeviceId, remoteDeviceId, installationId, ensured.session);
+          const second = await flushQueuedOutboundMessages(conversationId, localDeviceId, remoteDeviceId, installationId, ensured.session, {
+            onEnvelopeSent,
+          });
           return {
             delivered: first.delivered + second.delivered,
             failed: second.failed,
@@ -6067,10 +6080,23 @@
           try {
             const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
             const messageId = resolveStableMessageIdForRetry(trimmed, selectedRecipientDeviceId, conversationId);
+            const appendSendCorrelationLine = (phase, entryMessageId = messageId) => {
+              const line = `${phase} envelope: conversationId=${conversationId} receiverDeviceId=${selectedRecipientDeviceId} messageId=${entryMessageId}`;
+              console.debug("[outbound-correlation]", {
+                phase,
+                conversationId,
+                receiverDeviceId: selectedRecipientDeviceId,
+                messageId: entryMessageId,
+              });
+              setSendCorrelationLines((current) => [line, ...current].slice(0, 8));
+            };
+
             await queueOutboundMessageIntent(conversationId, localDeviceId, selectedRecipientDeviceId, {
               messageId,
               plaintext: trimmed,
             });
+            appendSendCorrelationLine("queued", messageId);
+            setLastSendTargetDeviceId(selectedRecipientDeviceId);
             setComposerText("");
             stableMessageIntentRef.current = null;
             setMessages((current) => [...current, { id: messageId, sender: "me", text: trimmed, counter: "queued" }]);
@@ -6094,6 +6120,7 @@
               recipientUsername: normalizedRecipientUsername,
               messageId,
               onStatus: setChatStatus,
+              onEnvelopeSent: (details) => appendSendCorrelationLine("sent", details?.messageId),
               session,
             });
 
@@ -6350,6 +6377,11 @@
                   keySessionRef: entry?.keySessionRef || entry?.envelope?.keySessionRef || "",
                 }))
               );
+              console.debug("[inbound-poll-correlation]", {
+                localDeviceId,
+                responseReceiverDeviceId: typeof body.receiverDeviceId === "string" ? body.receiverDeviceId : "",
+                count: Number.isSafeInteger(body.count) ? body.count : envelopes.length,
+              });
 
               return {
                 count: Number.isSafeInteger(body.count) ? body.count : envelopes.length,
@@ -7018,7 +7050,14 @@
                       ),
                     recipientError && React.createElement("div", { className: "error-box" }, recipientError),
                     React.createElement("div", { className: "timestamp" }, `Conversation ID: ${conversationId || "Unavailable"}`),
+                    React.createElement("div", { className: "timestamp mono-value" }, `Last send targeted device: ${lastSendTargetDeviceId || "none"}`),
                     React.createElement("div", { className: "timestamp" }, PREKEY_FEATURE_FLAG_DEBUG_LABEL),
+                    sendCorrelationLines.length > 0 &&
+                      React.createElement(
+                        "div",
+                        { className: "timestamp mono-value" },
+                        sendCorrelationLines.join(" | ")
+                      ),
                     React.createElement(
                       "label",
                       null,

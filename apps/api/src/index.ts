@@ -2342,6 +2342,12 @@ const server = createServer(async (req, res) => {
           messageId,
           keySessionRef: envelope?.keySessionRef || "",
         });
+        console.info("[message-store-correlation]", {
+          senderDeviceId: deviceContext.deviceId,
+          receiverDeviceId,
+          conversationId,
+          messageId,
+        });
 
         if (!conversationId) {
           throw new BadRequestError("conversation id is required");
@@ -2696,6 +2702,12 @@ const server = createServer(async (req, res) => {
           senderDeviceId: senderDeviceId || undefined,
           cursorToken: cursorToken || undefined,
           consume,
+        });
+
+        console.info("[device-inbox-poll-correlation]", {
+          localDeviceId: deviceContext.deviceId,
+          responseReceiverDeviceId: requestedDeviceId,
+          count: result.envelopes.length,
         });
 
         sendJson(res, 200, {

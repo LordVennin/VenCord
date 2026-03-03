@@ -85,6 +85,26 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
   const sender = await registerUser("sender_user");
   const receiver = await registerUser("receiver_user");
 
+  const receiverSecondInstallationId = "receiver_user-install-2";
+  const receiverSecondLoginResponse = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "receiver_user", password: "supersecret", installationId: receiverSecondInstallationId }),
+  });
+  assert.equal(receiverSecondLoginResponse.status, 200);
+  const receiverSecondToken = ((await receiverSecondLoginResponse.json()) as { accessToken: string }).accessToken;
+
+  const receiverDeviceBResponse = await fetch(`${API_BASE}/devices/register`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${receiverSecondToken}`,
+    },
+    body: JSON.stringify({ deviceName: "receiver-device-b", installationId: receiverSecondInstallationId }),
+  });
+  assert.equal(receiverDeviceBResponse.status, 201);
+  const receiverDeviceB = (await receiverDeviceBResponse.json()) as { deviceId: string };
+
   const invalidPlaintextResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
     method: "POST",
     headers: {
@@ -211,6 +231,52 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
   assert.equal(deviceInboxResponse.status, 200);
   const deviceInboxBody = (await deviceInboxResponse.json()) as { count: number };
   assert.equal(deviceInboxBody.count, 1);
+
+  const receiverDeviceBConversationPollResponse = await fetch(
+    `${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(receiverSecondInstallationId)}&consume=false`,
+    {
+      headers: {
+        Authorization: `Bearer ${receiverSecondToken}`,
+        "x-device-id": receiverDeviceB.deviceId,
+      },
+    },
+  );
+
+  assert.equal(receiverDeviceBConversationPollResponse.status, 200);
+  const receiverDeviceBConversationPollBody = (await receiverDeviceBConversationPollResponse.json()) as {
+    receiverDeviceId: string;
+    count: number;
+    envelopes: Array<{ messageId: string }>;
+  };
+  console.log("[test-device-correlation] conversation poll", {
+    targetedReceiverDeviceId: receiver.deviceId,
+    polledAsDeviceId: receiverDeviceB.deviceId,
+    responseReceiverDeviceId: receiverDeviceBConversationPollBody.receiverDeviceId,
+    count: receiverDeviceBConversationPollBody.count,
+  });
+  assert.equal(receiverDeviceBConversationPollBody.receiverDeviceId, receiverDeviceB.deviceId);
+  assert.equal(receiverDeviceBConversationPollBody.count, 0);
+  assert.equal(receiverDeviceBConversationPollBody.envelopes.length, 0);
+
+  const receiverDeviceBInboxResponse = await fetch(
+    `${API_BASE}/devices/${encodeURIComponent(receiverDeviceB.deviceId)}/inbox?installationId=${encodeURIComponent(receiverSecondInstallationId)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${receiverSecondToken}`,
+        "x-device-id": receiverDeviceB.deviceId,
+      },
+    },
+  );
+  assert.equal(receiverDeviceBInboxResponse.status, 200);
+  const receiverDeviceBInboxBody = (await receiverDeviceBInboxResponse.json()) as { receiverDeviceId: string; count: number };
+  console.log("[test-device-correlation] inbox poll", {
+    targetedReceiverDeviceId: receiver.deviceId,
+    polledAsDeviceId: receiverDeviceB.deviceId,
+    responseReceiverDeviceId: receiverDeviceBInboxBody.receiverDeviceId,
+    count: receiverDeviceBInboxBody.count,
+  });
+  assert.equal(receiverDeviceBInboxBody.receiverDeviceId, receiverDeviceB.deviceId);
+  assert.equal(receiverDeviceBInboxBody.count, 0);
 
   const wrongMetadataResponse = await fetch(`${API_BASE}/conversations/conv-2/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
     method: "POST",
