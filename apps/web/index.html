@@ -1625,6 +1625,8 @@
       }
 
       const MAX_INBOUND_SYNC_RECOVERY_ATTEMPTS = 1;
+      const INBOUND_REPLAY_DROP_WARNING_THRESHOLD = 3;
+      const MAX_REPLAY_DROP_DIAGNOSTIC_ENTRIES = 10;
 
       function getInboundSyncRecoveryMetadata(session) {
         const metadata = session && typeof session === "object" && session.syncFailureMetadata && typeof session.syncFailureMetadata === "object"
@@ -1645,6 +1647,88 @@
         return session.inboundLegacyInvalidEnvelopeIds
           .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
           .filter(Boolean);
+      }
+
+      function getReplayDropDiagnostics(session) {
+        const metadata = session && typeof session === "object" && session.replayDropDiagnostics && typeof session.replayDropDiagnostics === "object"
+          ? session.replayDropDiagnostics
+          : null;
+
+        const recentDrops = Array.isArray(metadata?.recentDrops)
+          ? metadata.recentDrops
+              .map((entry) => {
+                if (!entry || typeof entry !== "object") {
+                  return null;
+                }
+
+                const messageId = typeof entry.messageId === "string" ? entry.messageId : "";
+                const keySessionRef = typeof entry.keySessionRef === "string" ? entry.keySessionRef : "";
+                const counter = Number(entry.counter);
+                const localReceiveCounter = Number(entry.localReceiveCounter);
+                const droppedAt = Number(entry.droppedAt);
+
+                return {
+                  messageId,
+                  keySessionRef,
+                  counter: Number.isFinite(counter) ? counter : 0,
+                  localReceiveCounter: Number.isFinite(localReceiveCounter) ? localReceiveCounter : 0,
+                  droppedAt: Number.isFinite(droppedAt) ? droppedAt : Date.now(),
+                };
+              })
+              .filter(Boolean)
+          : [];
+
+        return {
+          totalDrops: Number.isSafeInteger(metadata?.totalDrops) ? Math.max(0, metadata.totalDrops) : 0,
+          consecutiveDrops: Number.isSafeInteger(metadata?.consecutiveDrops) ? Math.max(0, metadata.consecutiveDrops) : 0,
+          lastDropAt: Number.isFinite(Number(metadata?.lastDropAt)) ? Number(metadata.lastDropAt) : 0,
+          recentDrops: recentDrops.slice(0, MAX_REPLAY_DROP_DIAGNOSTIC_ENTRIES),
+        };
+      }
+
+      function isReplayCounterRejectionMessage(message) {
+        return typeof message === "string" && message.includes("Replay rejection: duplicate or stale message counter.");
+      }
+
+      function buildReplayDropStatusLine(details) {
+        const messageId = typeof details?.messageId === "string" && details.messageId ? details.messageId : "unknown-message";
+        const keySessionRef = typeof details?.keySessionRef === "string" && details.keySessionRef ? details.keySessionRef : "unknown-key-session";
+        const counter = Number.isFinite(Number(details?.counter)) ? Number(details.counter) : 0;
+        const localReceiveCounter = Number.isFinite(Number(details?.localReceiveCounter)) ? Number(details.localReceiveCounter) : 0;
+        const localReplayDropCount = Number.isSafeInteger(details?.localReplayDropCount) ? Math.max(0, details.localReplayDropCount) : 0;
+
+        return `[inbound-replay-drop] messageId=${messageId} keySessionRef=${keySessionRef} counter=${counter} localReceiveCounter=${localReceiveCounter} localReplayDropCount=${localReplayDropCount}`;
+      }
+
+      function recordInboundReplayDrop(replayDropDiagnostics, envelope, session, localReplayDropCount, consecutiveReplayDropCount) {
+        const replayDropDiagnosticEntry = {
+          messageId: typeof envelope?.aad?.messageId === "string" ? envelope.aad.messageId : "",
+          keySessionRef: typeof envelope?.keySessionRef === "string" ? envelope.keySessionRef : "",
+          counter: Number(envelope?.ratchet?.messageCounter || 0),
+          localReceiveCounter: Number(session?.ratchet?.receiveCounter || 0),
+          droppedAt: Date.now(),
+        };
+        const statusLine = buildReplayDropStatusLine({
+          ...replayDropDiagnosticEntry,
+          localReplayDropCount,
+        });
+
+        const updatedReplayDropDiagnostics = {
+          ...replayDropDiagnostics,
+          totalDrops: Number(replayDropDiagnostics?.totalDrops || 0) + 1,
+          consecutiveDrops: Math.max(0, Number(consecutiveReplayDropCount || 0)),
+          lastDropAt: replayDropDiagnosticEntry.droppedAt,
+          recentDrops: [
+            replayDropDiagnosticEntry,
+            ...(Array.isArray(replayDropDiagnostics?.recentDrops) ? replayDropDiagnostics.recentDrops : []),
+          ].slice(0, MAX_REPLAY_DROP_DIAGNOSTIC_ENTRIES),
+        };
+
+        return {
+          statusLine,
+          replayDropDiagnosticEntry,
+          replayDropDiagnostics: updatedReplayDropDiagnostics,
+        };
       }
 
       function normalizeStaleLegacyPrekeyEnvelopeIds(session, now = Date.now()) {
@@ -4808,6 +4892,7 @@
         const [messages, setMessages] = useState([]);
         const [chatStatus, setChatStatus] = useState("");
         const [chatError, setChatError] = useState("");
+        const [replayDropWarning, setReplayDropWarning] = useState("");
         const [inboundPrekeyMetadataDebug, setInboundPrekeyMetadataDebug] = useState(null);
         const [showSessionResetHint, setShowSessionResetHint] = useState(false);
         const [isSendingMessage, setIsSendingMessage] = useState(false);
@@ -6002,6 +6087,10 @@
             });
             let staleLegacyQuarantineEntries = staleLegacyQuarantine.entries;
             let staleLegacyQuarantineChanged = false;
+            const replayDropDiagnostics = getReplayDropDiagnostics(session);
+            let replayDropDiagnosticsChanged = false;
+            let localReplayDropCount = 0;
+            let consecutiveReplayDropCount = replayDropDiagnostics.consecutiveDrops;
 
             if (envelopes.length > 0) {
               refreshConversationSummaries({ immediate: true });
@@ -6107,6 +6196,7 @@
               try {
                 const decrypted = await decryptConversationEnvelope(session, envelope);
                 nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
+                consecutiveReplayDropCount = 0;
                 session = {
                   ...session,
                   ratchet: {
@@ -6120,7 +6210,23 @@
               } catch (error) {
                 const message = error instanceof Error ? error.message : "";
 
-                if (message.includes("Replay rejection: duplicate or stale message counter.")) {
+                if (isReplayCounterRejectionMessage(message)) {
+                  localReplayDropCount += 1;
+                  consecutiveReplayDropCount += 1;
+                  replayDropDiagnosticsChanged = true;
+                  const replayDropReport = recordInboundReplayDrop(
+                    replayDropDiagnostics,
+                    envelope,
+                    session,
+                    localReplayDropCount,
+                    consecutiveReplayDropCount
+                  );
+                  console.debug(replayDropReport.statusLine);
+                  setChatStatus(replayDropReport.statusLine);
+                  replayDropDiagnostics.totalDrops = replayDropReport.replayDropDiagnostics.totalDrops;
+                  replayDropDiagnostics.consecutiveDrops = replayDropReport.replayDropDiagnostics.consecutiveDrops;
+                  replayDropDiagnostics.lastDropAt = replayDropReport.replayDropDiagnostics.lastDropAt;
+                  replayDropDiagnostics.recentDrops = replayDropReport.replayDropDiagnostics.recentDrops;
                   continue;
                 }
 
@@ -6135,19 +6241,35 @@
                   failureReason: "",
                   retryAttempts: 0,
                 },
+                replayDropDiagnostics: {
+                  ...replayDropDiagnostics,
+                  consecutiveDrops: consecutiveReplayDropCount,
+                },
                 inboundLegacyInvalidEnvelopeIds: Array.from(legacyInvalidEnvelopeIds),
                 staleLegacyPrekeyEnvelopeIds: staleLegacyQuarantineEntries,
               });
               savePersistedStaleLegacyPrekeyEnvelopeIds(conversationId, localDeviceId, selectedRecipientDeviceId, staleLegacyQuarantineEntries);
               setMessages((current) => [...current, ...nextMessages]);
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
-            } else if ((sawNewLegacyInvalidEnvelope || staleLegacyQuarantineChanged) && session) {
+            } else if ((sawNewLegacyInvalidEnvelope || staleLegacyQuarantineChanged || replayDropDiagnosticsChanged) && session) {
               await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
                 ...session,
+                replayDropDiagnostics: {
+                  ...replayDropDiagnostics,
+                  consecutiveDrops: consecutiveReplayDropCount,
+                },
                 inboundLegacyInvalidEnvelopeIds: Array.from(legacyInvalidEnvelopeIds),
                 staleLegacyPrekeyEnvelopeIds: staleLegacyQuarantineEntries,
               });
               savePersistedStaleLegacyPrekeyEnvelopeIds(conversationId, localDeviceId, selectedRecipientDeviceId, staleLegacyQuarantineEntries);
+            }
+
+            if (consecutiveReplayDropCount >= INBOUND_REPLAY_DROP_WARNING_THRESHOLD) {
+              setReplayDropWarning(
+                `Inbound replay protection dropped ${consecutiveReplayDropCount} consecutive message(s). This is non-fatal, but indicates possible out-of-order delivery or duplicate queue replay.`
+              );
+            } else {
+              setReplayDropWarning("");
             }
 
             let preferredConversationId = conversationId;
@@ -6553,6 +6675,7 @@
                         )
                       ),
                     chatStatus && React.createElement("div", { className: "success-box" }, chatStatus),
+                    replayDropWarning && React.createElement("div", { className: "warning-box" }, replayDropWarning),
                     chatError && React.createElement("div", { className: "error-box" }, chatError),
                     inboundPrekeyMetadataDebug &&
                       React.createElement(
