@@ -44,17 +44,19 @@ Existing users do **not** need to wipe local keys.
 
 ## Dev-only API utility: purge poisoned legacy replay envelopes
 
-For migration testing, a development-only endpoint is available to remove specific replay poison pills from both `message_envelopes` and `message_delivery_ordering`.
+For migration testing, a guarded dev/admin endpoint is available to remove stale legacy replay poison pills from both `message_envelopes` and `message_delivery_ordering`.
 
 - Endpoint: `POST /dev/ratchet/message-envelopes/delete`
-- Availability: **only when** `NODE_ENV=development` on the API process.
-- Disabled in production builds/environments (route is not registered unless dev mode is active).
+- Availability: **only when** `NODE_ENV=development` or `NODE_ENV=test` on the API process.
+- Guard: requests must include `x-dev-admin-token: <DEV_ADMIN_TOKEN>` and the server must be started with `DEV_ADMIN_TOKEN` configured.
+- Disabled in production builds/environments (returns `403 DEV_ONLY_ENDPOINT`).
 
 Delete by quarantine ID (`message_envelopes.id`):
 
 ```bash
 curl -sS -X POST http://localhost:3001/dev/ratchet/message-envelopes/delete \
   -H 'Content-Type: application/json' \
+  -H 'x-dev-admin-token: <DEV_ADMIN_TOKEN>' \
   -d '{
     "quarantineId": "<message_envelopes.id>"
   }'
@@ -65,12 +67,51 @@ Delete by tuple (`conversationId + receiverDeviceId + messageId`):
 ```bash
 curl -sS -X POST http://localhost:3001/dev/ratchet/message-envelopes/delete \
   -H 'Content-Type: application/json' \
+  -H 'x-dev-admin-token: <DEV_ADMIN_TOKEN>' \
   -d '{
     "conversationId": "<conversation-id>",
     "receiverDeviceId": "<receiver-device-id>",
     "messageId": "<message-id>"
   }'
 ```
+
+
+
+### One-time migration cleanup procedure (legacy poison envelopes)
+
+1. Start API in dev mode with an admin token:
+
+```bash
+DEV_ADMIN_TOKEN=replace-me NODE_ENV=development pnpm --filter api start
+```
+
+2. Identify candidate stale rows by `conversation_id` + `receiver_device_id` and a legacy pattern (`message_id` and/or `key_session_ref`).
+
+3. Run cleanup with narrow filters first (dry-run by selecting in DB manually), then delete via endpoint:
+
+```bash
+curl -sS -X POST http://localhost:3001/dev/ratchet/message-envelopes/delete \
+  -H 'Content-Type: application/json' \
+  -H 'x-dev-admin-token: replace-me' \
+  -d '{
+    "conversationId": "<conversation-id>",
+    "receiverDeviceId": "<receiver-device-id>",
+    "messageIdPattern": "legacy-%",
+    "keySessionRefPattern": "legacy:%"
+  }'
+```
+
+4. Verify response counts and then re-run inbound sync / resend flow.
+
+```json
+{
+  "ok": true,
+  "removedEnvelopes": 1,
+  "removedOrderingRows": 1
+}
+```
+
+> Tip: if you know an exact `messageId`, send it as `"messageId": "..."` (it is treated as a `LIKE` pattern internally, so an exact string performs an exact match).
 
 Successful response returns deleted row counts:
 

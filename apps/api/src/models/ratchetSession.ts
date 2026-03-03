@@ -750,4 +750,72 @@ export class RatchetSessionRepository {
       };
     })();
   }
+
+  deleteMessageEnvelopesForReceiver(input: {
+    conversationId: string;
+    receiverDeviceId: string;
+    messageIdPattern?: string;
+    keySessionRefPattern?: string;
+  }): number {
+    const query = this.buildLegacyCleanupDeleteQuery("message_envelopes", input);
+    const result = this.db.prepare(query.sql).run(...query.params);
+    return Number(result.changes ?? 0);
+  }
+
+  deleteDeliveryOrderingForReceiver(input: {
+    conversationId: string;
+    receiverDeviceId: string;
+    messageIdPattern?: string;
+    keySessionRefPattern?: string;
+  }): number {
+    const query = this.buildLegacyCleanupDeleteQuery("message_delivery_ordering", input);
+    const result = this.db.prepare(query.sql).run(...query.params);
+    return Number(result.changes ?? 0);
+  }
+
+  deleteLegacyEnvelopeRowsForReceiver(input: {
+    conversationId: string;
+    receiverDeviceId: string;
+    messageIdPattern?: string;
+    keySessionRefPattern?: string;
+  }): { removedEnvelopes: number; removedOrderingRows: number } {
+    this.db.exec("BEGIN");
+    try {
+      const removedOrderingRows = this.deleteDeliveryOrderingForReceiver(input);
+      const removedEnvelopes = this.deleteMessageEnvelopesForReceiver(input);
+      this.db.exec("COMMIT");
+      return { removedEnvelopes, removedOrderingRows };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  private buildLegacyCleanupDeleteQuery(
+    tableName: "message_envelopes" | "message_delivery_ordering",
+    input: {
+      conversationId: string;
+      receiverDeviceId: string;
+      messageIdPattern?: string;
+      keySessionRefPattern?: string;
+    },
+  ): { sql: string; params: string[] } {
+    const whereClauses = ["conversation_id = ?", "receiver_device_id = ?"];
+    const params = [input.conversationId, input.receiverDeviceId];
+
+    if (typeof input.messageIdPattern === "string" && input.messageIdPattern.trim().length > 0) {
+      whereClauses.push("message_id LIKE ?");
+      params.push(input.messageIdPattern.trim());
+    }
+
+    if (typeof input.keySessionRefPattern === "string" && input.keySessionRefPattern.trim().length > 0) {
+      whereClauses.push("key_session_ref LIKE ?");
+      params.push(input.keySessionRefPattern.trim());
+    }
+
+    return {
+      sql: `DELETE FROM ${tableName} WHERE ${whereClauses.join(" AND ")}`,
+      params,
+    };
+  }
 }

@@ -1061,3 +1061,192 @@ test("conversation summaries endpoint returns canonical conversation rows for au
   const alphaSummaryForBeta = betaSummariesBody.conversations.find((row) => row.conversationId === "dm:alpha_user:beta_user");
   assert.equal(alphaSummaryForBeta?.username, "alpha_user");
 });
+
+test("dev envelope cleanup endpoint is forbidden in production mode", async (t) => {
+  const apiPort = 3906;
+  const apiBase = `http://127.0.0.1:${apiPort}`;
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-prod-cleanup-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(apiPort),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+      NODE_ENV: "production",
+      DEV_ADMIN_TOKEN: "cleanup-secret",
+    },
+    stdio: "pipe",
+  });
+
+  const waitForLocalServer = async (timeoutMs = 5000): Promise<void> => {
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+      try {
+        const response = await fetch(`${apiBase}/health`);
+        if (response.ok) {
+          return;
+        }
+      } catch {
+        // server not up yet
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error("timed out waiting for API server");
+  };
+
+  await waitForLocalServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const cleanupResponse = await fetch(`${apiBase}/dev/ratchet/message-envelopes/delete`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-dev-admin-token": "cleanup-secret",
+    },
+    body: JSON.stringify({
+      conversationId: "conv-1",
+      receiverDeviceId: "device-1",
+      messageIdPattern: "legacy-%",
+    }),
+  });
+
+  assert.equal(cleanupResponse.status, 403);
+  const body = (await cleanupResponse.json()) as { code: string };
+  assert.equal(body.code, "DEV_ONLY_ENDPOINT");
+});
+
+test("dev envelope cleanup endpoint works in test mode with admin token", async (t) => {
+  const apiPort = 3907;
+  const apiBase = `http://127.0.0.1:${apiPort}`;
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-dev-cleanup-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(apiPort),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+      NODE_ENV: "test",
+      DEV_ADMIN_TOKEN: "cleanup-secret",
+    },
+    stdio: "pipe",
+  });
+
+  const waitForLocalServer = async (timeoutMs = 5000): Promise<void> => {
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+      try {
+        const response = await fetch(`${apiBase}/health`);
+        if (response.ok) {
+          return;
+        }
+      } catch {
+        // server not up yet
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error("timed out waiting for API server");
+  };
+
+  await waitForLocalServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const registerUser = async (username: string) => {
+    const installationId = `${username}-install-1`;
+    const registerResponse = await fetch(`${apiBase}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, displayName: username, password: "supersecret" }),
+    });
+    assert.equal(registerResponse.status, 201);
+
+    const loginResponse = await fetch(`${apiBase}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password: "supersecret", installationId }),
+    });
+    assert.equal(loginResponse.status, 200);
+
+    const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
+    const deviceResponse = await fetch(`${apiBase}/devices/register`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ deviceName: `${username}-device`, installationId }),
+    });
+    assert.equal(deviceResponse.status, 201);
+
+    const device = (await deviceResponse.json()) as { deviceId: string };
+    return { token, deviceId: device.deviceId, installationId };
+  };
+
+  const sender = await registerUser("cleanup_sender");
+  const receiver = await registerUser("cleanup_receiver");
+
+  const storeResponse = await fetch(`${apiBase}/conversations/conv-cleanup/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sender.token}`,
+      "x-device-id": sender.deviceId,
+    },
+    body: JSON.stringify({
+      receiverDeviceId: receiver.deviceId,
+      envelope: {
+        envelopeVersion: "v1",
+        algorithmVersion: "aead-aes-256-gcm-v1",
+        senderDeviceId: sender.deviceId,
+        keySessionRef: "legacy:epoch:1",
+        nonce: "bm9uY2U=",
+        ciphertext: "Y2lwaGVydGV4dA==",
+        authTag: "YXV0aA==",
+        aad: {
+          conversationId: "conv-cleanup",
+          senderId: sender.deviceId,
+          messageId: "legacy-msg-1",
+          timestampBucket: "2026-03-06T12:00Z",
+        },
+        ratchet: {
+          messageCounter: 1,
+          receiveCounterHint: 0,
+          keyEpoch: 1,
+        },
+      },
+    }),
+  });
+  assert.equal(storeResponse.status, 201);
+
+  const cleanupResponse = await fetch(`${apiBase}/dev/ratchet/message-envelopes/delete`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-dev-admin-token": "cleanup-secret",
+    },
+    body: JSON.stringify({
+      conversationId: "conv-cleanup",
+      receiverDeviceId: receiver.deviceId,
+      messageIdPattern: "legacy-msg-%",
+      keySessionRefPattern: "legacy:%",
+    }),
+  });
+
+  assert.equal(cleanupResponse.status, 200);
+  const cleanupBody = (await cleanupResponse.json()) as { removedEnvelopes: number; removedOrderingRows: number };
+  assert.equal(cleanupBody.removedEnvelopes, 1);
+  assert.equal(cleanupBody.removedOrderingRows, 1);
+});
