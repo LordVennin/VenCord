@@ -231,6 +231,25 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
   `);
 
   db.exec(`
+    CREATE TABLE IF NOT EXISTS message_delivery_cursors (
+      receiver_device_id TEXT NOT NULL,
+      sender_device_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      last_envelope_created_at TEXT NOT NULL,
+      last_envelope_id TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (receiver_device_id, sender_device_id, conversation_id),
+      FOREIGN KEY (sender_device_id) REFERENCES devices (id),
+      FOREIGN KEY (receiver_device_id) REFERENCES devices (id)
+    );
+  `);
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_message_delivery_cursors_receiver
+    ON message_delivery_cursors(receiver_device_id, conversation_id, sender_device_id);
+  `);
+
+  db.exec(`
     CREATE TABLE IF NOT EXISTS handshake_events (
       id TEXT PRIMARY KEY,
       conversation_id TEXT NOT NULL,

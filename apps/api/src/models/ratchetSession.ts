@@ -54,6 +54,17 @@ export type MessageEnvelopeRecord = {
   createdAt: string;
 };
 
+
+
+export type DeliveryCursorRecord = {
+  receiverDeviceId: string;
+  senderDeviceId: string;
+  conversationId: string;
+  lastEnvelopeCreatedAt: string;
+  lastEnvelopeId: string;
+  updatedAt: string;
+};
+
 export class RatchetSessionRepository {
   private readonly db: DatabaseSync;
 
@@ -337,21 +348,65 @@ export class RatchetSessionRepository {
     receiverDeviceId: string;
     senderDeviceId?: string;
     conversationId?: string;
-  }): MessageEnvelopeRecord[] {
-    const clauses = ["receiver_device_id = ?"];
-    const values: Array<string> = [input.receiverDeviceId];
+    cursorToken?: string;
+    consume?: boolean;
+  }): { envelopes: MessageEnvelopeRecord[]; nextCursorToken: string | null } {
+    const consume = input.consume ?? true;
 
-    if (input.senderDeviceId) {
-      clauses.push("sender_device_id = ?");
-      values.push(input.senderDeviceId);
+    const query = input.cursorToken
+      ? this.listEncryptedEnvelopesAfterCursor({
+          receiverDeviceId: input.receiverDeviceId,
+          senderDeviceId: input.senderDeviceId,
+          conversationId: input.conversationId,
+          cursorToken: input.cursorToken,
+        })
+      : this.listEncryptedEnvelopesAfterStoredCursor({
+          receiverDeviceId: input.receiverDeviceId,
+          senderDeviceId: input.senderDeviceId,
+          conversationId: input.conversationId,
+        });
+
+    let nextCursorToken = query.nextCursorToken;
+
+    if (consume && query.envelopes.length > 0 && !input.cursorToken) {
+      const lastEnvelope = query.envelopes[query.envelopes.length - 1] as MessageEnvelopeRecord;
+      const updatedCursor = this.upsertDeliveryCursor({
+        receiverDeviceId: input.receiverDeviceId,
+        senderDeviceId: lastEnvelope.senderDeviceId,
+        conversationId: lastEnvelope.conversationId,
+        lastEnvelopeCreatedAt: lastEnvelope.createdAt,
+        lastEnvelopeId: lastEnvelope.id,
+      });
+      nextCursorToken = this.encodeCursorToken(updatedCursor);
     }
 
-    if (input.conversationId) {
-      clauses.push("conversation_id = ?");
-      values.push(input.conversationId);
+    return {
+      envelopes: query.envelopes,
+      nextCursorToken,
+    };
+  }
+
+  private listEncryptedEnvelopesAfterCursor(input: {
+    receiverDeviceId: string;
+    senderDeviceId?: string;
+    conversationId?: string;
+    cursorToken: string;
+  }): { envelopes: MessageEnvelopeRecord[]; nextCursorToken: string | null } {
+    const cursor = this.decodeCursorToken(input.cursorToken);
+
+    if (cursor.receiverDeviceId !== input.receiverDeviceId) {
+      throw new Error("cursor receiver_device_id mismatch");
     }
 
-    return this.db
+    if (input.senderDeviceId && cursor.senderDeviceId !== input.senderDeviceId) {
+      throw new Error("cursor sender_device_id mismatch");
+    }
+
+    if (input.conversationId && cursor.conversationId !== input.conversationId) {
+      throw new Error("cursor conversation_id mismatch");
+    }
+
+    const rows = this.db
       .prepare(
         `
       SELECT
@@ -373,11 +428,167 @@ export class RatchetSessionRepository {
         ratchet_json as ratchetJson,
         created_at as createdAt
       FROM message_envelopes
+      WHERE receiver_device_id = ?
+        AND sender_device_id = ?
+        AND conversation_id = ?
+        AND (datetime(created_at) > datetime(?) OR (created_at = ? AND id > ?))
+      ORDER BY datetime(created_at) ASC, id ASC
+      `,
+      )
+      .all(
+        input.receiverDeviceId,
+        cursor.senderDeviceId,
+        cursor.conversationId,
+        cursor.lastEnvelopeCreatedAt,
+        cursor.lastEnvelopeCreatedAt,
+        cursor.lastEnvelopeId,
+      ) as MessageEnvelopeRecord[];
+
+    const nextCursorToken = rows.length > 0
+      ? this.encodeCursorToken({
+          receiverDeviceId: input.receiverDeviceId,
+          senderDeviceId: rows[rows.length - 1]!.senderDeviceId,
+          conversationId: rows[rows.length - 1]!.conversationId,
+          lastEnvelopeCreatedAt: rows[rows.length - 1]!.createdAt,
+          lastEnvelopeId: rows[rows.length - 1]!.id,
+          updatedAt: new Date().toISOString(),
+        })
+      : input.cursorToken;
+
+    return { envelopes: rows, nextCursorToken };
+  }
+
+  private listEncryptedEnvelopesAfterStoredCursor(input: {
+    receiverDeviceId: string;
+    senderDeviceId?: string;
+    conversationId?: string;
+  }): { envelopes: MessageEnvelopeRecord[]; nextCursorToken: string | null } {
+    const clauses = ["e.receiver_device_id = ?"];
+    const values: Array<string> = [input.receiverDeviceId];
+
+    if (input.senderDeviceId) {
+      clauses.push("e.sender_device_id = ?");
+      values.push(input.senderDeviceId);
+    }
+
+    if (input.conversationId) {
+      clauses.push("e.conversation_id = ?");
+      values.push(input.conversationId);
+    }
+
+    clauses.push(`(
+      c.last_envelope_created_at IS NULL
+      OR datetime(e.created_at) > datetime(c.last_envelope_created_at)
+      OR (e.created_at = c.last_envelope_created_at AND e.id > c.last_envelope_id)
+    )`);
+
+    const rows = this.db
+      .prepare(
+        `
+      SELECT
+        e.id,
+        e.conversation_id as conversationId,
+        e.message_id as messageId,
+        e.sender_device_id as senderDeviceId,
+        e.receiver_device_id as receiverDeviceId,
+        e.key_session_ref as keySessionRef,
+        e.key_epoch as keyEpoch,
+        e.message_counter as messageCounter,
+        e.receive_counter_hint as receiveCounterHint,
+        e.envelope_version as envelopeVersion,
+        e.algorithm_version as algorithmVersion,
+        e.nonce,
+        e.ciphertext,
+        e.auth_tag as authTag,
+        e.aad_json as aadJson,
+        e.ratchet_json as ratchetJson,
+        e.created_at as createdAt
+      FROM message_envelopes e
+      LEFT JOIN message_delivery_cursors c
+        ON c.receiver_device_id = e.receiver_device_id
+        AND c.sender_device_id = e.sender_device_id
+        AND c.conversation_id = e.conversation_id
       WHERE ${clauses.join(" AND ")}
-      ORDER BY created_at ASC
+      ORDER BY datetime(e.created_at) ASC, e.id ASC
       `,
       )
       .all(...values) as MessageEnvelopeRecord[];
+
+    const nextCursorToken = rows.length > 0
+      ? this.encodeCursorToken({
+          receiverDeviceId: input.receiverDeviceId,
+          senderDeviceId: rows[rows.length - 1]!.senderDeviceId,
+          conversationId: rows[rows.length - 1]!.conversationId,
+          lastEnvelopeCreatedAt: rows[rows.length - 1]!.createdAt,
+          lastEnvelopeId: rows[rows.length - 1]!.id,
+          updatedAt: new Date().toISOString(),
+        })
+      : null;
+
+    return { envelopes: rows, nextCursorToken };
+  }
+
+  upsertDeliveryCursor(input: {
+    receiverDeviceId: string;
+    senderDeviceId: string;
+    conversationId: string;
+    lastEnvelopeCreatedAt: string;
+    lastEnvelopeId: string;
+  }): DeliveryCursorRecord {
+    const updatedAt = new Date().toISOString();
+
+    this.db.prepare(
+      `
+      INSERT INTO message_delivery_cursors (
+        receiver_device_id,
+        sender_device_id,
+        conversation_id,
+        last_envelope_created_at,
+        last_envelope_id,
+        updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (receiver_device_id, sender_device_id, conversation_id) DO UPDATE SET
+        last_envelope_created_at = excluded.last_envelope_created_at,
+        last_envelope_id = excluded.last_envelope_id,
+        updated_at = excluded.updated_at
+      `,
+    ).run(
+      input.receiverDeviceId,
+      input.senderDeviceId,
+      input.conversationId,
+      input.lastEnvelopeCreatedAt,
+      input.lastEnvelopeId,
+      updatedAt,
+    );
+
+    return { ...input, updatedAt };
+  }
+
+  private encodeCursorToken(cursor: DeliveryCursorRecord): string {
+    return Buffer.from(JSON.stringify(cursor), "utf-8").toString("base64url");
+  }
+
+  private decodeCursorToken(token: string): DeliveryCursorRecord {
+    const decoded = JSON.parse(Buffer.from(token, "base64url").toString("utf-8")) as Partial<DeliveryCursorRecord>;
+
+    if (
+      typeof decoded.receiverDeviceId !== "string" ||
+      typeof decoded.senderDeviceId !== "string" ||
+      typeof decoded.conversationId !== "string" ||
+      typeof decoded.lastEnvelopeCreatedAt !== "string" ||
+      typeof decoded.lastEnvelopeId !== "string"
+    ) {
+      throw new Error("invalid cursor token");
+    }
+
+    return {
+      receiverDeviceId: decoded.receiverDeviceId,
+      senderDeviceId: decoded.senderDeviceId,
+      conversationId: decoded.conversationId,
+      lastEnvelopeCreatedAt: decoded.lastEnvelopeCreatedAt,
+      lastEnvelopeId: decoded.lastEnvelopeId,
+      updatedAt: typeof decoded.updatedAt === "string" ? decoded.updatedAt : new Date().toISOString(),
+    };
   }
 
   findEncryptedEnvelopeByMessage(input: {
