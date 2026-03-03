@@ -1132,12 +1132,21 @@
           return null;
         }
 
+        const canonicalEstablishedSession = {
+          metadataVersion: PREKEY_ENVELOPE_METADATA_STRICT_VERSION,
+          algorithm: assertCanonicalPrekeyAlgorithm(algorithm, "queued prekey bootstrap algorithm"),
+          senderEphemeralPublicKey,
+          signedPrekeyKeyId,
+          ...(Number.isSafeInteger(oneTimePrekeyKeyId) ? { oneTimePrekeyKeyId } : {}),
+        };
+
         return {
-          algorithm,
+          algorithm: canonicalEstablishedSession.algorithm,
           senderEphemeralPublicKey,
           signedPrekeyKeyId,
           ...(Number.isSafeInteger(oneTimePrekeyKeyId) ? { oneTimePrekeyKeyId } : {}),
           claimId,
+          establishedSession: canonicalEstablishedSession,
         };
       }
 
@@ -1164,6 +1173,13 @@
           signedPrekeyKeyId,
           ...(Number.isSafeInteger(prekeyRecord?.oneTimePrekeyKeyId) ? { oneTimePrekeyKeyId: prekeyRecord.oneTimePrekeyKeyId } : {}),
           claimId: claimIdSuffix || claimId,
+          establishedSession: {
+            metadataVersion: PREKEY_ENVELOPE_METADATA_STRICT_VERSION,
+            algorithm: CANONICAL_PREKEY_ALGORITHM,
+            senderEphemeralPublicKey,
+            signedPrekeyKeyId,
+            ...(Number.isSafeInteger(prekeyRecord?.oneTimePrekeyKeyId) ? { oneTimePrekeyKeyId: prekeyRecord.oneTimePrekeyKeyId } : {}),
+          },
         };
       }
 
@@ -2815,6 +2831,10 @@
         const metadata = envelope?.metadata && typeof envelope.metadata === "object" ? envelope.metadata : null;
         const bootstrap = envelope?.prekeyBootstrap && typeof envelope.prekeyBootstrap === "object" ? envelope.prekeyBootstrap : null;
         const prekeyMetadata = metadata?.prekey && typeof metadata.prekey === "object" ? metadata.prekey : null;
+        const establishedSession =
+          (prekeyMetadata?.establishedSession && typeof prekeyMetadata.establishedSession === "object" ? prekeyMetadata.establishedSession : null) ||
+          (bootstrap?.establishedSession && typeof bootstrap.establishedSession === "object" ? bootstrap.establishedSession : null) ||
+          null;
         const keySessionRef = typeof envelope?.keySessionRef === "string" ? envelope.keySessionRef : "";
         const envelopeId = typeof envelope?.aad?.messageId === "string" ? envelope.aad.messageId : "";
         const keySessionPrekeyKeyId = extractSignedPrekeyKeyIdFromSessionRef(keySessionRef);
@@ -2826,41 +2846,51 @@
           ? metadata.prekeyMetadataVersion
           : Number.isSafeInteger(prekeyMetadata?.metadataVersion)
             ? prekeyMetadata.metadataVersion
-            : Number.isSafeInteger(bootstrap?.metadataVersion)
-              ? bootstrap.metadataVersion
-              : null;
+            : Number.isSafeInteger(establishedSession?.metadataVersion)
+              ? establishedSession.metadataVersion
+              : Number.isSafeInteger(bootstrap?.metadataVersion)
+                ? bootstrap.metadataVersion
+                : null;
         const strictMetadataVersion = Number.isSafeInteger(strictMetadataVersionRaw) ? strictMetadataVersionRaw : null;
-        const shouldEnforceStrictMetadata = strictMetadataVersion !== null && strictMetadataVersion >= PREKEY_ENVELOPE_METADATA_STRICT_VERSION;
+        const shouldEnforceStrictMetadata = strictMetadataVersion === PREKEY_ENVELOPE_METADATA_STRICT_VERSION;
         const senderEphemeralPublicKey =
-          typeof bootstrap?.senderEphemeralPublicKey === "string"
-            ? bootstrap.senderEphemeralPublicKey
-            : typeof prekeyMetadata?.senderEphemeralPublicKey === "string"
-              ? prekeyMetadata.senderEphemeralPublicKey
-              : typeof metadata?.senderEphemeralPublicKey === "string"
-                ? metadata.senderEphemeralPublicKey
-                : "";
+          typeof establishedSession?.senderEphemeralPublicKey === "string"
+            ? establishedSession.senderEphemeralPublicKey
+            : typeof bootstrap?.senderEphemeralPublicKey === "string"
+              ? bootstrap.senderEphemeralPublicKey
+              : typeof prekeyMetadata?.senderEphemeralPublicKey === "string"
+                ? prekeyMetadata.senderEphemeralPublicKey
+                : typeof metadata?.senderEphemeralPublicKey === "string"
+                  ? metadata.senderEphemeralPublicKey
+                  : "";
         const prekeyAlgorithm =
-          typeof bootstrap?.algorithm === "string"
-            ? bootstrap.algorithm
-            : typeof prekeyMetadata?.algorithm === "string"
-              ? prekeyMetadata.algorithm
-              : typeof metadata?.prekeyAlgorithm === "string"
-                ? metadata.prekeyAlgorithm
-                : "";
-        const signedPrekeyKeyId = Number.isSafeInteger(bootstrap?.signedPrekeyKeyId)
-          ? bootstrap.signedPrekeyKeyId
-          : Number.isSafeInteger(prekeyMetadata?.signedPrekeyKeyId)
-            ? prekeyMetadata.signedPrekeyKeyId
-            : Number.isSafeInteger(metadata?.signedPrekeyKeyId)
-              ? metadata.signedPrekeyKeyId
-              : keySessionPrekeyKeyId;
-        const oneTimePrekeyKeyId = Number.isSafeInteger(bootstrap?.oneTimePrekeyKeyId)
-          ? bootstrap.oneTimePrekeyKeyId
-          : Number.isSafeInteger(prekeyMetadata?.oneTimePrekeyKeyId)
-            ? prekeyMetadata.oneTimePrekeyKeyId
-            : Number.isSafeInteger(metadata?.oneTimePrekeyKeyId)
-              ? metadata.oneTimePrekeyKeyId
-              : keySessionOneTimePrekeyKeyId;
+          typeof establishedSession?.algorithm === "string"
+            ? establishedSession.algorithm
+            : typeof bootstrap?.algorithm === "string"
+              ? bootstrap.algorithm
+              : typeof prekeyMetadata?.algorithm === "string"
+                ? prekeyMetadata.algorithm
+                : typeof metadata?.prekeyAlgorithm === "string"
+                  ? metadata.prekeyAlgorithm
+                  : "";
+        const signedPrekeyKeyId = Number.isSafeInteger(establishedSession?.signedPrekeyKeyId)
+          ? establishedSession.signedPrekeyKeyId
+          : Number.isSafeInteger(bootstrap?.signedPrekeyKeyId)
+            ? bootstrap.signedPrekeyKeyId
+            : Number.isSafeInteger(prekeyMetadata?.signedPrekeyKeyId)
+              ? prekeyMetadata.signedPrekeyKeyId
+              : Number.isSafeInteger(metadata?.signedPrekeyKeyId)
+                ? metadata.signedPrekeyKeyId
+                : keySessionPrekeyKeyId;
+        const oneTimePrekeyKeyId = Number.isSafeInteger(establishedSession?.oneTimePrekeyKeyId)
+          ? establishedSession.oneTimePrekeyKeyId
+          : Number.isSafeInteger(bootstrap?.oneTimePrekeyKeyId)
+            ? bootstrap.oneTimePrekeyKeyId
+            : Number.isSafeInteger(prekeyMetadata?.oneTimePrekeyKeyId)
+              ? prekeyMetadata.oneTimePrekeyKeyId
+              : Number.isSafeInteger(metadata?.oneTimePrekeyKeyId)
+                ? metadata.oneTimePrekeyKeyId
+                : keySessionOneTimePrekeyKeyId;
 
         return {
           indicated,
@@ -2872,6 +2902,7 @@
           prekeyAlgorithm,
           signedPrekeyKeyId,
           oneTimePrekeyKeyId,
+          establishedSession,
         };
       }
 
@@ -2883,6 +2914,8 @@
         }
 
         const missingFields = [];
+        const hasCanonicalEstablishedSession =
+          metadata.establishedSession && typeof metadata.establishedSession === "object" && metadata.strictMetadataVersion === PREKEY_ENVELOPE_METADATA_STRICT_VERSION;
 
         if (!metadata.senderEphemeralPublicKey) {
           missingFields.push("senderEphemeralPublicKey");
@@ -2896,17 +2929,21 @@
           missingFields.push("algorithm");
         }
 
-        if (missingFields.length > 0) {
-          if (!metadata.shouldEnforceStrictMetadata) {
-            return null;
+        if (metadata.shouldEnforceStrictMetadata) {
+          if (!hasCanonicalEstablishedSession) {
+            missingFields.push("establishedSession");
           }
 
-          throw new InboundPrekeyEnvelopeMetadataError({
-            envelopeId: metadata.envelopeId,
-            keySessionRef: metadata.keySessionRef,
-            missingFields,
-            strictMetadataVersion: metadata.strictMetadataVersion,
-          });
+          if (missingFields.length > 0) {
+            throw new InboundPrekeyEnvelopeMetadataError({
+              envelopeId: metadata.envelopeId,
+              keySessionRef: metadata.keySessionRef,
+              missingFields,
+              strictMetadataVersion: metadata.strictMetadataVersion,
+            });
+          }
+        } else if (missingFields.length > 0) {
+          return null;
         }
 
         const prekeyAlgorithm = assertCanonicalPrekeyAlgorithm(metadata.prekeyAlgorithm, "inbound prekey algorithm");
@@ -3053,6 +3090,17 @@
             ? appendPrekeyOtpkSessionRefSuffix(options.keySessionRef, prekeyRecord)
             : `${session.handshakeId}:epoch:${keyEpoch}${prekeyRefSuffix}`;
 
+        const canonicalEstablishedSession = prekeyBootstrap
+          ? {
+              metadataVersion: PREKEY_ENVELOPE_METADATA_STRICT_VERSION,
+              algorithm: prekeyBootstrap.algorithm,
+              senderEphemeralPublicKey: prekeyBootstrap.senderEphemeralPublicKey,
+              signedPrekeyKeyId: prekeyBootstrap.signedPrekeyKeyId,
+              ...(Number.isSafeInteger(prekeyBootstrap.oneTimePrekeyKeyId)
+                ? { oneTimePrekeyKeyId: prekeyBootstrap.oneTimePrekeyKeyId }
+                : {}),
+            }
+          : null;
         const envelopeMetadata = prekeyBootstrap
           ? {
               prekeySession: true,
@@ -3072,6 +3120,7 @@
                   ? { oneTimePrekeyKeyId: prekeyBootstrap.oneTimePrekeyKeyId }
                   : {}),
                 claimId: prekeyBootstrap.claimId,
+                establishedSession: canonicalEstablishedSession,
               },
             }
           : undefined;
@@ -3091,7 +3140,15 @@
               receiveCounterHint,
               keyEpoch,
             },
-            ...(envelopeMetadata ? { metadata: envelopeMetadata, prekeyBootstrap } : {}),
+            ...(envelopeMetadata
+              ? {
+                  metadata: envelopeMetadata,
+                  prekeyBootstrap: {
+                    ...prekeyBootstrap,
+                    ...(canonicalEstablishedSession ? { establishedSession: canonicalEstablishedSession } : {}),
+                  },
+                }
+              : {}),
           },
           messageId,
           ratchet: { nextCounter, receiveCounterHint, keyEpoch },
