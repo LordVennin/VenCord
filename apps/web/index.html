@@ -4416,6 +4416,29 @@
         return nowMs - seenMs > RECIPIENT_DEVICE_STALE_THRESHOLD_MS;
       }
 
+      function getRecipientDeviceLastSeenMs(device) {
+        if (!device || typeof device.lastSeenAt !== "string") {
+          return Number.NEGATIVE_INFINITY;
+        }
+
+        const seenMs = Date.parse(device.lastSeenAt);
+        return Number.isFinite(seenMs) ? seenMs : Number.NEGATIVE_INFINITY;
+      }
+
+      function getMostRecentlySeenRecipientDevice(devices, excludedDeviceId = "") {
+        const normalizedExcludedDeviceId = typeof excludedDeviceId === "string" ? excludedDeviceId.trim() : "";
+        const candidates = Array.isArray(devices)
+          ? devices.filter((entry) => entry?.deviceId && entry.deviceId !== normalizedExcludedDeviceId)
+          : [];
+
+        if (candidates.length === 0) {
+          return null;
+        }
+
+        const sorted = candidates.slice().sort((left, right) => getRecipientDeviceLastSeenMs(right) - getRecipientDeviceLastSeenMs(left));
+        return sorted[0] || null;
+      }
+
       function buildRecipientDeviceSelectionStorageKey(localUser, conversation) {
         const normalizedUser = typeof localUser === "string" ? localUser.trim().toLowerCase() : "";
         const normalizedConversation = typeof conversation === "string" ? conversation.trim() : "";
@@ -6073,36 +6096,61 @@
             return;
           }
 
+          let sendTargetDeviceId = selectedRecipientDeviceId;
+          let sendTargetRecipient = recipient;
+
+          if (isRecipientDeviceStale(recipient)) {
+            const mostRecentRecipient = getMostRecentlySeenRecipientDevice(recipientDevices, selectedRecipientDeviceId);
+            const canSwitchToRecent = Boolean(mostRecentRecipient && Number.isFinite(getRecipientDeviceLastSeenMs(mostRecentRecipient)));
+            const stalePromptMessage = canSwitchToRecent
+              ? `This device hasn't been seen recently; send anyway?\n\nPress OK to keep multi-device targeting on the currently selected stale device.\nPress Cancel to switch to the most recently active device (${mostRecentRecipient.deviceName || mostRecentRecipient.deviceId}) and send there instead.`
+              : "This device hasn't been seen recently; send anyway?";
+            const keepCurrentStaleTarget = window.confirm(stalePromptMessage);
+
+            if (!keepCurrentStaleTarget) {
+              if (!canSwitchToRecent || !mostRecentRecipient?.deviceId || typeof mostRecentRecipient.publicKey !== "string") {
+                setChatStatus("Send cancelled.");
+                return;
+              }
+
+              sendTargetDeviceId = mostRecentRecipient.deviceId;
+              sendTargetRecipient = mostRecentRecipient;
+              setSelectedRecipientDeviceId(sendTargetDeviceId);
+              savePersistedRecipientDeviceSelection(localUsername, conversationId, sendTargetDeviceId);
+              setChatStatus(`Switched send target to most recently active device: ${mostRecentRecipient.deviceName || sendTargetDeviceId}.`);
+            }
+          }
+
           setIsSendingMessage(true);
           setChatError("");
           setShowSessionResetHint(false);
 
           try {
-            const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
-            const messageId = resolveStableMessageIdForRetry(trimmed, selectedRecipientDeviceId, conversationId);
+            const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(sendTargetRecipient.publicKey);
+            const messageId = resolveStableMessageIdForRetry(trimmed, sendTargetDeviceId, conversationId);
             const appendSendCorrelationLine = (phase, entryMessageId = messageId) => {
-              const line = `${phase} envelope: conversationId=${conversationId} receiverDeviceId=${selectedRecipientDeviceId} messageId=${entryMessageId}`;
+              const line = `${phase} envelope: conversationId=${conversationId} receiverDeviceId=${sendTargetDeviceId} messageId=${entryMessageId}`;
               console.debug("[outbound-correlation]", {
                 phase,
                 conversationId,
-                receiverDeviceId: selectedRecipientDeviceId,
+                receiverDeviceId: sendTargetDeviceId,
                 messageId: entryMessageId,
               });
               setSendCorrelationLines((current) => [line, ...current].slice(0, 8));
             };
 
-            await queueOutboundMessageIntent(conversationId, localDeviceId, selectedRecipientDeviceId, {
+            await queueOutboundMessageIntent(conversationId, localDeviceId, sendTargetDeviceId, {
               messageId,
               plaintext: trimmed,
             });
             appendSendCorrelationLine("queued", messageId);
-            setLastSendTargetDeviceId(selectedRecipientDeviceId);
+            setLastSendTargetDeviceId(sendTargetDeviceId);
             setComposerText("");
             stableMessageIntentRef.current = null;
             setMessages((current) => [...current, { id: messageId, sender: "me", text: trimmed, counter: "queued" }]);
             setChatStatus("Retrying delivery: queued locally and attempting encrypted session bootstrap...");
 
-            const ensured = await ensureEstablishedSession(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId, {
+            const ensured = await ensureEstablishedSession(localDeviceId, sendTargetDeviceId, remotePublicJwk, installationId, {
               recipientUsername: normalizedRecipientUsername,
               messageId,
               onStatus: setChatStatus,
@@ -6112,11 +6160,11 @@
 
             if (!session || session.stage !== "established") {
               setChatStatus("Waiting for recipient key material. Retrying delivery will continue automatically.");
-              await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
+              await refreshConversationDeliveryBadges(localDeviceId, sendTargetDeviceId);
               return;
             }
 
-            const flushResult = await flushQueueWithSessionRecovery(localDeviceId, selectedRecipientDeviceId, remotePublicJwk, installationId, {
+            const flushResult = await flushQueueWithSessionRecovery(localDeviceId, sendTargetDeviceId, remotePublicJwk, installationId, {
               recipientUsername: normalizedRecipientUsername,
               messageId,
               onStatus: setChatStatus,
@@ -6147,7 +6195,7 @@
                 : message
             );
           } finally {
-            await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
+            await refreshConversationDeliveryBadges(localDeviceId, sendTargetDeviceId);
             setIsSendingMessage(false);
           }
         }
