@@ -479,6 +479,8 @@
       const NODE_ENV = typeof RUNTIME_ENV.nodeEnv === "string" ? RUNTIME_ENV.nodeEnv : "production";
       const PREKEY_SESSION_FEATURE_FLAG = resolvePrekeySessionFeatureFlag();
       const PREKEY_FEATURE_FLAG_DEBUG_LABEL = `prekeyFeatureFlag=${PREKEY_SESSION_FEATURE_FLAG ? "enabled" : "disabled"}`;
+      const RECIPIENT_DEVICE_STALE_THRESHOLD_MS = 10 * 60 * 1000;
+      const RECIPIENT_DEVICE_SELECTION_STORAGE_KEY = "vencord:recipient-device-selection:v1";
       const CANONICAL_PREKEY_ALGORITHM = "x25519";
       const X25519_WEBCRYPTO_NAME = "X25519";
       const PREKEY_MAINTENANCE_STORAGE_PREFIX = "device_prekey_maintenance_v1";
@@ -4360,6 +4362,98 @@
         return "";
       }
 
+      function formatRelativeSeenTime(value, nowMs = Date.now()) {
+        if (typeof value !== "string" || !value.trim()) {
+          return "seen unavailable";
+        }
+
+        const timestamp = Date.parse(value);
+
+        if (!Number.isFinite(timestamp)) {
+          return "seen unavailable";
+        }
+
+        const deltaMs = Math.max(nowMs - timestamp, 0);
+        const deltaSeconds = Math.floor(deltaMs / 1000);
+
+        if (deltaSeconds < 60) {
+          return "seen just now";
+        }
+
+        const deltaMinutes = Math.floor(deltaSeconds / 60);
+
+        if (deltaMinutes < 60) {
+          return `seen ${deltaMinutes} min ago`;
+        }
+
+        const deltaHours = Math.floor(deltaMinutes / 60);
+
+        if (deltaHours < 24) {
+          return `seen ${deltaHours} hr ago`;
+        }
+
+        const deltaDays = Math.floor(deltaHours / 24);
+        return `seen ${deltaDays} d ago`;
+      }
+
+      function isRecipientDeviceStale(device, nowMs = Date.now()) {
+        if (!device || typeof device.lastSeenAt !== "string") {
+          return true;
+        }
+
+        const seenMs = Date.parse(device.lastSeenAt);
+
+        if (!Number.isFinite(seenMs)) {
+          return true;
+        }
+
+        return nowMs - seenMs > RECIPIENT_DEVICE_STALE_THRESHOLD_MS;
+      }
+
+      function buildRecipientDeviceSelectionStorageKey(localUser, conversation) {
+        const normalizedUser = typeof localUser === "string" ? localUser.trim().toLowerCase() : "";
+        const normalizedConversation = typeof conversation === "string" ? conversation.trim() : "";
+
+        if (!normalizedUser || !normalizedConversation) {
+          return "";
+        }
+
+        return `${RECIPIENT_DEVICE_SELECTION_STORAGE_KEY}:${normalizedUser}:${normalizedConversation}`;
+      }
+
+      function readPersistedRecipientDeviceSelection(localUser, conversation) {
+        const key = buildRecipientDeviceSelectionStorageKey(localUser, conversation);
+
+        if (!key || typeof window === "undefined" || !window.localStorage) {
+          return "";
+        }
+
+        try {
+          const raw = window.localStorage.getItem(key);
+          return typeof raw === "string" ? raw.trim() : "";
+        } catch {
+          return "";
+        }
+      }
+
+      function savePersistedRecipientDeviceSelection(localUser, conversation, deviceId) {
+        const key = buildRecipientDeviceSelectionStorageKey(localUser, conversation);
+
+        if (!key || typeof window === "undefined" || !window.localStorage) {
+          return;
+        }
+
+        try {
+          if (typeof deviceId === "string" && deviceId.trim()) {
+            window.localStorage.setItem(key, deviceId.trim());
+          } else {
+            window.localStorage.removeItem(key);
+          }
+        } catch {
+          // best effort persistence
+        }
+      }
+
       function formatTimestamp(value) {
         if (typeof value !== "string" || !value.trim()) {
           return "Unavailable";
@@ -5493,9 +5587,26 @@
               throw new Error(body && typeof body.message === "string" ? body.message : "Unable to load recipient devices.");
             }
 
-            const keys = Array.isArray(body.keys) ? body.keys : [];
+            const keys = (Array.isArray(body.keys) ? body.keys : [])
+              .slice()
+              .sort((left, right) => {
+                const leftSeen = Date.parse(typeof left?.lastSeenAt === "string" ? left.lastSeenAt : "");
+                const rightSeen = Date.parse(typeof right?.lastSeenAt === "string" ? right.lastSeenAt : "");
+                const safeLeft = Number.isFinite(leftSeen) ? leftSeen : 0;
+                const safeRight = Number.isFinite(rightSeen) ? rightSeen : 0;
+                return safeRight - safeLeft;
+              });
+            const persistedDeviceId = readPersistedRecipientDeviceSelection(localUsername, conversationId);
+            const isPersistedDeviceValid = Boolean(
+              persistedDeviceId
+                && keys.some((entry) => entry.deviceId === persistedDeviceId)
+                && !isRecipientDeviceStale(keys.find((entry) => entry.deviceId === persistedDeviceId))
+            );
+            const nextSelectedDeviceId = isPersistedDeviceValid ? persistedDeviceId : keys[0]?.deviceId || "";
+
             setRecipientDevices(keys);
-            setSelectedRecipientDeviceId((current) => (current && keys.some((entry) => entry.deviceId === current) ? current : keys[0]?.deviceId || ""));
+            setSelectedRecipientDeviceId(nextSelectedDeviceId);
+            savePersistedRecipientDeviceSelection(localUsername, conversationId, nextSelectedDeviceId);
           } catch (error) {
             setRecipientDevices([]);
             setSelectedRecipientDeviceId("");
@@ -5505,7 +5616,7 @@
 
         React.useEffect(() => {
           loadRecipientDevices();
-        }, [normalizedRecipientUsername]);
+        }, [normalizedRecipientUsername, conversationId, localUsername]);
 
         async function refreshConversationDeliveryBadges(localDeviceId, remoteDeviceId) {
           if (!conversationId || !localDeviceId || !remoteDeviceId) {
@@ -6917,16 +7028,24 @@
                         {
                           value: selectedRecipientDeviceId,
                           onChange: (event) => {
-                            setSelectedRecipientDeviceId(event.target.value);
+                            const nextDeviceId = event.target.value;
+                            setSelectedRecipientDeviceId(nextDeviceId);
+                            savePersistedRecipientDeviceSelection(localUsername, conversationId, nextDeviceId);
                             setMessages([]);
                             setChatStatus("");
                             stableMessageIntentRef.current = null;
                           },
                         },
                         React.createElement("option", { value: "" }, recipientDevices.length > 0 ? "Select device" : "No devices"),
-                        recipientDevices.map((entry) =>
-                          React.createElement("option", { key: entry.deviceId, value: entry.deviceId }, `${entry.deviceId} · ${entry.fingerprint || "no fingerprint"}`)
-                        )
+                        recipientDevices.map((entry) => {
+                          const stale = isRecipientDeviceStale(entry);
+                          const staleMarker = stale ? " ⚠ stale" : "";
+                          return React.createElement(
+                            "option",
+                            { key: entry.deviceId, value: entry.deviceId, className: stale ? "recipient-device-option-stale" : "" },
+                            `${entry.deviceId} · ${entry.fingerprint || "no fingerprint"} · ${formatRelativeSeenTime(entry.lastSeenAt)}${staleMarker}`
+                          );
+                        })
                       )
                     ),
                     deliveryBadges.length > 0 &&

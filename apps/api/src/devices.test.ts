@@ -619,10 +619,13 @@ test("GET /users/:username/devices/keys requires auth and only returns active de
   assert.equal(keysBody.keys.length, 1);
 
   const peerKey = keysBody.keys[0];
-  assert.deepEqual(Object.keys(peerKey).sort(), ["algorithm", "deviceId", "fingerprint", "publicKey", "updatedAt"]);
+  assert.deepEqual(Object.keys(peerKey).sort(), ["algorithm", "createdAt", "deviceId", "fingerprint", "isLikelyCurrent", "lastSeenAt", "publicKey", "updatedAt"]);
   assert.equal(peerKey.deviceId, deviceOne.deviceId);
   assert.equal(peerKey.publicKey, "peer-owner-key-1");
   assert.deepEqual(peerKey.algorithm, { name: "Ed25519" });
   assert.equal(peerKey.fingerprint, "peer-owner-fingerprint-1");
+  assert.equal(typeof peerKey.lastSeenAt, "string");
+  assert.equal(typeof peerKey.createdAt, "string");
+  assert.equal(typeof peerKey.isLikelyCurrent, "boolean");
   assert.equal(typeof peerKey.updatedAt, "string");
 });
