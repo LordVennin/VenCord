@@ -81,6 +81,24 @@
         font-size: 0.9rem;
       }
 
+      .debug-details {
+        margin-top: 0.55rem;
+        border-top: 1px dashed #fca5a5;
+        padding-top: 0.5rem;
+      }
+
+      .debug-details summary {
+        cursor: pointer;
+        font-weight: 600;
+      }
+
+      .debug-fields {
+        margin: 0.5rem 0 0;
+        padding-left: 1.1rem;
+        display: grid;
+        gap: 0.2rem;
+      }
+
       button {
         border: none;
         background: #2563eb;
@@ -1811,21 +1829,44 @@
       }
 
       class InboundPrekeyEnvelopeMetadataError extends Error {
-        constructor({ envelopeId, keySessionRef, missingFields = [], strictMetadataVersion = null }) {
+        constructor({ envelopeId, keySessionRef, missingFields = [], strictMetadataVersion = null, envelopeOrigin = "queue_replay" }) {
           const envelopeLabel = envelopeId || "unknown-envelope";
           const keySessionLabel = keySessionRef || "unknown-key-session-ref";
           const missingFieldsLabel = missingFields.length > 0 ? `missing fields: ${missingFields.join(", ")}. ` : "";
+          const classifiedAsLegacy = strictMetadataVersion !== PREKEY_ENVELOPE_METADATA_STRICT_VERSION;
+          const userHint = classifiedAsLegacy
+            ? "stale legacy envelope; ask sender to resend"
+            : "current sender bug: missing required prekey metadata.";
           super(
-            `Inbound prekey bootstrap metadata is incomplete (${missingFieldsLabel}envelopeId=${envelopeLabel}, keySessionRef=${keySessionLabel}). Remediation: reset encrypted session and ask sender to resend the message.`
+            `Inbound prekey bootstrap metadata is incomplete (${missingFieldsLabel}envelopeId=${envelopeLabel}, keySessionRef=${keySessionLabel}). User hint: ${userHint}`
           );
           this.name = "InboundPrekeyEnvelopeMetadataError";
           this.code = "ERR_INBOUND_PREKEY_METADATA_MISSING";
-          this.remediation = "Reset encrypted session and ask sender to resend the message.";
+          this.remediation = userHint;
+          this.userHint = userHint;
           this.envelopeId = envelopeLabel;
           this.keySessionRef = keySessionLabel;
           this.missingFields = missingFields;
           this.strictMetadataVersion = strictMetadataVersion;
+          this.envelopeOrigin = envelopeOrigin;
+          this.isLegacyEnvelope = classifiedAsLegacy;
         }
+      }
+
+      function resolveEnvelopeOrigin(entry, fallback = "queue_replay") {
+        const explicitOrigin = typeof entry?.origin === "string" ? entry.origin.trim().toLowerCase() : "";
+        const explicitSource = typeof entry?.source === "string" ? entry.source.trim().toLowerCase() : "";
+        const normalized = explicitOrigin || explicitSource;
+
+        if (normalized.includes("inbox") || normalized.includes("fresh")) {
+          return "fresh_inbox_fetch";
+        }
+
+        if (normalized.includes("queue") || normalized.includes("replay")) {
+          return "queue_replay";
+        }
+
+        return fallback;
       }
 
       function assertSuccessfulPrekeySessionState(session, fallbackCategory, contextLabel) {
@@ -2929,7 +2970,7 @@
         };
       }
 
-      async function deriveResponderSessionFromInboundPrekeyEnvelope(conversationId, localDeviceId, remoteDeviceId, senderFingerprint, envelope) {
+      async function deriveResponderSessionFromInboundPrekeyEnvelope(conversationId, localDeviceId, remoteDeviceId, senderFingerprint, envelope, envelopeOrigin) {
         const metadata = getInboundPrekeyBootstrapMetadata(envelope);
 
         if (!metadata.indicated) {
@@ -2963,6 +3004,7 @@
               keySessionRef: metadata.keySessionRef,
               missingFields,
               strictMetadataVersion: metadata.strictMetadataVersion,
+              envelopeOrigin,
             });
           }
         } else if (missingFields.length > 0) {
@@ -4520,6 +4562,7 @@
         const [messages, setMessages] = useState([]);
         const [chatStatus, setChatStatus] = useState("");
         const [chatError, setChatError] = useState("");
+        const [inboundPrekeyMetadataDebug, setInboundPrekeyMetadataDebug] = useState(null);
         const [showSessionResetHint, setShowSessionResetHint] = useState(false);
         const [isSendingMessage, setIsSendingMessage] = useState(false);
         const [deliveryBadges, setDeliveryBadges] = useState([]);
@@ -4533,6 +4576,7 @@
         const conversationRefreshQueuedRef = React.useRef(false);
         const conversationRefreshTokenRef = React.useRef(0);
         const stableMessageIntentRef = React.useRef(null);
+        const loggedInboundPrekeyMetadataFailuresRef = React.useRef(new Set());
 
         React.useEffect(() => {
           let isActive = true;
@@ -5607,6 +5651,7 @@
 
           async function runInboundSyncOnce() {
             setChatError("");
+            setInboundPrekeyMetadataDebug(null);
             const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
             const reconciled = await reconcileOutboundQueue(conversationId, localDeviceId, selectedRecipientDeviceId);
             let session = reconciled.session || (await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId));
@@ -5671,6 +5716,7 @@
 
             for (const entry of envelopes) {
               const envelope = entry?.envelope;
+              const envelopeOrigin = resolveEnvelopeOrigin(entry, "queue_replay");
 
               if (envelope?.aad?.conversationId && typeof envelope.aad.conversationId === "string") {
                 const discoveredConversationId = envelope.aad.conversationId.trim().toLowerCase();
@@ -5708,7 +5754,8 @@
                   localDeviceId,
                   selectedRecipientDeviceId,
                   typeof recipient?.fingerprint === "string" ? recipient.fingerprint : "",
-                  envelope
+                  envelope,
+                  envelopeOrigin
                 );
               }
 
@@ -5718,6 +5765,7 @@
                   keySessionRef: inboundPrekeyMetadata.keySessionRef,
                   missingFields: inboundPrekeyMetadata.indicated ? ["establishedSession"] : ["session"],
                   strictMetadataVersion: inboundPrekeyMetadata.strictMetadataVersion,
+                  envelopeOrigin,
                 });
               }
 
@@ -5778,6 +5826,32 @@
             await runInboundSyncOnce();
           } catch (error) {
             const message = error instanceof Error ? error.message : "Unable to sync messages.";
+            if (error instanceof InboundPrekeyEnvelopeMetadataError) {
+              const normalizedEnvelopeId = typeof error.envelopeId === "string" && error.envelopeId.trim() ? error.envelopeId.trim() : "unknown-envelope";
+              const alreadyLogged = loggedInboundPrekeyMetadataFailuresRef.current.has(normalizedEnvelopeId);
+              if (!alreadyLogged) {
+                loggedInboundPrekeyMetadataFailuresRef.current.add(normalizedEnvelopeId);
+                console.error("[inbound-prekey-envelope-metadata-error]", {
+                  envelopeId: normalizedEnvelopeId,
+                  keySessionRef: error.keySessionRef,
+                  strictMetadataVersion: error.strictMetadataVersion,
+                  missingFields: Array.isArray(error.missingFields) ? error.missingFields : [],
+                  envelopeOrigin: error.envelopeOrigin,
+                });
+              }
+
+              setInboundPrekeyMetadataDebug({
+                envelopeId: normalizedEnvelopeId,
+                keySessionRef: error.keySessionRef,
+                strictMetadataVersion: error.strictMetadataVersion,
+                missingFields: Array.isArray(error.missingFields) ? error.missingFields : [],
+                envelopeOrigin: error.envelopeOrigin,
+              });
+              setChatError(error.userHint || message);
+              setShowSessionResetHint(false);
+              return;
+            }
+
             const recoverable = isRecoverableSessionErrorMessage(message);
             const session = await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
             const previousMetadata = getInboundSyncRecoveryMetadata(session);
@@ -6076,6 +6150,43 @@
                       ),
                     chatStatus && React.createElement("div", { className: "success-box" }, chatStatus),
                     chatError && React.createElement("div", { className: "error-box" }, chatError),
+                    inboundPrekeyMetadataDebug &&
+                      React.createElement(
+                        "div",
+                        { className: "error-box" },
+                        React.createElement("strong", null, "Inbound prekey metadata debug"),
+                        React.createElement(
+                          "div",
+                          null,
+                          `Hint: ${chatError || "current sender bug: missing required prekey metadata."}`
+                        ),
+                        React.createElement(
+                          "details",
+                          { className: "debug-details" },
+                          React.createElement("summary", null, "Show structured debug fields"),
+                          React.createElement(
+                            "ul",
+                            { className: "debug-fields mono-value" },
+                            React.createElement("li", null, `envelopeId: ${inboundPrekeyMetadataDebug.envelopeId || "unknown-envelope"}`),
+                            React.createElement("li", null, `keySessionRef: ${inboundPrekeyMetadataDebug.keySessionRef || "unknown-key-session-ref"}`),
+                            React.createElement(
+                              "li",
+                              null,
+                              `strictMetadataVersion: ${Number.isSafeInteger(inboundPrekeyMetadataDebug.strictMetadataVersion) ? inboundPrekeyMetadataDebug.strictMetadataVersion : "none"}`
+                            ),
+                            React.createElement(
+                              "li",
+                              null,
+                              `missingFields: ${
+                                inboundPrekeyMetadataDebug.missingFields.length > 0
+                                  ? inboundPrekeyMetadataDebug.missingFields.join(", ")
+                                  : "none"
+                              }`
+                            ),
+                            React.createElement("li", null, `origin: ${inboundPrekeyMetadataDebug.envelopeOrigin || "queue_replay"}`)
+                          )
+                        )
+                      ),
                     showMigrationNote &&
                       React.createElement(
                         "div",
