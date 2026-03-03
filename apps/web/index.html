@@ -5397,6 +5397,16 @@
           setDeliveryBadges(nextBadges);
         }
 
+        function didEffectiveSessionUsePrekeyBootstrap(session, ensuredResult) {
+          const prekeyOutcome = typeof session?.prekeyBranchOutcome === "string" ? session.prekeyBranchOutcome : "";
+
+          if (prekeyOutcome) {
+            return prekeyOutcome === PREKEY_BRANCH_OUTCOME_SUCCEEDED;
+          }
+
+          return Boolean(ensuredResult?.createdSessionInCall && ensuredResult?.usedPrekeyBootstrap);
+        }
+
         async function ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId, options = {}) {
           const recipientUsername = typeof options.recipientUsername === "string" ? options.recipientUsername.trim().toLowerCase() : "";
           const messageId = typeof options.messageId === "string" ? options.messageId : "";
@@ -5405,7 +5415,13 @@
           let session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
           if (session?.stage === "established" && session?.keys?.sendKey && session?.keys?.receiveKey) {
-            return { session };
+            return {
+              session,
+              usedPrekeyBootstrap: false,
+              attemptedPrekeyBootstrap: false,
+              usedLegacyHandshake: false,
+              createdSessionInCall: false,
+            };
           }
 
           let attemptedPrekeyBootstrap = false;
@@ -5481,6 +5497,7 @@
                   usedPrekeyBootstrap: true,
                   attemptedPrekeyBootstrap,
                   usedLegacyHandshake: false,
+                  createdSessionInCall: true,
                 };
               }
 
@@ -5572,6 +5589,7 @@
               usedPrekeyBootstrap: false,
               attemptedPrekeyBootstrap,
               usedLegacyHandshake: true,
+              createdSessionInCall: false,
               prekeyBranchOutcome,
               prekeyFallbackReason,
             };
@@ -5595,6 +5613,7 @@
               usedPrekeyBootstrap: false,
               attemptedPrekeyBootstrap,
               usedLegacyHandshake: true,
+              createdSessionInCall: true,
               prekeyBranchOutcome,
               prekeyFallbackReason,
             };
@@ -5605,6 +5624,7 @@
             usedPrekeyBootstrap: false,
             attemptedPrekeyBootstrap,
             usedLegacyHandshake: true,
+            createdSessionInCall: false,
             prekeyBranchOutcome,
             prekeyFallbackReason,
           };
@@ -5798,7 +5818,8 @@
             });
 
             if (flushResult.delivered > 0) {
-              if (ensured.usedPrekeyBootstrap) {
+              const usedPrekeyBootstrap = didEffectiveSessionUsePrekeyBootstrap(session, ensured);
+              if (usedPrekeyBootstrap) {
                 setChatStatus(`Encrypted (prekey bootstrap). Delivered ${flushResult.delivered} queued message(s) to server.`);
               } else {
                 setChatStatus(`Encrypted (handshake fallback). Delivered ${flushResult.delivered} queued message(s) to server.`);
