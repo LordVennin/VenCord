@@ -185,7 +185,7 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
   assert.equal(retryStoreBody.idempotent, true);
   assert.equal(retryStoreBody.serverTimestamp, firstStoreBody.serverTimestamp);
 
-  const conversationInboxResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(receiver.installationId)}`, {
+  const conversationInboxResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(receiver.installationId)}&consume=false`, {
     headers: {
       Authorization: `Bearer ${receiver.token}`,
       "x-device-id": receiver.deviceId,
@@ -223,6 +223,164 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
   });
 
   assert.equal(wrongMetadataResponse.status, 400);
+});
+
+
+test("inbox consume semantics return once and cursor survives restart", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const startServer = () =>
+    spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        PORT: String(API_PORT),
+        DATABASE_PATH: databasePath,
+        JWT_SECRET: "test-secret",
+      },
+      stdio: "pipe",
+    });
+
+  let serverProcess = startServer();
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const registerUser = async (username: string) => {
+    const installationId = `${username}-install-1`;
+    const registerResponse = await fetch(`${API_BASE}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, displayName: username, password: "supersecret" }),
+    });
+    assert.equal(registerResponse.status, 201);
+
+    const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password: "supersecret", installationId }),
+    });
+    assert.equal(loginResponse.status, 200);
+    const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
+
+    const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ deviceName: `${username}-device`, installationId }),
+    });
+
+    assert.equal(deviceResponse.status, 201);
+    const { deviceId } = (await deviceResponse.json()) as { deviceId: string };
+
+    return { token, installationId, deviceId };
+  };
+
+  const sender = await registerUser(`sender_${Date.now()}`);
+  const receiver = await registerUser(`receiver_${Date.now()}`);
+
+  for (let i = 1; i <= 2; i += 1) {
+    const response = await fetch(`${API_BASE}/conversations/conv-consume/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sender.token}`,
+        "x-device-id": sender.deviceId,
+      },
+      body: JSON.stringify({
+        receiverDeviceId: receiver.deviceId,
+        envelope: {
+          envelopeVersion: "v1",
+          algorithmVersion: "aead-aes-256-gcm-v1",
+          senderDeviceId: sender.deviceId,
+          keySessionRef: "session-a:epoch:0",
+          nonce: `nonce-${i}`,
+          ciphertext: `ciphertext-${i}`,
+          authTag: `tag-${i}`,
+          aad: {
+            conversationId: "conv-consume",
+            senderId: sender.deviceId,
+            messageId: `msg-${i}`,
+            timestampBucket: "2026-03-06T12:00Z",
+          },
+          ratchet: {
+            messageCounter: i,
+            receiveCounterHint: i - 1,
+            keyEpoch: 0,
+          },
+        },
+      }),
+    });
+    assert.equal(response.status, 201);
+  }
+
+  const firstFetch = await fetch(
+    `${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}&conversationId=conv-consume&senderDeviceId=${encodeURIComponent(sender.deviceId)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${receiver.token}`,
+        "x-device-id": receiver.deviceId,
+      },
+    },
+  );
+
+  assert.equal(firstFetch.status, 200);
+  const firstBody = (await firstFetch.json()) as { count: number; cursor: string | null };
+  assert.equal(firstBody.count, 2);
+  assert.equal(typeof firstBody.cursor, "string");
+
+  const secondFetch = await fetch(
+    `${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}&conversationId=conv-consume&senderDeviceId=${encodeURIComponent(sender.deviceId)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${receiver.token}`,
+        "x-device-id": receiver.deviceId,
+      },
+    },
+  );
+
+  assert.equal(secondFetch.status, 200);
+  const secondBody = (await secondFetch.json()) as { count: number };
+  assert.equal(secondBody.count, 0);
+
+  serverProcess.kill("SIGTERM");
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  serverProcess = startServer();
+  await waitForServer();
+
+  const postRestartFetch = await fetch(
+    `${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}&conversationId=conv-consume&senderDeviceId=${encodeURIComponent(sender.deviceId)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${receiver.token}`,
+        "x-device-id": receiver.deviceId,
+      },
+    },
+  );
+
+  assert.equal(postRestartFetch.status, 200);
+  const postRestartBody = (await postRestartFetch.json()) as { count: number };
+  assert.equal(postRestartBody.count, 0);
+
+  const withCursorFetch = await fetch(
+    `${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}&cursor=${encodeURIComponent(firstBody.cursor as string)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${receiver.token}`,
+        "x-device-id": receiver.deviceId,
+      },
+    },
+  );
+
+  assert.equal(withCursorFetch.status, 200);
+  const withCursorBody = (await withCursorFetch.json()) as { count: number };
+  assert.equal(withCursorBody.count, 0);
 });
 
 
@@ -525,7 +683,7 @@ test("prekey bundle claim is idempotent across retries and can be linked to an e
   assert.equal(sendResponse.status, 201);
 
   const recipientInboxResponse = await fetch(
-    `${API_BASE}/devices/${encodeURIComponent(recipient.deviceId)}/inbox?installationId=${encodeURIComponent(recipient.installationId)}&conversationId=${encodeURIComponent("prekey-conv")}&senderDeviceId=${encodeURIComponent(sender.deviceId)}`,
+    `${API_BASE}/devices/${encodeURIComponent(recipient.deviceId)}/inbox?installationId=${encodeURIComponent(recipient.installationId)}&conversationId=${encodeURIComponent("prekey-conv")}&senderDeviceId=${encodeURIComponent(sender.deviceId)}&consume=false`,
     {
       headers: {
         Authorization: `Bearer ${recipient.token}`,

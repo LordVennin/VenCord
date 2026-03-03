@@ -2496,19 +2496,34 @@ const server = createServer(async (req, res) => {
       const conversationId = decodeURIComponent(conversationMessageMatch[1] ?? "").trim();
       const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
 
-      const envelopes = ratchetSessionRepository.listEncryptedEnvelopesForReceiver({
-        receiverDeviceId: deviceContext.deviceId,
-        conversationId,
-        senderDeviceId: senderDeviceId || undefined,
-      });
+      const cursorToken = requestUrl.searchParams.get("cursor")?.trim();
+      const consume = requestUrl.searchParams.get("consume")?.trim().toLowerCase() !== "false";
 
-      sendJson(res, 200, {
-        conversationId,
-        receiverDeviceId: deviceContext.deviceId,
-        count: envelopes.length,
-        envelopes: envelopes.map((envelope) => serializeEnvelopeRecord(envelope)),
-      });
-      return;
+      try {
+        const result = ratchetSessionRepository.listEncryptedEnvelopesForReceiver({
+          receiverDeviceId: deviceContext.deviceId,
+          conversationId,
+          senderDeviceId: senderDeviceId || undefined,
+          cursorToken: cursorToken || undefined,
+          consume,
+        });
+
+        sendJson(res, 200, {
+          conversationId,
+          receiverDeviceId: deviceContext.deviceId,
+          count: result.envelopes.length,
+          cursor: result.nextCursorToken,
+          envelopes: result.envelopes.map((envelope) => serializeEnvelopeRecord(envelope)),
+        });
+        return;
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("cursor")) {
+          sendValidationError(res, [{ field: "cursor", message: "Invalid cursor token." }]);
+          return;
+        }
+
+        throw error;
+      }
     }
 
     const inboxMatch = requestUrl.pathname.match(/^\/devices\/([^/]+)\/inbox$/);
@@ -2552,18 +2567,33 @@ const server = createServer(async (req, res) => {
       const conversationId = requestUrl.searchParams.get("conversationId")?.trim();
       const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
 
-      const envelopes = ratchetSessionRepository.listEncryptedEnvelopesForReceiver({
-        receiverDeviceId: requestedDeviceId,
-        conversationId: conversationId || undefined,
-        senderDeviceId: senderDeviceId || undefined,
-      });
+      const cursorToken = requestUrl.searchParams.get("cursor")?.trim();
+      const consume = requestUrl.searchParams.get("consume")?.trim().toLowerCase() !== "false";
 
-      sendJson(res, 200, {
-        receiverDeviceId: requestedDeviceId,
-        count: envelopes.length,
-        envelopes: envelopes.map((envelope) => serializeEnvelopeRecord(envelope)),
-      });
-      return;
+      try {
+        const result = ratchetSessionRepository.listEncryptedEnvelopesForReceiver({
+          receiverDeviceId: requestedDeviceId,
+          conversationId: conversationId || undefined,
+          senderDeviceId: senderDeviceId || undefined,
+          cursorToken: cursorToken || undefined,
+          consume,
+        });
+
+        sendJson(res, 200, {
+          receiverDeviceId: requestedDeviceId,
+          count: result.envelopes.length,
+          cursor: result.nextCursorToken,
+          envelopes: result.envelopes.map((envelope) => serializeEnvelopeRecord(envelope)),
+        });
+        return;
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("cursor")) {
+          sendValidationError(res, [{ field: "cursor", message: "Invalid cursor token." }]);
+          return;
+        }
+
+        throw error;
+      }
     }
   }
 

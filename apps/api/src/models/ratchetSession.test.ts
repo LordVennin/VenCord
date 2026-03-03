@@ -139,15 +139,15 @@ test("persists ratchet session state per device pair and records delivery orderi
     receiverDeviceId: "d2",
   });
 
-  assert.equal(fanOutForD2.length, 1);
-  assert.equal(fanOutForD2[0]?.ciphertext, "Y2lwaGVydGV4dA==");
+  assert.equal(fanOutForD2.envelopes.length, 1);
+  assert.equal(fanOutForD2.envelopes[0]?.ciphertext, "Y2lwaGVydGV4dA==");
 
   const fanOutForD3 = repository.listEncryptedEnvelopesForReceiver({
     receiverDeviceId: "d3",
   });
 
-  assert.equal(fanOutForD3.length, 1);
-  assert.equal(fanOutForD3[0]?.keySessionRef, "session-2:epoch:0");
+  assert.equal(fanOutForD3.envelopes.length, 1);
+  assert.equal(fanOutForD3.envelopes[0]?.keySessionRef, "session-2:epoch:0");
 
   db.close();
   rmSync(tempDir, { recursive: true, force: true });
@@ -233,8 +233,8 @@ test("listEncryptedEnvelopesForReceiver filters by optional sender and conversat
     conversationId: "c1",
   });
 
-  assert.equal(filtered.length, 1);
-  assert.equal(filtered[0]?.messageId, "m1");
+  assert.equal(filtered.envelopes.length, 1);
+  assert.equal(filtered.envelopes[0]?.messageId, "m1");
 
   db.close();
   rmSync(tempDir, { recursive: true, force: true });
