@@ -3144,20 +3144,71 @@
         const expectedKeySessionPrefix = buildExpectedInboundPrekeySessionRefPrefix(session);
 
         if (inboundKeySessionRef && handshakeId) {
-          if (
+          const keySessionRefMatchesHandshake =
             inboundKeySessionRef === handshakeId ||
             inboundKeySessionRef.startsWith(`${handshakeId}:epoch:`) ||
-            handshakeId.startsWith(`${inboundKeySessionRef}:epoch:`)
-          ) {
-            return true;
+            handshakeId.startsWith(`${inboundKeySessionRef}:epoch:`);
+          if (!keySessionRefMatchesHandshake) {
+            return false;
           }
         }
 
-        if (inboundKeySessionRef && expectedKeySessionPrefix) {
-          return inboundKeySessionRef.startsWith(expectedKeySessionPrefix);
+        if (inboundKeySessionRef && expectedKeySessionPrefix && !inboundKeySessionRef.startsWith(expectedKeySessionPrefix)) {
+          return false;
         }
 
-        return false;
+        const inboundEstablished =
+          inboundPrekeyMetadata?.establishedSession && typeof inboundPrekeyMetadata.establishedSession === "object"
+            ? inboundPrekeyMetadata.establishedSession
+            : null;
+        const sessionPrekeyRecord = readStoredPrekeyRecord(session);
+        const resolvedInboundAlgorithm =
+          typeof inboundEstablished?.algorithm === "string" && inboundEstablished.algorithm
+            ? inboundEstablished.algorithm
+            : inboundPrekeyMetadata.prekeyAlgorithm;
+        const resolvedInboundSignedPrekeyKeyId = Number.isSafeInteger(inboundEstablished?.signedPrekeyKeyId)
+          ? inboundEstablished.signedPrekeyKeyId
+          : inboundPrekeyMetadata.signedPrekeyKeyId;
+        const resolvedInboundOneTimePrekeyKeyId = Number.isSafeInteger(inboundEstablished?.oneTimePrekeyKeyId)
+          ? inboundEstablished.oneTimePrekeyKeyId
+          : inboundPrekeyMetadata.oneTimePrekeyKeyId;
+        const resolvedInboundSenderEphemeralPublicKey =
+          typeof inboundEstablished?.senderEphemeralPublicKey === "string" && inboundEstablished.senderEphemeralPublicKey
+            ? inboundEstablished.senderEphemeralPublicKey
+            : inboundPrekeyMetadata.senderEphemeralPublicKey;
+
+        if (resolvedInboundAlgorithm && sessionPrekeyRecord?.algorithm && resolvedInboundAlgorithm !== sessionPrekeyRecord.algorithm) {
+          return false;
+        }
+
+        if (
+          Number.isSafeInteger(resolvedInboundSignedPrekeyKeyId) &&
+          Number.isSafeInteger(sessionPrekeyRecord?.signedPrekeyKeyId) &&
+          resolvedInboundSignedPrekeyKeyId !== sessionPrekeyRecord.signedPrekeyKeyId
+        ) {
+          return false;
+        }
+
+        if (Number.isSafeInteger(resolvedInboundOneTimePrekeyKeyId)) {
+          if (!Number.isSafeInteger(sessionPrekeyRecord?.oneTimePrekeyKeyId)) {
+            return false;
+          }
+
+          if (resolvedInboundOneTimePrekeyKeyId !== sessionPrekeyRecord.oneTimePrekeyKeyId) {
+            return false;
+          }
+        }
+
+        if (
+          resolvedInboundSenderEphemeralPublicKey &&
+          typeof sessionPrekeyRecord?.senderEphemeralPublicKey === "string" &&
+          sessionPrekeyRecord.senderEphemeralPublicKey &&
+          resolvedInboundSenderEphemeralPublicKey !== sessionPrekeyRecord.senderEphemeralPublicKey
+        ) {
+          return false;
+        }
+
+        return true;
       }
 
       async function deriveResponderSessionFromInboundPrekeyEnvelope(conversationId, localDeviceId, remoteDeviceId, senderFingerprint, envelope, envelopeOrigin) {
@@ -5992,6 +6043,7 @@
               const sessionMatchesInboundPrekeyContext = doesEstablishedSessionMatchInboundPrekeyContext(session, inboundPrekeyMetadata);
               const shouldDeriveResponderSessionFromInboundPrekeyEnvelope =
                 inboundPrekeyMetadata.indicated && (!session || session.stage !== "established" || !sessionMatchesInboundPrekeyContext);
+              let didReplaceSessionFromInboundPrekeyEnvelope = false;
 
               if (shouldDeriveResponderSessionFromInboundPrekeyEnvelope) {
                 session = await deriveResponderSessionFromInboundPrekeyEnvelope(
@@ -6002,6 +6054,11 @@
                   envelope,
                   envelopeOrigin
                 );
+                didReplaceSessionFromInboundPrekeyEnvelope = Boolean(session && session.stage === "established");
+              }
+
+              if (didReplaceSessionFromInboundPrekeyEnvelope && session) {
+                await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, session);
               }
 
               if (!session || session.stage !== "established") {
