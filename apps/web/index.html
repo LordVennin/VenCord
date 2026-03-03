@@ -4965,6 +4965,31 @@
           };
         }, [localUsername, refreshConversationSummaries]);
 
+        React.useEffect(() => {
+          if (!localUsername) {
+            return;
+          }
+
+          const periodicRefreshMs = 4000;
+          const isAppActive = () => typeof document === "undefined" || document.visibilityState === "visible";
+          const runRefreshIfActive = () => {
+            if (!isAppActive()) {
+              return;
+            }
+
+            refreshConversationSummaries({ immediate: true });
+          };
+
+          runRefreshIfActive();
+          const interval = setInterval(runRefreshIfActive, periodicRefreshMs);
+          document.addEventListener("visibilitychange", runRefreshIfActive);
+
+          return () => {
+            clearInterval(interval);
+            document.removeEventListener("visibilitychange", runRefreshIfActive);
+          };
+        }, [localUsername, refreshConversationSummaries]);
+
         async function searchRecipients() {
           const query = recipientSearchQuery.trim();
 
@@ -5639,6 +5664,10 @@
             const discoveredConversationIds = new Set();
             const legacyInvalidEnvelopeIds = new Set(getInboundLegacyInvalidEnvelopeIds(session));
             let sawNewLegacyInvalidEnvelope = false;
+
+            if (envelopes.length > 0) {
+              refreshConversationSummaries({ immediate: true });
+            }
 
             for (const entry of envelopes) {
               const envelope = entry?.envelope;
