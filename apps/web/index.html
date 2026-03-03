@@ -5961,17 +5961,30 @@
               }
             }
 
-            const response = await fetch(
-              `/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(installationId)}&senderDeviceId=${encodeURIComponent(selectedRecipientDeviceId)}`,
-              { headers: { "x-device-id": localDeviceId } }
-            );
-            const body = await response.json().catch(() => ({}));
+            async function fetchConversationEnvelopes(senderDeviceId) {
+              const query = new URLSearchParams({ installationId });
 
-            if (!response.ok) {
-              throw new Error(body && typeof body.message === "string" ? body.message : "Unable to fetch encrypted messages.");
+              if (senderDeviceId) {
+                query.set("senderDeviceId", senderDeviceId);
+              }
+
+              const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/messages?${query.toString()}`, {
+                headers: { "x-device-id": localDeviceId },
+              });
+              const body = await response.json().catch(() => ({}));
+
+              if (!response.ok) {
+                throw new Error(body && typeof body.message === "string" ? body.message : "Unable to fetch encrypted messages.");
+              }
+
+              return Array.isArray(body.envelopes) ? body.envelopes : [];
             }
 
-            const envelopes = Array.isArray(body.envelopes) ? body.envelopes : [];
+            let envelopes = await fetchConversationEnvelopes(selectedRecipientDeviceId);
+
+            if (envelopes.length === 0) {
+              envelopes = await fetchConversationEnvelopes();
+            }
             const nextMessages = [];
             const discoveredConversationIds = new Set();
             const legacyInvalidEnvelopeIds = new Set(getInboundLegacyInvalidEnvelopeIds(session));

@@ -1250,3 +1250,137 @@ test("dev envelope cleanup endpoint works in test mode with admin token", async 
   assert.equal(cleanupBody.removedEnvelopes, 1);
   assert.equal(cleanupBody.removedOrderingRows, 1);
 });
+
+test("conversation inbox retrieval falls back to unfiltered reads for mixed sender devices", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const serverProcess = spawn("node", ["--experimental-strip-types", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  await waitForServer();
+
+  t.after(() => {
+    serverProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const registerAccount = async (username: string) => {
+    const registerResponse = await fetch(`${API_BASE}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, displayName: username, password: "supersecret" }),
+    });
+
+    assert.equal(registerResponse.status, 201);
+  };
+
+  const loginAndRegisterDevice = async (username: string, installationId: string, deviceName: string) => {
+    const loginResponse = await fetch(`${API_BASE}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password: "supersecret", installationId }),
+    });
+
+    assert.equal(loginResponse.status, 200);
+    const token = ((await loginResponse.json()) as { accessToken: string }).accessToken;
+
+    const deviceResponse = await fetch(`${API_BASE}/devices/register`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ deviceName, installationId }),
+    });
+
+    assert.equal(deviceResponse.status, 201);
+    const device = (await deviceResponse.json()) as { deviceId: string };
+
+    return { token, installationId, deviceId: device.deviceId };
+  };
+
+  await registerAccount("mixed_sender_user");
+  await registerAccount("mixed_receiver_user");
+
+  const senderPrimary = await loginAndRegisterDevice("mixed_sender_user", "mixed-sender-install-1", "sender-primary");
+  const senderSecondary = await loginAndRegisterDevice("mixed_sender_user", "mixed-sender-install-2", "sender-secondary");
+  const receiver = await loginAndRegisterDevice("mixed_receiver_user", "mixed-receiver-install-1", "receiver-primary");
+
+  const postEnvelope = async (sender: { token: string; installationId: string; deviceId: string }, messageId: string, counter: number) => {
+    const response = await fetch(`${API_BASE}/conversations/conv-mixed/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sender.token}`,
+        "x-device-id": sender.deviceId,
+      },
+      body: JSON.stringify({
+        receiverDeviceId: receiver.deviceId,
+        envelope: {
+          envelopeVersion: "v1",
+          algorithmVersion: "aead-aes-256-gcm-v1",
+          senderDeviceId: sender.deviceId,
+          keySessionRef: "mixed:epoch:0",
+          nonce: "bm9uY2U=",
+          ciphertext: "Y2lwaGVydGV4dA==",
+          authTag: "YXV0aA==",
+          aad: {
+            conversationId: "conv-mixed",
+            senderId: sender.deviceId,
+            messageId,
+            timestampBucket: "2026-03-06T12:00Z",
+          },
+          ratchet: {
+            messageCounter: counter,
+            receiveCounterHint: 0,
+            keyEpoch: 0,
+          },
+        },
+      }),
+    });
+
+    assert.equal(response.status, 201);
+  };
+
+  await postEnvelope(senderPrimary, "mixed-msg-1", 1);
+  await postEnvelope(senderSecondary, "mixed-msg-2", 2);
+
+  const filteredFetch = await fetch(
+    `${API_BASE}/conversations/conv-mixed/messages?installationId=${encodeURIComponent(receiver.installationId)}&senderDeviceId=${encodeURIComponent(senderPrimary.deviceId)}&consume=false`,
+    {
+      headers: {
+        Authorization: `Bearer ${receiver.token}`,
+        "x-device-id": receiver.deviceId,
+      },
+    }
+  );
+
+  assert.equal(filteredFetch.status, 200);
+  const filteredBody = (await filteredFetch.json()) as { count: number; envelopes: Array<{ senderDeviceId: string }> };
+  assert.equal(filteredBody.count, 1);
+  assert.equal(filteredBody.envelopes[0]?.senderDeviceId, senderPrimary.deviceId);
+
+  const unfilteredFetch = await fetch(`${API_BASE}/conversations/conv-mixed/messages?installationId=${encodeURIComponent(receiver.installationId)}&consume=false`, {
+    headers: {
+      Authorization: `Bearer ${receiver.token}`,
+      "x-device-id": receiver.deviceId,
+    },
+  });
+
+  assert.equal(unfilteredFetch.status, 200);
+  const unfilteredBody = (await unfilteredFetch.json()) as { count: number; envelopes: Array<{ senderDeviceId: string }> };
+  assert.equal(unfilteredBody.count, 2);
+  assert.deepEqual(
+    new Set(unfilteredBody.envelopes.map((envelope) => envelope.senderDeviceId)),
+    new Set([senderPrimary.deviceId, senderSecondary.deviceId])
+  );
+});

@@ -2547,6 +2547,8 @@ const server = createServer(async (req, res) => {
       touchDeviceLastSeen(deviceContext.deviceId);
 
       const conversationId = decodeURIComponent(conversationMessageMatch[1] ?? "").trim();
+      // senderDeviceId is optional: applying it can narrow reads to one sender device and
+      // may hide valid envelopes in multi-device sender scenarios.
       const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
 
       const cursorToken = requestUrl.searchParams.get("cursor")?.trim();
@@ -2618,6 +2620,7 @@ const server = createServer(async (req, res) => {
       }
 
       const conversationId = requestUrl.searchParams.get("conversationId")?.trim();
+      // Optional filter. Prefer omitting this when callers need envelopes across sender devices.
       const senderDeviceId = requestUrl.searchParams.get("senderDeviceId")?.trim();
 
       const cursorToken = requestUrl.searchParams.get("cursor")?.trim();
