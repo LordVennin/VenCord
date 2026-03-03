@@ -4748,6 +4748,8 @@
           async (options = {}) => {
             const refreshDelayMs = 350;
             const immediate = Boolean(options && options.immediate);
+            const preferredConversationId =
+              options && typeof options.preferredConversationId === "string" ? options.preferredConversationId.trim().toLowerCase() : "";
 
             if (!localUsername) {
               return false;
@@ -4806,6 +4808,10 @@
               setSelectedConversationId((current) => {
                 if (current && normalizedIds.has(current)) {
                   return current;
+                }
+
+                if (!current && preferredConversationId && normalizedIds.has(preferredConversationId)) {
+                  return preferredConversationId;
                 }
 
                 return current || normalized[0]?.conversationId || "";
@@ -5590,8 +5596,11 @@
               });
               setMessages((current) => [...current, ...nextMessages]);
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
-              await refreshConversationSummaries();
             }
+
+            await refreshConversationSummaries({
+              preferredConversationId: conversationId,
+            });
           }
 
           try {

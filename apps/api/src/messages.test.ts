@@ -888,4 +888,18 @@ test("conversation summaries endpoint returns canonical conversation rows for au
 
   const gammaSummary = summariesBody.conversations.find((row) => row.conversationId === "dm:alpha_user:gamma_user");
   assert.equal(gammaSummary?.username, "gamma_user");
+
+  const betaSummariesResponse = await fetch(`${API_BASE}/conversations/summaries`, {
+    headers: {
+      Authorization: `Bearer ${beta.token}`,
+    },
+  });
+
+  assert.equal(betaSummariesResponse.status, 200);
+  const betaSummariesBody = (await betaSummariesResponse.json()) as {
+    conversations: Array<{ conversationId: string; username: string; displayName: string; updatedAt: string }>;
+  };
+
+  const alphaSummaryForBeta = betaSummariesBody.conversations.find((row) => row.conversationId === "dm:alpha_user:beta_user");
+  assert.equal(alphaSummaryForBeta?.username, "alpha_user");
 });
