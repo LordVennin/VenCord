@@ -72,8 +72,9 @@ return {
 const { fetchConversationEnvelopesWithFallback, buildInboundEmptyFetchDiagnostic } = bootstrap as {
   fetchConversationEnvelopesWithFallback: (
     fetchConversationEnvelopes: (senderDeviceId?: string) => Promise<{ count: number; envelopes: Array<{ envelope: { aad: { messageId: string } } }> }> ,
-    preferredSenderDeviceId: string
-  ) => Promise<{ count: number; envelopes: Array<{ envelope: { aad: { messageId: string } } }>; usedFallbackUnfilteredFetch: boolean }>;
+    preferredSenderDeviceId: string,
+    options?: { preferUnfilteredFirst?: boolean }
+  ) => Promise<{ count: number; envelopes: Array<{ envelope: { aad: { messageId: string } } }>; modeUsed: "filtered" | "unfiltered"; usedFallbackUnfilteredFetch: boolean }>;
   buildInboundEmptyFetchDiagnostic: (args: {
     envelopeCount: number;
     hasDeliveredBadge: boolean;
@@ -128,6 +129,7 @@ test("regression: stale sender-device selection retries unfiltered and still ret
   const result = await fetchConversationEnvelopesWithFallback(fetchConversationEnvelopes, staleReceiverSelectedSenderDeviceId);
 
   assert.deepEqual(calls, [staleReceiverSelectedSenderDeviceId, ""]);
+  assert.equal(result.modeUsed, "unfiltered");
   assert.equal(result.usedFallbackUnfilteredFetch, true);
   assert.equal(result.count, 2);
   assert.deepEqual(
@@ -189,4 +191,38 @@ test("diagnostic: non-empty or no-delivered-badge results do not emit empty-inbo
     }),
     null
   );
+});
+
+
+test("regression: delivered empty streak path defaults to unfiltered mode and still receives sender-device mismatch messages", async () => {
+  const selectedRecipientDeviceId = "sender-device-1";
+  const actualSenderDeviceId = "sender-device-2";
+
+  const calls: Array<string> = [];
+  const fetchConversationEnvelopes = async (senderDeviceId?: string) => {
+    calls.push(senderDeviceId || "");
+
+    if (senderDeviceId) {
+      return {
+        count: 0,
+        envelopes: [],
+      };
+    }
+
+    return {
+      count: 1,
+      envelopes: [{ envelope: { aad: { messageId: "msg-from-device-2" } } }],
+    };
+  };
+
+  const result = await fetchConversationEnvelopesWithFallback(fetchConversationEnvelopes, selectedRecipientDeviceId, {
+    preferUnfilteredFirst: true,
+  });
+
+  assert.deepEqual(calls, [""]);
+  assert.equal(result.modeUsed, "unfiltered");
+  assert.equal(result.usedFallbackUnfilteredFetch, false);
+  assert.equal(result.count, 1);
+  assert.deepEqual(result.envelopes.map((entry) => entry.envelope.aad.messageId), ["msg-from-device-2"]);
+  assert.notEqual(selectedRecipientDeviceId, actualSenderDeviceId);
 });

@@ -4917,6 +4917,8 @@
         const [inboundPrekeyMetadataDebug, setInboundPrekeyMetadataDebug] = useState(null);
         const [inboundFallbackUnfilteredFetchCount, setInboundFallbackUnfilteredFetchCount] = useState(0);
         const [inboundFallbackUnfilteredFetchUsed, setInboundFallbackUnfilteredFetchUsed] = useState(false);
+        const [inboundDeliveredEmptyPollStreak, setInboundDeliveredEmptyPollStreak] = useState(0);
+        const [inboundFetchModeDebugLine, setInboundFetchModeDebugLine] = useState("");
         const [showSessionResetHint, setShowSessionResetHint] = useState(false);
         const [isSendingMessage, setIsSendingMessage] = useState(false);
         const [deliveryBadges, setDeliveryBadges] = useState([]);
@@ -6004,12 +6006,35 @@
           }
         }
 
-        async function fetchConversationEnvelopesWithFallback(fetchConversationEnvelopes, preferredSenderDeviceId) {
+        async function fetchConversationEnvelopesWithFallback(fetchConversationEnvelopes, preferredSenderDeviceId, options = {}) {
+          const preferUnfilteredFirst = Boolean(options.preferUnfilteredFirst);
+
+          if (preferUnfilteredFirst) {
+            const unfilteredResult = await fetchConversationEnvelopes();
+
+            if (unfilteredResult.count > 0 || !preferredSenderDeviceId) {
+              return {
+                ...unfilteredResult,
+                modeUsed: "unfiltered",
+                usedFallbackUnfilteredFetch: false,
+              };
+            }
+
+            const filteredResult = await fetchConversationEnvelopes(preferredSenderDeviceId);
+
+            return {
+              ...filteredResult,
+              modeUsed: filteredResult.count > 0 ? "filtered" : "unfiltered",
+              usedFallbackUnfilteredFetch: false,
+            };
+          }
+
           const filteredResult = await fetchConversationEnvelopes(preferredSenderDeviceId);
 
           if (filteredResult.count > 0) {
             return {
               ...filteredResult,
+              modeUsed: "filtered",
               usedFallbackUnfilteredFetch: false,
             };
           }
@@ -6018,6 +6043,7 @@
 
           return {
             ...unfilteredResult,
+            modeUsed: "unfiltered",
             usedFallbackUnfilteredFetch: true,
           };
         }
@@ -6139,11 +6165,19 @@
               };
             }
 
+            const hasDeliveredBadge = deliveryBadges.some((badge) => badge?.key === "delivered");
+            const preferUnfilteredFirst = hasDeliveredBadge && inboundDeliveredEmptyPollStreak > 0;
+
             const {
               count: envelopeCount,
               envelopes,
+              modeUsed,
               usedFallbackUnfilteredFetch,
-            } = await fetchConversationEnvelopesWithFallback(fetchConversationEnvelopes, selectedRecipientDeviceId);
+            } = await fetchConversationEnvelopesWithFallback(fetchConversationEnvelopes, selectedRecipientDeviceId, {
+              preferUnfilteredFirst,
+            });
+
+            setInboundFetchModeDebugLine(`Inbound fetch mode: ${modeUsed} (count=${envelopeCount})`);
 
             if (usedFallbackUnfilteredFetch) {
               setInboundFallbackUnfilteredFetchUsed(true);
@@ -6156,7 +6190,6 @@
               });
             }
 
-            const hasDeliveredBadge = deliveryBadges.some((badge) => badge?.key === "delivered");
             const emptyFetchDiagnostic = buildInboundEmptyFetchDiagnostic({
               envelopeCount,
               hasDeliveredBadge,
@@ -6363,6 +6396,16 @@
                 staleLegacyPrekeyEnvelopeIds: staleLegacyQuarantineEntries,
               });
               savePersistedStaleLegacyPrekeyEnvelopeIds(conversationId, localDeviceId, selectedRecipientDeviceId, staleLegacyQuarantineEntries);
+            }
+
+            if (hasDeliveredBadge) {
+              if (nextMessages.length === 0) {
+                setInboundDeliveredEmptyPollStreak((current) => current + 1);
+              } else {
+                setInboundDeliveredEmptyPollStreak(0);
+              }
+            } else {
+              setInboundDeliveredEmptyPollStreak(0);
             }
 
             if (consecutiveReplayDropCount >= INBOUND_REPLAY_DROP_WARNING_THRESHOLD) {
@@ -6785,6 +6828,7 @@
                           `Inbound fallback used (#${inboundFallbackUnfilteredFetchCount})`
                         )
                       ),
+                    inboundFetchModeDebugLine && React.createElement("div", { className: "timestamp mono-value" }, inboundFetchModeDebugLine),
                     chatStatus && React.createElement("div", { className: "success-box" }, chatStatus),
                     replayDropWarning && React.createElement("div", { className: "warning-box" }, replayDropWarning),
                     chatError && React.createElement("div", { className: "error-box" }, chatError),
