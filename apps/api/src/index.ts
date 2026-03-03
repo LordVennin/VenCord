@@ -33,6 +33,7 @@ const PREKEY_OTPK_LOW_WATERMARK = Number.parseInt(process.env.PREKEY_OTPK_LOW_WA
 const PREKEY_OTPK_TARGET_POOL_SIZE = Number.parseInt(process.env.PREKEY_OTPK_TARGET_POOL_SIZE ?? "100", 10);
 const PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS = Number.parseInt(process.env.PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS ?? "30", 10);
 const PREKEY_SIGNED_PREKEY_MAX_AGE_MS = Math.max(PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS, 1) * 24 * 60 * 60 * 1000;
+const IS_DEV_MODE = (process.env.NODE_ENV ?? "").trim().toLowerCase() === "development";
 
 function getPrekeyPolicy() {
   return {
@@ -160,6 +161,13 @@ type DeviceRenameRequestBody = {
   deviceName?: unknown;
 };
 
+type DevDeleteMessageEnvelopeRequestBody = {
+  quarantineId?: unknown;
+  conversationId?: unknown;
+  receiverDeviceId?: unknown;
+  messageId?: unknown;
+};
+
 type DeviceKeyRequestBody = {
   publicKey?: unknown;
   algorithm?: unknown;
@@ -259,6 +267,38 @@ async function parseJsonBody(req: IncomingMessage): Promise<unknown> {
   } catch {
     throw new BadRequestError("request body must be valid JSON");
   }
+}
+
+function validateDevDeleteMessageEnvelopePayload(body: unknown):
+  | { quarantineId: string; conversationId?: never; receiverDeviceId?: never; messageId?: never }
+  | { quarantineId?: never; conversationId: string; receiverDeviceId: string; messageId: string } {
+  if (!body || typeof body !== "object") {
+    throw new BadRequestError("request body must be an object");
+  }
+
+  const { quarantineId, conversationId, receiverDeviceId, messageId } = body as DevDeleteMessageEnvelopeRequestBody;
+
+  if (typeof quarantineId === "string" && quarantineId.trim()) {
+    return { quarantineId: quarantineId.trim() };
+  }
+
+  if (typeof conversationId !== "string" || !conversationId.trim()) {
+    throw new BadRequestError("conversationId is required when quarantineId is not provided");
+  }
+
+  if (typeof receiverDeviceId !== "string" || !receiverDeviceId.trim()) {
+    throw new BadRequestError("receiverDeviceId is required when quarantineId is not provided");
+  }
+
+  if (typeof messageId !== "string" || !messageId.trim()) {
+    throw new BadRequestError("messageId is required when quarantineId is not provided");
+  }
+
+  return {
+    conversationId: conversationId.trim(),
+    receiverDeviceId: receiverDeviceId.trim(),
+    messageId: messageId.trim(),
+  };
 }
 
 function validateRegisterPayload(body: unknown): { username: string; displayName: string; password: string } {
@@ -1091,6 +1131,35 @@ const server = createServer(async (req, res) => {
   if (req.method === "GET" && requestUrl.pathname === "/health") {
     sendJson(res, 200, { status: "ok", meta: buildResponseMeta() });
     return;
+  }
+
+  if (IS_DEV_MODE && req.method === "POST" && requestUrl.pathname === "/dev/ratchet/message-envelopes/delete") {
+    try {
+      const body = await parseJsonBody(req);
+      const payload = validateDevDeleteMessageEnvelopePayload(body);
+      const result = ratchetSessionRepository.deleteEnvelopeAndOrderingForDebug({
+        envelopeId: payload.quarantineId,
+        conversationId: payload.conversationId,
+        receiverDeviceId: payload.receiverDeviceId,
+        messageId: payload.messageId,
+      });
+
+      sendJson(res, 200, {
+        ok: true,
+        removedEnvelopes: result.removedEnvelopes,
+        removedOrderingRows: result.removedOrderingRows,
+      });
+      return;
+    } catch (error) {
+      if (error instanceof BadRequestError) {
+        sendJson(res, 400, { code: "VALIDATION_ERROR", message: error.message });
+        return;
+      }
+
+      console.error("Unexpected error during dev envelope deletion", error);
+      sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+      return;
+    }
   }
 
   if (req.method === "POST" && requestUrl.pathname === "/auth/register") {

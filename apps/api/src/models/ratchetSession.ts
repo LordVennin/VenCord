@@ -448,4 +448,95 @@ export class RatchetSessionRepository {
       )
       .all(input.receiverDeviceId, input.senderDeviceId, input.afterMessageCounter) as DeliveryOrderingMetadata[];
   }
+
+  deleteEnvelopeAndOrderingForDebug(input: {
+    envelopeId?: string;
+    conversationId?: string;
+    receiverDeviceId?: string;
+    messageId?: string;
+  }): { removedEnvelopes: number; removedOrderingRows: number } {
+    const hasEnvelopeId = typeof input.envelopeId === "string" && input.envelopeId.trim().length > 0;
+    const hasMessageTuple =
+      typeof input.conversationId === "string" &&
+      input.conversationId.trim().length > 0 &&
+      typeof input.receiverDeviceId === "string" &&
+      input.receiverDeviceId.trim().length > 0 &&
+      typeof input.messageId === "string" &&
+      input.messageId.trim().length > 0;
+
+    if (!hasEnvelopeId && !hasMessageTuple) {
+      throw new Error("deleteEnvelopeAndOrderingForDebug requires envelopeId or conversationId + receiverDeviceId + messageId");
+    }
+
+    return this.db.transaction(() => {
+      const targetRows = hasEnvelopeId
+        ? (this.db
+            .prepare(
+              `
+                SELECT
+                  id,
+                  conversation_id as conversationId,
+                  receiver_device_id as receiverDeviceId,
+                  message_id as messageId
+                FROM message_envelopes
+                WHERE id = ?
+              `,
+            )
+            .all(input.envelopeId?.trim()) as Array<{ id: string; conversationId: string; receiverDeviceId: string; messageId: string }>)
+        : (this.db
+            .prepare(
+              `
+                SELECT
+                  id,
+                  conversation_id as conversationId,
+                  receiver_device_id as receiverDeviceId,
+                  message_id as messageId
+                FROM message_envelopes
+                WHERE conversation_id = ?
+                  AND receiver_device_id = ?
+                  AND message_id = ?
+              `,
+            )
+            .all(input.conversationId?.trim(), input.receiverDeviceId?.trim(), input.messageId?.trim()) as Array<{
+            id: string;
+            conversationId: string;
+            receiverDeviceId: string;
+            messageId: string;
+          }>);
+
+      let removedOrderingRows = 0;
+
+      for (const row of targetRows) {
+        const orderingResult = this.db
+          .prepare(
+            `
+              DELETE FROM message_delivery_ordering
+              WHERE conversation_id = ?
+                AND receiver_device_id = ?
+                AND message_id = ?
+            `,
+          )
+          .run(row.conversationId, row.receiverDeviceId, row.messageId);
+        removedOrderingRows += Number(orderingResult.changes ?? 0);
+      }
+
+      const envelopeResult = hasEnvelopeId
+        ? this.db.prepare("DELETE FROM message_envelopes WHERE id = ?").run(input.envelopeId?.trim())
+        : this.db
+            .prepare(
+              `
+                DELETE FROM message_envelopes
+                WHERE conversation_id = ?
+                  AND receiver_device_id = ?
+                  AND message_id = ?
+              `,
+            )
+            .run(input.conversationId?.trim(), input.receiverDeviceId?.trim(), input.messageId?.trim());
+
+      return {
+        removedEnvelopes: Number(envelopeResult.changes ?? 0),
+        removedOrderingRows,
+      };
+    })();
+  }
 }
