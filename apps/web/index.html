@@ -3227,6 +3227,10 @@
         const handshakeId = typeof session.handshakeId === "string" ? session.handshakeId.trim() : "";
         const expectedKeySessionPrefix = buildExpectedInboundPrekeySessionRefPrefix(session);
 
+        if (!inboundKeySessionRef) {
+          return false;
+        }
+
         if (inboundKeySessionRef && handshakeId) {
           const keySessionRefMatchesHandshake =
             inboundKeySessionRef === handshakeId ||
@@ -3265,11 +3269,19 @@
           return false;
         }
 
+        if (resolvedInboundAlgorithm && !sessionPrekeyRecord?.algorithm) {
+          return false;
+        }
+
         if (
           Number.isSafeInteger(resolvedInboundSignedPrekeyKeyId) &&
           Number.isSafeInteger(sessionPrekeyRecord?.signedPrekeyKeyId) &&
           resolvedInboundSignedPrekeyKeyId !== sessionPrekeyRecord.signedPrekeyKeyId
         ) {
+          return false;
+        }
+
+        if (Number.isSafeInteger(resolvedInboundSignedPrekeyKeyId) && !Number.isSafeInteger(sessionPrekeyRecord?.signedPrekeyKeyId)) {
           return false;
         }
 
@@ -3288,6 +3300,15 @@
           typeof sessionPrekeyRecord?.senderEphemeralPublicKey === "string" &&
           sessionPrekeyRecord.senderEphemeralPublicKey &&
           resolvedInboundSenderEphemeralPublicKey !== sessionPrekeyRecord.senderEphemeralPublicKey
+        ) {
+          return false;
+        }
+
+        if (
+          resolvedInboundSenderEphemeralPublicKey &&
+          (!sessionPrekeyRecord ||
+            typeof sessionPrekeyRecord.senderEphemeralPublicKey !== "string" ||
+            !sessionPrekeyRecord.senderEphemeralPublicKey)
         ) {
           return false;
         }
