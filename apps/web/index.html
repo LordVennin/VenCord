@@ -453,6 +453,7 @@
       const LEGACY_SESSION_MIGRATION_NOTICE_KEY = "handoff_migration_note_v2_shown";
       const DEVICE_KEY_UPDATE_RESET_NOTICE_KEY = "device_key_update_reset_notice_v1";
       const DEVICE_KEY_UPDATE_RESET_NOTICE_MESSAGE = "Encryption session was reset due to a local device key update. Next send will bootstrap a fresh secure session.";
+      const LOCAL_ENCRYPTION_RESET_BANNER_MESSAGE = "local encryption state reset; next send will establish a fresh session.";
       const PREKEY_RUNTIME_PLACEHOLDER_TOKEN = "__ENABLE_PREKEY_SESSIONS__";
       const RUNTIME_ENV = window.__APP_RUNTIME_ENV__ ?? {};
       const STATIC_RUNTIME_ENV = window.__APP_RUNTIME_ENV_BOOTSTRAP__ ?? window.__STATIC_RUNTIME_ENV__ ?? {};
@@ -989,6 +990,27 @@
           transaction.onerror = () => db.close();
           transaction.onabort = () => db.close();
         });
+      }
+
+      async function resetLocalEncryptionStateForConversationPair(conversationId, localDeviceId, remoteDeviceId) {
+        const existing = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+        const outboundQueue = normalizeOutboundQueue(existing);
+        const queuedEntriesRemoved = outboundQueue.filter((entry) => entry.state !== "delivered").length;
+        const keySessionRefsCleared = new Set(
+          outboundQueue
+            .map((entry) => (typeof entry?.keySessionRef === "string" ? entry.keySessionRef.trim() : ""))
+            .filter(Boolean)
+        );
+
+        await clearStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+        queueDeviceKeyUpdateResetNotice(LOCAL_ENCRYPTION_RESET_BANNER_MESSAGE);
+
+        return {
+          hadHandshakeRecord: Boolean(existing),
+          hadPrekeyRecord: Boolean(readStoredPrekeyRecord(existing)),
+          queuedEntriesRemoved,
+          keySessionRefsCleared: keySessionRefsCleared.size,
+        };
       }
 
       async function clearStoredHandshakeSessionsForLocalDevice(localDeviceId) {
@@ -1587,6 +1609,20 @@
           failureReason: typeof metadata?.failureReason === "string" ? metadata.failureReason : "",
           retryAttempts: Number.isFinite(Number(metadata?.retryAttempts)) ? Math.max(0, Number(metadata.retryAttempts)) : 0,
         };
+      }
+
+      function getInboundLegacyInvalidEnvelopeIds(session) {
+        if (!Array.isArray(session?.inboundLegacyInvalidEnvelopeIds)) {
+          return [];
+        }
+
+        return session.inboundLegacyInvalidEnvelopeIds
+          .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
+          .filter(Boolean);
+      }
+
+      function isLegacyInvalidStrictPrekeyEnvelope(metadata) {
+        return Boolean(metadata?.shouldEnforceStrictMetadata && (!metadata.establishedSession || typeof metadata.establishedSession !== "object"));
       }
 
       function getSessionSupportMetadata(session) {
@@ -5401,9 +5437,9 @@
 
           try {
             setChatError("");
-            await clearStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
+            await resetLocalEncryptionStateForConversationPair(conversationId, localDeviceId, selectedRecipientDeviceId);
             setShowSessionResetHint(false);
-            setChatStatus("Session reset. Next send will re-establish encryption session.");
+            setChatStatus(LOCAL_ENCRYPTION_RESET_BANNER_MESSAGE);
             await refreshConversationDeliveryBadges(localDeviceId, selectedRecipientDeviceId);
           } catch (error) {
             setChatError(error instanceof Error ? error.message : "Unable to reset encrypted session.");
@@ -5601,6 +5637,8 @@
             const envelopes = Array.isArray(body.envelopes) ? body.envelopes : [];
             const nextMessages = [];
             const discoveredConversationIds = new Set();
+            const legacyInvalidEnvelopeIds = new Set(getInboundLegacyInvalidEnvelopeIds(session));
+            let sawNewLegacyInvalidEnvelope = false;
 
             for (const entry of envelopes) {
               const envelope = entry?.envelope;
@@ -5618,6 +5656,19 @@
               }
 
               const inboundPrekeyMetadata = getInboundPrekeyBootstrapMetadata(envelope);
+              const envelopeId = typeof envelope?.aad?.messageId === "string" ? envelope.aad.messageId : "";
+
+              if (legacyInvalidEnvelopeIds.has(envelopeId)) {
+                continue;
+              }
+
+              if (isLegacyInvalidStrictPrekeyEnvelope(inboundPrekeyMetadata)) {
+                if (envelopeId) {
+                  legacyInvalidEnvelopeIds.add(envelopeId);
+                  sawNewLegacyInvalidEnvelope = true;
+                }
+                continue;
+              }
 
               if (
                 (!session || session.stage !== "established") &&
@@ -5672,9 +5723,15 @@
                   failureReason: "",
                   retryAttempts: 0,
                 },
+                inboundLegacyInvalidEnvelopeIds: Array.from(legacyInvalidEnvelopeIds),
               });
               setMessages((current) => [...current, ...nextMessages]);
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
+            } else if (sawNewLegacyInvalidEnvelope && session) {
+              await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
+                ...session,
+                inboundLegacyInvalidEnvelopeIds: Array.from(legacyInvalidEnvelopeIds),
+              });
             }
 
             let preferredConversationId = conversationId;
