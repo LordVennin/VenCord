@@ -2311,6 +2311,13 @@ const server = createServer(async (req, res) => {
         const body = await parseJsonBody(req);
         const { receiverDeviceId, envelope, messageId, timestampBucket, ratchet } = validateEncryptedEnvelopePayload(body);
         const conversationId = decodeURIComponent(conversationMessageMatch[1] ?? "").trim();
+        console.info("[message-store-query]", {
+          conversationId,
+          receiverDeviceId,
+          senderDeviceId: deviceContext.deviceId,
+          messageId,
+          keySessionRef: envelope?.keySessionRef || "",
+        });
 
         if (!conversationId) {
           throw new BadRequestError("conversation id is required");
@@ -2359,6 +2366,14 @@ const server = createServer(async (req, res) => {
         });
 
         if (existingEnvelope) {
+          console.info("[message-store-result]", {
+            conversationId,
+            receiverDeviceId,
+            senderDeviceId: deviceContext.deviceId,
+            rowCount: 1,
+            idempotent: true,
+          });
+
           sendJson(res, 200, {
             ack: "stored",
             idempotent: true,
@@ -2412,6 +2427,14 @@ const server = createServer(async (req, res) => {
           keyEpoch: ratchet.keyEpoch,
           messageCounter: ratchet.messageCounter,
           receiveCounterHint: ratchet.receiveCounterHint,
+        });
+
+        console.info("[message-store-result]", {
+          conversationId,
+          receiverDeviceId,
+          senderDeviceId: deviceContext.deviceId,
+          rowCount: 1,
+          idempotent: false,
         });
 
         sendJson(res, 201, {
@@ -2555,11 +2578,27 @@ const server = createServer(async (req, res) => {
       const consume = requestUrl.searchParams.get("consume")?.trim().toLowerCase() !== "false";
 
       try {
+        console.info("[message-list-query]", {
+          conversationId,
+          receiverDeviceId: deviceContext.deviceId,
+          senderDeviceId: senderDeviceId || undefined,
+          cursorToken: cursorToken || undefined,
+          consume,
+        });
+
         const result = ratchetSessionRepository.listEncryptedEnvelopesForReceiver({
           receiverDeviceId: deviceContext.deviceId,
           conversationId,
           senderDeviceId: senderDeviceId || undefined,
           cursorToken: cursorToken || undefined,
+          consume,
+        });
+
+        console.info("[message-list-result]", {
+          conversationId,
+          receiverDeviceId: deviceContext.deviceId,
+          senderDeviceId: senderDeviceId || undefined,
+          rowCount: result.envelopes.length,
           consume,
         });
 
