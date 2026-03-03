@@ -273,7 +273,7 @@ test("recipient sees first inbound conversation in sidebar without manual start 
   await receiverContext.close();
 });
 
-test("near-simultaneous sends do not create stale legacy quarantine for newly generated envelopes", async (t) => {
+test("both users sending first messages concurrently reconciles sessions without decrypt drift", async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "web-prekey-race-test-db-"));
   const databasePath = join(tempDir, "api.sqlite");
 
@@ -365,6 +365,39 @@ test("near-simultaneous sends do not create stale legacy quarantine for newly ge
   );
   await assert.rejects(alicePage.waitForSelector('text=Session keys are out of sync', { timeout: 1_500 }), /Timeout/);
   await assert.rejects(bobPage.waitForSelector('text=Session keys are out of sync', { timeout: 1_500 }), /Timeout/);
+  await assert.rejects(
+    alicePage.waitForSelector('text=Unable to decrypt inbound message. Session keys are out of sync; re-initiate the conversation handshake.', { timeout: 1_500 }),
+    /Timeout/
+  );
+  await assert.rejects(
+    bobPage.waitForSelector('text=Unable to decrypt inbound message. Session keys are out of sync; re-initiate the conversation handshake.', { timeout: 1_500 }),
+    /Timeout/
+  );
+
+  await alicePage.fill('textarea[placeholder="Write encrypted message"]', "alice second");
+  await bobPage.fill('textarea[placeholder="Write encrypted message"]', "bob second");
+  await Promise.all([
+    alicePage.click('button:has-text("Queue encrypted")'),
+    bobPage.click('button:has-text("Queue encrypted")'),
+  ]);
+
+  await Promise.all([
+    alicePage.click('button:has-text("Sync inbound")'),
+    bobPage.click('button:has-text("Sync inbound")'),
+  ]);
+
+  await alicePage.waitForSelector('.message-item:not(.me):has-text("bob second")', { timeout: 20_000 });
+  await bobPage.waitForSelector('.message-item:not(.me):has-text("alice second")', { timeout: 20_000 });
+
+  await Promise.all([
+    alicePage.click('button:has-text("Sync inbound")'),
+    bobPage.click('button:has-text("Sync inbound")'),
+  ]);
+
+  const alicePeerMessageCount = await alicePage.locator('.message-item:not(.me)').count();
+  const bobPeerMessageCount = await bobPage.locator('.message-item:not(.me)').count();
+  assert.equal(alicePeerMessageCount, 2);
+  assert.equal(bobPeerMessageCount, 2);
 
   await aliceContext.close();
   await bobContext.close();
