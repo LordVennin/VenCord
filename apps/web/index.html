@@ -4915,6 +4915,8 @@
         const [chatError, setChatError] = useState("");
         const [replayDropWarning, setReplayDropWarning] = useState("");
         const [inboundPrekeyMetadataDebug, setInboundPrekeyMetadataDebug] = useState(null);
+        const [inboundFallbackUnfilteredFetchCount, setInboundFallbackUnfilteredFetchCount] = useState(0);
+        const [inboundFallbackUnfilteredFetchUsed, setInboundFallbackUnfilteredFetchUsed] = useState(false);
         const [showSessionResetHint, setShowSessionResetHint] = useState(false);
         const [isSendingMessage, setIsSendingMessage] = useState(false);
         const [deliveryBadges, setDeliveryBadges] = useState([]);
@@ -6002,6 +6004,24 @@
           }
         }
 
+        async function fetchConversationEnvelopesWithFallback(fetchConversationEnvelopes, preferredSenderDeviceId) {
+          const filteredResult = await fetchConversationEnvelopes(preferredSenderDeviceId);
+
+          if (filteredResult.count > 0) {
+            return {
+              ...filteredResult,
+              usedFallbackUnfilteredFetch: false,
+            };
+          }
+
+          const unfilteredResult = await fetchConversationEnvelopes();
+
+          return {
+            ...unfilteredResult,
+            usedFallbackUnfilteredFetch: true,
+          };
+        }
+
         async function pollConversationMessages() {
           if (inboundSyncInFlightRef.current) {
             return;
@@ -6025,6 +6045,7 @@
           async function runInboundSyncOnce() {
             setChatError("");
             setInboundPrekeyMetadataDebug(null);
+            setInboundFallbackUnfilteredFetchUsed(false);
             const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(recipient.publicKey);
             const reconciled = await reconcileOutboundQueue(conversationId, localDeviceId, selectedRecipientDeviceId);
             let session = reconciled.session || (await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId));
@@ -6083,14 +6104,31 @@
                 throw new Error(body && typeof body.message === "string" ? body.message : "Unable to fetch encrypted messages.");
               }
 
-              return Array.isArray(body.envelopes) ? body.envelopes : [];
+              const envelopes = Array.isArray(body.envelopes) ? body.envelopes : [];
+
+              return {
+                count: Number.isSafeInteger(body.count) ? body.count : envelopes.length,
+                envelopes,
+              };
             }
 
-            let envelopes = await fetchConversationEnvelopes(selectedRecipientDeviceId);
+            const {
+              count: envelopeCount,
+              envelopes,
+              usedFallbackUnfilteredFetch,
+            } = await fetchConversationEnvelopesWithFallback(fetchConversationEnvelopes, selectedRecipientDeviceId);
 
-            if (envelopes.length === 0) {
-              envelopes = await fetchConversationEnvelopes();
+            if (usedFallbackUnfilteredFetch) {
+              setInboundFallbackUnfilteredFetchUsed(true);
+              setInboundFallbackUnfilteredFetchCount((current) => current + 1);
+              console.debug("[inbound-poll-fallback-unfiltered-fetch]", {
+                conversationId,
+                selectedRecipientDeviceId,
+                localDeviceId,
+                unfilteredCount: envelopeCount,
+              });
             }
+
             const nextMessages = [];
             const discoveredConversationIds = new Set();
             const legacyInvalidEnvelopeIds = new Set(getInboundLegacyInvalidEnvelopeIds(session));
@@ -6693,6 +6731,16 @@
                         { className: "status-badge-row" },
                         deliveryBadges.map((badge) =>
                           React.createElement("span", { key: badge.key, className: `status-badge ${badge.className}` }, badge.label)
+                        )
+                      ),
+                    inboundFallbackUnfilteredFetchUsed &&
+                      React.createElement(
+                        "div",
+                        { className: "status-badge-row" },
+                        React.createElement(
+                          "span",
+                          { className: "status-badge queued" },
+                          `Inbound fallback used (#${inboundFallbackUnfilteredFetchCount})`
                         )
                       ),
                     chatStatus && React.createElement("div", { className: "success-box" }, chatStatus),
