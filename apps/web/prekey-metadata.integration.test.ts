@@ -72,7 +72,7 @@ async function selectFirstRecipientDevice(page: Page): Promise<void> {
   });
 }
 
-test("prekey-established envelope includes metadata and enables receiver derive+respond", async (t) => {
+test("first inbound prekey envelope derives receiver session and decrypts without reset", async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "web-prekey-test-db-"));
   const databasePath = join(tempDir, "api.sqlite");
 
@@ -150,23 +150,85 @@ test("prekey-established envelope includes metadata and enables receiver derive+
     envelope?: {
       metadata?: {
         prekeyMetadataVersion?: number;
-        prekey?: { metadataVersion?: number; senderEphemeralPublicKey?: string; signedPrekeyKeyId?: number };
+        prekey?: {
+          metadataVersion?: number;
+          algorithm?: string;
+          senderEphemeralPublicKey?: string;
+          signedPrekeyKeyId?: number;
+          oneTimePrekeyKeyId?: number;
+          establishedSession?: {
+            metadataVersion?: number;
+            algorithm?: string;
+            senderEphemeralPublicKey?: string;
+            signedPrekeyKeyId?: number;
+            oneTimePrekeyKeyId?: number;
+          };
+        };
       };
-      prekeyBootstrap?: { senderEphemeralPublicKey?: string; signedPrekeyKeyId?: number };
+      prekeyBootstrap?: {
+        algorithm?: string;
+        senderEphemeralPublicKey?: string;
+        signedPrekeyKeyId?: number;
+        oneTimePrekeyKeyId?: number;
+        establishedSession?: {
+          metadataVersion?: number;
+          algorithm?: string;
+          senderEphemeralPublicKey?: string;
+          signedPrekeyKeyId?: number;
+          oneTimePrekeyKeyId?: number;
+        };
+      };
     };
   };
 
   assert.equal(outboundBody.envelope?.metadata?.prekeyMetadataVersion, 1);
   assert.equal(outboundBody.envelope?.metadata?.prekey?.metadataVersion, 1);
+  assert.equal(outboundBody.envelope?.metadata?.prekey?.algorithm, "x25519");
   assert.equal(typeof outboundBody.envelope?.metadata?.prekey?.senderEphemeralPublicKey, "string");
   assert.equal(typeof outboundBody.envelope?.metadata?.prekey?.signedPrekeyKeyId, "number");
+  assert.equal(outboundBody.envelope?.prekeyBootstrap?.algorithm, "x25519");
   assert.equal(typeof outboundBody.envelope?.prekeyBootstrap?.senderEphemeralPublicKey, "string");
+  assert.equal(typeof outboundBody.envelope?.prekeyBootstrap?.signedPrekeyKeyId, "number");
+
+  assert.equal(outboundBody.envelope?.metadata?.prekey?.establishedSession?.metadataVersion, 1);
+  assert.equal(outboundBody.envelope?.metadata?.prekey?.establishedSession?.algorithm, "x25519");
+  assert.equal(
+    outboundBody.envelope?.metadata?.prekey?.establishedSession?.senderEphemeralPublicKey,
+    outboundBody.envelope?.metadata?.prekey?.senderEphemeralPublicKey
+  );
+  assert.equal(
+    outboundBody.envelope?.metadata?.prekey?.establishedSession?.signedPrekeyKeyId,
+    outboundBody.envelope?.metadata?.prekey?.signedPrekeyKeyId
+  );
+
+  assert.equal(outboundBody.envelope?.prekeyBootstrap?.establishedSession?.metadataVersion, 1);
+  assert.equal(outboundBody.envelope?.prekeyBootstrap?.establishedSession?.algorithm, "x25519");
+  assert.equal(
+    outboundBody.envelope?.prekeyBootstrap?.establishedSession?.senderEphemeralPublicKey,
+    outboundBody.envelope?.prekeyBootstrap?.senderEphemeralPublicKey
+  );
+  assert.equal(
+    outboundBody.envelope?.prekeyBootstrap?.establishedSession?.signedPrekeyKeyId,
+    outboundBody.envelope?.prekeyBootstrap?.signedPrekeyKeyId
+  );
+
+  const metadataOtpk = outboundBody.envelope?.metadata?.prekey?.oneTimePrekeyKeyId;
+  if (typeof metadataOtpk === "number") {
+    assert.equal(outboundBody.envelope?.metadata?.prekey?.establishedSession?.oneTimePrekeyKeyId, metadataOtpk);
+    assert.equal(outboundBody.envelope?.prekeyBootstrap?.oneTimePrekeyKeyId, metadataOtpk);
+    assert.equal(outboundBody.envelope?.prekeyBootstrap?.establishedSession?.oneTimePrekeyKeyId, metadataOtpk);
+  }
 
   await receiverPage.waitForSelector(`.conversation-list-item:has-text("@${sender}")`, { timeout: 20_000 });
   await receiverPage.locator(`.conversation-list-item:has-text("@${sender}")`).click();
   await selectFirstRecipientDevice(receiverPage);
   await receiverPage.click('button:has-text("Sync inbound")');
   await receiverPage.waitForSelector('.message-item:not(.me):has-text("bootstrap hello")', { timeout: 20_000 });
+
+  await assert.rejects(
+    receiverPage.waitForSelector('button:has-text("Reset encrypted session")', { timeout: 1_500 }),
+    /Timeout/
+  );
 
   await receiverPage.fill('textarea[placeholder="Write encrypted message"]', "bootstrap reply");
   await receiverPage.click('button:has-text("Queue encrypted")');
