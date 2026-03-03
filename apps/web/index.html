@@ -3551,6 +3551,41 @@
         };
       }
 
+      function derivePeerUsernameFromConversationId(conversationId, localUsername) {
+        const normalizedConversationId = typeof conversationId === "string" ? conversationId.trim().toLowerCase() : "";
+        const normalizedLocalUsername = typeof localUsername === "string" ? localUsername.trim().toLowerCase() : "";
+        const segments = normalizedConversationId.split(":");
+
+        if (segments.length !== 3 || segments[0] !== "dm") {
+          return "";
+        }
+
+        const firstUsername = (segments[1] || "").trim();
+        const secondUsername = (segments[2] || "").trim();
+
+        if (!firstUsername || !secondUsername) {
+          return "";
+        }
+
+        if (firstUsername === normalizedLocalUsername && secondUsername !== normalizedLocalUsername) {
+          return secondUsername;
+        }
+
+        if (secondUsername === normalizedLocalUsername && firstUsername !== normalizedLocalUsername) {
+          return firstUsername;
+        }
+
+        if (firstUsername !== normalizedLocalUsername) {
+          return firstUsername;
+        }
+
+        if (secondUsername !== normalizedLocalUsername) {
+          return secondUsername;
+        }
+
+        return "";
+      }
+
       function clearStoredDeviceId() {
         if (typeof window === "undefined") {
           return;
@@ -4775,14 +4810,62 @@
                 return false;
               }
 
-              const summaries = Array.isArray(body?.conversations) ? body.conversations : [];
-              const normalized = summaries
+              const summaryConversations = Array.isArray(body?.conversations) ? body.conversations : [];
+              const discoveredConversations = [];
+              const localDeviceId = readStoredDeviceId();
+              const installationId = getOrCreateInstallationId();
+
+              if (localDeviceId && installationId) {
+                const inboxResponse = await fetch(
+                  `/devices/${encodeURIComponent(localDeviceId)}/inbox?installationId=${encodeURIComponent(installationId)}`,
+                  { headers: { "x-device-id": localDeviceId } }
+                );
+                const inboxBody = await inboxResponse.json().catch(() => ({}));
+
+                if (inboxResponse.ok) {
+                  const inboxEnvelopes = Array.isArray(inboxBody?.envelopes) ? inboxBody.envelopes : [];
+
+                  for (const entry of inboxEnvelopes) {
+                    const envelopeConversationId =
+                      typeof entry?.conversationId === "string"
+                        ? entry.conversationId.trim().toLowerCase()
+                        : typeof entry?.envelope?.aad?.conversationId === "string"
+                          ? entry.envelope.aad.conversationId.trim().toLowerCase()
+                          : "";
+
+                    if (!envelopeConversationId) {
+                      continue;
+                    }
+
+                    const peerUsername = derivePeerUsernameFromConversationId(envelopeConversationId, localUsername);
+                    discoveredConversations.push({
+                      conversationId: envelopeConversationId,
+                      username: peerUsername,
+                      displayName: peerUsername || envelopeConversationId,
+                      updatedAt: typeof entry?.createdAt === "string" && entry.createdAt.trim() ? entry.createdAt : new Date().toISOString(),
+                    });
+                  }
+                }
+              }
+
+              const normalized = [...summaryConversations, ...discoveredConversations]
                 .map((entry) => normalizeConversationRecord(entry))
                 .filter((entry) => entry !== null)
                 .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+              const deduped = [];
+              const seenConversationIds = new Set();
 
-              setConversationList(normalized);
-              const normalizedIds = new Set(normalized.map((entry) => entry.conversationId));
+              for (const entry of normalized) {
+                if (seenConversationIds.has(entry.conversationId)) {
+                  continue;
+                }
+
+                seenConversationIds.add(entry.conversationId);
+                deduped.push(entry);
+              }
+
+              setConversationList(deduped);
+              const normalizedIds = new Set(deduped.map((entry) => entry.conversationId));
               setPendingConversationTargets((current) => {
                 const next = new Map(current);
                 normalizedIds.forEach((id) => next.delete(id));
@@ -4797,7 +4880,11 @@
                   return preferredConversationId;
                 }
 
-                return current || normalized[0]?.conversationId || "";
+                if (!current) {
+                  return deduped[0]?.conversationId || "";
+                }
+
+                return current;
               });
               return true;
             } catch {
@@ -5513,9 +5600,18 @@
 
             const envelopes = Array.isArray(body.envelopes) ? body.envelopes : [];
             const nextMessages = [];
+            const discoveredConversationIds = new Set();
 
             for (const entry of envelopes) {
               const envelope = entry?.envelope;
+
+              if (envelope?.aad?.conversationId && typeof envelope.aad.conversationId === "string") {
+                const discoveredConversationId = envelope.aad.conversationId.trim().toLowerCase();
+
+                if (discoveredConversationId) {
+                  discoveredConversationIds.add(discoveredConversationId);
+                }
+              }
 
               if (!envelope || !envelope.aad || messages.some((item) => item.id === envelope.aad.messageId)) {
                 continue;
@@ -5581,8 +5677,14 @@
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
             }
 
+            let preferredConversationId = conversationId;
+
+            if (!selectedConversationId) {
+              preferredConversationId = Array.from(discoveredConversationIds)[0] || conversationId;
+            }
+
             await refreshConversationSummaries({
-              preferredConversationId: conversationId,
+              preferredConversationId,
             });
           }
 

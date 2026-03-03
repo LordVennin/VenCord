@@ -220,11 +220,15 @@ test("recipient sees first inbound conversation in sidebar without manual start 
   }
 
   await receiverPage.waitForSelector(`.conversation-list-item:has-text("@${sender}")`, { timeout: 20_000 });
-  await receiverPage.waitForFunction(() => {
+  await receiverPage.waitForFunction((expectedSender) => {
+    const activeConversation = document.querySelector(".conversation-list-item.active");
     const conversationIdLabel = Array.from(document.querySelectorAll(".timestamp")).find((entry) => entry.textContent?.startsWith("Conversation ID:"));
-    return Boolean(conversationIdLabel && !conversationIdLabel.textContent?.includes("Unavailable"));
-  });
-  await receiverPage.locator(`.conversation-list-item:has-text("@${sender}")`).click();
+    return Boolean(
+      activeConversation?.textContent?.includes(`@${expectedSender}`) &&
+      conversationIdLabel &&
+      !conversationIdLabel.textContent?.includes("Unavailable")
+    );
+  }, sender);
   await selectFirstRecipientDevice(receiverPage);
   await receiverPage.click('button:has-text("Sync inbound")');
   await receiverPage.waitForSelector('.message-item:not(.me):has-text("bootstrap hello")', { timeout: 20_000 });
