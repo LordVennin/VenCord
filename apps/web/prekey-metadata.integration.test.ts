@@ -239,11 +239,131 @@ test("recipient sees first inbound conversation in sidebar without manual start 
   );
 
   await receiverPage.fill('textarea[placeholder="Write encrypted message"]', "bootstrap reply");
+  const receiverOutboundRequestPromise = receiverPage.waitForRequest((request) => {
+    if (request.method() !== "POST") return false;
+    if (!/\/conversations\/[^/]+\/messages/.test(new URL(request.url()).pathname)) return false;
+    const payload = request.postDataJSON() as { envelope?: { metadata?: { prekeySession?: boolean } } };
+    return payload?.envelope?.metadata?.prekeySession !== true;
+  });
   await receiverPage.click('button:has-text("Queue encrypted")');
+  const receiverOutboundBody = receiverOutboundRequestPromise.then((request) =>
+    request.postDataJSON() as {
+      envelope?: {
+        keySessionRef?: string;
+        metadata?: {
+          prekeySession?: boolean;
+          prekeyMetadataVersion?: number;
+          prekey?: unknown;
+        };
+      };
+    }
+  );
+  const receiverOutboundEnvelope = (await receiverOutboundBody).envelope;
+  assert.equal(receiverOutboundEnvelope?.metadata?.prekeySession, undefined);
+  assert.equal(receiverOutboundEnvelope?.metadata?.prekeyMetadataVersion, undefined);
+  assert.equal(receiverOutboundEnvelope?.metadata?.prekey, undefined);
+  assert.equal(typeof receiverOutboundEnvelope?.keySessionRef, "string");
+  assert.equal(receiverOutboundEnvelope?.keySessionRef?.includes(":spk:"), false);
+  assert.equal(receiverOutboundEnvelope?.keySessionRef?.includes(":otpk:"), false);
 
   await senderPage.click('button:has-text("Sync inbound")');
   await senderPage.waitForSelector('.message-item:not(.me):has-text("bootstrap reply")', { timeout: 20_000 });
 
   await senderContext.close();
   await receiverContext.close();
+});
+
+test("near-simultaneous sends do not create stale legacy quarantine for newly generated envelopes", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "web-prekey-race-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const apiProcess = spawn("node", ["--experimental-strip-types", "apps/api/src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      HOST: "127.0.0.1",
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+      PREKEYS_ENABLED: "true",
+    },
+    stdio: "pipe",
+  });
+
+  const webProcess = spawn("node", ["--experimental-strip-types", "apps/web/server.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      HOST: "127.0.0.1",
+      PORT: String(WEB_PORT),
+      API_BASE_URL: API_BASE,
+      ENABLE_PREKEY_SESSIONS: "true",
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  t.after(() => {
+    apiProcess.kill("SIGTERM");
+    webProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  await waitForOk(`${API_BASE}/health`);
+  await waitForOk(`${WEB_BASE}/login`);
+
+  const alice = `alice_${Date.now()}`;
+  const bob = `bob_${Date.now()}`;
+  await registerUser(alice);
+  await registerUser(bob);
+
+  const browser = await chromium.launch({ headless: true });
+  t.after(async () => {
+    await browser.close();
+  });
+
+  const aliceContext = await browser.newContext();
+  const bobContext = await browser.newContext();
+  const alicePage = await aliceContext.newPage();
+  const bobPage = await bobContext.newPage();
+
+  await loginAndReachApp(alicePage, alice);
+  await loginAndReachApp(bobPage, bob);
+
+  await alicePage.fill('input[placeholder="Search by username or display name"]', bob);
+  await alicePage.waitForSelector(`.search-result-item:has-text("@${bob}")`);
+  await alicePage.locator(`.search-result-item:has-text("@${bob}") button:has-text("Start conversation")`).click();
+  await alicePage.waitForSelector(`.conversation-list-item:has-text("@${bob}")`);
+  await alicePage.locator(`.conversation-list-item:has-text("@${bob}")`).click();
+  await selectFirstRecipientDevice(alicePage);
+
+  await bobPage.waitForSelector(`.conversation-list-item:has-text("@${alice}")`, { timeout: 20_000 });
+  await bobPage.locator(`.conversation-list-item:has-text("@${alice}")`).click();
+  await selectFirstRecipientDevice(bobPage);
+
+  await alicePage.fill('textarea[placeholder="Write encrypted message"]', "alice first");
+  await bobPage.fill('textarea[placeholder="Write encrypted message"]', "bob first");
+  await Promise.all([
+    alicePage.click('button:has-text("Queue encrypted")'),
+    bobPage.click('button:has-text("Queue encrypted")'),
+  ]);
+
+  await Promise.all([
+    alicePage.click('button:has-text("Sync inbound")'),
+    bobPage.click('button:has-text("Sync inbound")'),
+  ]);
+
+  await alicePage.waitForSelector('.message-item:not(.me):has-text("bob first")', { timeout: 20_000 });
+  await bobPage.waitForSelector('.message-item:not(.me):has-text("alice first")', { timeout: 20_000 });
+  await assert.rejects(
+    alicePage.waitForSelector('text=stale legacy envelope quarantined; ask sender to resend this message.', { timeout: 1_500 }),
+    /Timeout/
+  );
+  await assert.rejects(
+    bobPage.waitForSelector('text=stale legacy envelope quarantined; ask sender to resend this message.', { timeout: 1_500 }),
+    /Timeout/
+  );
+
+  await aliceContext.close();
+  await bobContext.close();
 });
