@@ -1912,11 +1912,20 @@
       }
 
       class InboundPrekeyEnvelopeMetadataError extends Error {
-        constructor({ envelopeId, keySessionRef, messageId = "", missingFields = [], strictMetadataVersion = null, envelopeOrigin = "queue_replay" }) {
+        constructor({
+          envelopeId,
+          keySessionRef,
+          messageId = "",
+          missingFields = [],
+          strictMetadataVersion = null,
+          envelopeOrigin = "queue_replay",
+          metadataClass = "unknown_prekey_metadata",
+        }) {
           const envelopeLabel = envelopeId || "unknown-envelope";
           const keySessionLabel = keySessionRef || "unknown-key-session-ref";
           const missingFieldsLabel = missingFields.length > 0 ? `missing fields: ${missingFields.join(", ")}. ` : "";
-          const classifiedAsLegacy = strictMetadataVersion !== PREKEY_ENVELOPE_METADATA_STRICT_VERSION;
+          const classifiedAsLegacy =
+            metadataClass === "legacy_prekey_metadata" || strictMetadataVersion !== PREKEY_ENVELOPE_METADATA_STRICT_VERSION;
           const userHint = classifiedAsLegacy
             ? "stale legacy envelope; ask sender to resend"
             : "current sender bug: missing required prekey metadata.";
@@ -1933,6 +1942,7 @@
           this.missingFields = missingFields;
           this.strictMetadataVersion = strictMetadataVersion;
           this.envelopeOrigin = envelopeOrigin;
+          this.metadataClass = metadataClass;
           this.isLegacyEnvelope = classifiedAsLegacy;
           this.isStaleLegacyQueueReplayEnvelope =
             this.isLegacyEnvelope && this.envelopeOrigin === "queue_replay" && this.missingFields.includes("establishedSession");
@@ -3011,6 +3021,14 @@
               : null;
         const strictMetadataVersion = Number.isSafeInteger(strictMetadataVersionRaw) ? strictMetadataVersionRaw : null;
         const shouldEnforceStrictMetadata = strictMetadataVersion === PREKEY_ENVELOPE_METADATA_STRICT_VERSION;
+        const metadataClass =
+          shouldEnforceStrictMetadata
+            ? "strict_prekey_metadata"
+            : keySessionRefIndicatesPrekey && strictMetadataVersion === null
+              ? "legacy_prekey_metadata"
+              : indicated
+                ? "non_strict_prekey_metadata"
+                : "not_prekey_metadata";
         const senderEphemeralPublicKey =
           typeof establishedSession?.senderEphemeralPublicKey === "string"
             ? establishedSession.senderEphemeralPublicKey
@@ -3048,6 +3066,7 @@
           keySessionRef,
           strictMetadataVersion,
           shouldEnforceStrictMetadata,
+          metadataClass,
           senderEphemeralPublicKey,
           prekeyAlgorithm,
           signedPrekeyKeyId,
@@ -3092,6 +3111,7 @@
               missingFields,
               strictMetadataVersion: metadata.strictMetadataVersion,
               envelopeOrigin,
+              metadataClass: metadata.metadataClass,
             });
           }
         } else if (missingFields.length > 0) {
@@ -5868,7 +5888,7 @@
                 if (
                   inboundPrekeyMetadata.indicated &&
                   envelopeOrigin === "queue_replay" &&
-                  inboundPrekeyMetadata.strictMetadataVersion !== PREKEY_ENVELOPE_METADATA_STRICT_VERSION &&
+                  inboundPrekeyMetadata.metadataClass === "legacy_prekey_metadata" &&
                   !inboundPrekeyMetadata.establishedSession
                 ) {
                   const quarantineResult = recordStaleLegacyPrekeyEnvelope(staleLegacyQuarantineEntries, staleLegacyQuarantineId, Date.now());
@@ -5878,6 +5898,10 @@
                     idSet: new Set(staleLegacyQuarantineEntries.map((entry) => entry.id)),
                   };
                   staleLegacyQuarantineChanged = staleLegacyQuarantineChanged || quarantineResult.isNew;
+                  if (quarantineResult.isNew) {
+                    setChatError("stale legacy envelope quarantined; ask sender to resend this message.");
+                  }
+                  continue;
                 }
                 throw new InboundPrekeyEnvelopeMetadataError({
                   envelopeId: inboundPrekeyMetadata.envelopeId,
@@ -5886,6 +5910,7 @@
                   missingFields: inboundPrekeyMetadata.indicated ? ["establishedSession"] : ["session"],
                   strictMetadataVersion: inboundPrekeyMetadata.strictMetadataVersion,
                   envelopeOrigin,
+                  metadataClass: inboundPrekeyMetadata.metadataClass,
                 });
               }
 
