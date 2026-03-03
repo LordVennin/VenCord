@@ -33,6 +33,10 @@ const PREKEY_OTPK_LOW_WATERMARK = Number.parseInt(process.env.PREKEY_OTPK_LOW_WA
 const PREKEY_OTPK_TARGET_POOL_SIZE = Number.parseInt(process.env.PREKEY_OTPK_TARGET_POOL_SIZE ?? "100", 10);
 const PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS = Number.parseInt(process.env.PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS ?? "30", 10);
 const PREKEY_SIGNED_PREKEY_MAX_AGE_MS = Math.max(PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS, 1) * 24 * 60 * 60 * 1000;
+const RECIPIENT_DEVICE_LIKELY_CURRENT_WINDOW_SECONDS = Number.parseInt(
+  process.env.RECIPIENT_DEVICE_LIKELY_CURRENT_WINDOW_SECONDS ?? "300",
+  10,
+);
 const NODE_ENV = (process.env.NODE_ENV ?? "").trim().toLowerCase();
 const IS_DEV_OR_TEST_MODE = NODE_ENV === "development" || NODE_ENV === "test";
 const DEV_ADMIN_TOKEN = (process.env.DEV_ADMIN_TOKEN ?? "").trim();
@@ -102,6 +106,18 @@ function buildResponseMeta(): {
     },
     prekeyPolicy: getPrekeyPolicy(),
   };
+}
+
+function isLikelyCurrentRecipientDevice(lastSeenAt: Date, now = new Date()): boolean {
+  if (!(lastSeenAt instanceof Date) || Number.isNaN(lastSeenAt.getTime())) {
+    return false;
+  }
+
+  const configuredWindowSeconds = Number.isFinite(RECIPIENT_DEVICE_LIKELY_CURRENT_WINDOW_SECONDS)
+    ? RECIPIENT_DEVICE_LIKELY_CURRENT_WINDOW_SECONDS
+    : 300;
+  const windowSeconds = Math.max(configuredWindowSeconds, 30);
+  return now.getTime() - lastSeenAt.getTime() <= windowSeconds * 1000;
 }
 
 
@@ -2070,18 +2086,26 @@ const server = createServer(async (req, res) => {
       }
 
       const activeDevices = deviceRepository.listActiveByUserId(user.id);
+      const activeDevicesById = new Map(activeDevices.map((device) => [device.id, device]));
+      const now = new Date();
       const publicKeys = deviceKeyRepository
         .listPublicByDeviceIdsAndUserId(
           activeDevices.map((device) => device.id),
           user.id,
         )
-        .map((key) => ({
-          deviceId: key.deviceId,
-          publicKey: key.publicKey,
-          algorithm: key.algorithm,
-          fingerprint: key.fingerprint,
-          updatedAt: key.updatedAt.toISOString(),
-        }));
+        .map((key) => {
+          const matchingDevice = activeDevicesById.get(key.deviceId);
+          return {
+            deviceId: key.deviceId,
+            publicKey: key.publicKey,
+            algorithm: key.algorithm,
+            fingerprint: key.fingerprint,
+            updatedAt: key.updatedAt.toISOString(),
+            lastSeenAt: matchingDevice?.lastSeenAt?.toISOString() ?? null,
+            createdAt: matchingDevice?.createdAt?.toISOString(),
+            isLikelyCurrent: matchingDevice ? isLikelyCurrentRecipientDevice(matchingDevice.lastSeenAt, now) : false,
+          };
+        });
 
       sendJson(res, 200, {
         username: user.username,
