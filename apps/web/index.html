@@ -487,6 +487,8 @@
       const PREKEY_BRANCH_OUTCOME_MISSING_CONTEXT = "prekey_skipped_missing_context";
       const PREKEY_UNAVAILABLE_REASON_UNKNOWN = "unknown_prekey_unavailable";
       const PREKEY_ENVELOPE_METADATA_STRICT_VERSION = 1;
+      const STALE_LEGACY_PREKEY_QUARANTINE_MAX_ENTRIES = 250;
+      const STALE_LEGACY_PREKEY_QUARANTINE_TTL_MS = 1000 * 60 * 60 * 24 * 7;
       const DEFAULT_PREKEY_POLICY = {
         oneTimePrekeys: { lowWatermark: 10, targetPoolSize: 100 },
         signedPrekey: { maxAgeDays: 30 },
@@ -1639,6 +1641,87 @@
           .filter(Boolean);
       }
 
+      function normalizeStaleLegacyPrekeyEnvelopeIds(session, now = Date.now()) {
+        const source = Array.isArray(session?.staleLegacyPrekeyEnvelopeIds) ? session.staleLegacyPrekeyEnvelopeIds : [];
+        const normalized = [];
+
+        for (const entry of source) {
+          if (!entry || typeof entry !== "object") {
+            continue;
+          }
+
+          const id = typeof entry.id === "string" ? entry.id.trim() : "";
+          if (!id) {
+            continue;
+          }
+
+          const firstSeenAtMs = Number(entry.firstSeenAtMs);
+          const firstSeenAt = Number.isFinite(firstSeenAtMs) ? firstSeenAtMs : now;
+          const lastSeenAtMs = Number(entry.lastSeenAtMs);
+          const lastSeenAt = Number.isFinite(lastSeenAtMs) ? Math.max(lastSeenAtMs, firstSeenAt) : firstSeenAt;
+
+          normalized.push({
+            id,
+            firstSeenAtMs: firstSeenAt,
+            lastSeenAtMs: lastSeenAt,
+            hitCount: Number.isSafeInteger(entry.hitCount) ? Math.max(1, entry.hitCount) : 1,
+          });
+        }
+
+        const ttlCutoffMs = now - STALE_LEGACY_PREKEY_QUARANTINE_TTL_MS;
+        const activeEntries = normalized
+          .filter((entry) => entry.lastSeenAtMs >= ttlCutoffMs)
+          .sort((left, right) => right.lastSeenAtMs - left.lastSeenAtMs)
+          .slice(0, STALE_LEGACY_PREKEY_QUARANTINE_MAX_ENTRIES);
+
+        return {
+          entries: activeEntries,
+          idSet: new Set(activeEntries.map((entry) => entry.id)),
+        };
+      }
+
+      function buildStaleLegacyPrekeyEnvelopeQuarantineId({ envelopeId, keySessionRef, messageId }) {
+        const normalizedEnvelopeId = typeof envelopeId === "string" ? envelopeId.trim() : "";
+        if (normalizedEnvelopeId) {
+          return `envelope:${normalizedEnvelopeId}`;
+        }
+
+        const normalizedKeySessionRef = typeof keySessionRef === "string" ? keySessionRef.trim() : "";
+        const normalizedMessageId = typeof messageId === "string" ? messageId.trim() : "";
+        if (!normalizedKeySessionRef && !normalizedMessageId) {
+          return "";
+        }
+
+        return `fallback:${normalizedKeySessionRef || "unknown-key-session-ref"}:${normalizedMessageId || "unknown-message-id"}`;
+      }
+
+      function recordStaleLegacyPrekeyEnvelope(quarantineEntries, quarantineId, now = Date.now()) {
+        if (!quarantineId) {
+          return { entries: quarantineEntries, isNew: false };
+        }
+
+        const entries = Array.isArray(quarantineEntries) ? [...quarantineEntries] : [];
+        const existingIndex = entries.findIndex((entry) => entry && entry.id === quarantineId);
+
+        if (existingIndex >= 0) {
+          const existing = entries[existingIndex];
+          entries[existingIndex] = {
+            ...existing,
+            lastSeenAtMs: now,
+            hitCount: Number.isSafeInteger(existing?.hitCount) ? existing.hitCount + 1 : 2,
+          };
+          return { entries: normalizeStaleLegacyPrekeyEnvelopeIds({ staleLegacyPrekeyEnvelopeIds: entries }, now).entries, isNew: false };
+        }
+
+        entries.push({
+          id: quarantineId,
+          firstSeenAtMs: now,
+          lastSeenAtMs: now,
+          hitCount: 1,
+        });
+        return { entries: normalizeStaleLegacyPrekeyEnvelopeIds({ staleLegacyPrekeyEnvelopeIds: entries }, now).entries, isNew: true };
+      }
+
       function isLegacyInvalidStrictPrekeyEnvelope(metadata) {
         return Boolean(metadata?.shouldEnforceStrictMetadata && (!metadata.establishedSession || typeof metadata.establishedSession !== "object"));
       }
@@ -1829,7 +1912,7 @@
       }
 
       class InboundPrekeyEnvelopeMetadataError extends Error {
-        constructor({ envelopeId, keySessionRef, missingFields = [], strictMetadataVersion = null, envelopeOrigin = "queue_replay" }) {
+        constructor({ envelopeId, keySessionRef, messageId = "", missingFields = [], strictMetadataVersion = null, envelopeOrigin = "queue_replay" }) {
           const envelopeLabel = envelopeId || "unknown-envelope";
           const keySessionLabel = keySessionRef || "unknown-key-session-ref";
           const missingFieldsLabel = missingFields.length > 0 ? `missing fields: ${missingFields.join(", ")}. ` : "";
@@ -1846,10 +1929,13 @@
           this.userHint = userHint;
           this.envelopeId = envelopeLabel;
           this.keySessionRef = keySessionLabel;
+          this.messageId = typeof messageId === "string" ? messageId : "";
           this.missingFields = missingFields;
           this.strictMetadataVersion = strictMetadataVersion;
           this.envelopeOrigin = envelopeOrigin;
           this.isLegacyEnvelope = classifiedAsLegacy;
+          this.isStaleLegacyQueueReplayEnvelope =
+            this.isLegacyEnvelope && this.envelopeOrigin === "queue_replay" && this.missingFields.includes("establishedSession");
         }
       }
 
@@ -3002,6 +3088,7 @@
             throw new InboundPrekeyEnvelopeMetadataError({
               envelopeId: metadata.envelopeId,
               keySessionRef: metadata.keySessionRef,
+              messageId: metadata.envelopeId,
               missingFields,
               strictMetadataVersion: metadata.strictMetadataVersion,
               envelopeOrigin,
@@ -5709,6 +5796,9 @@
             const discoveredConversationIds = new Set();
             const legacyInvalidEnvelopeIds = new Set(getInboundLegacyInvalidEnvelopeIds(session));
             let sawNewLegacyInvalidEnvelope = false;
+            let staleLegacyQuarantine = normalizeStaleLegacyPrekeyEnvelopeIds(session);
+            let staleLegacyQuarantineEntries = staleLegacyQuarantine.entries;
+            let staleLegacyQuarantineChanged = false;
 
             if (envelopes.length > 0) {
               refreshConversationSummaries({ immediate: true });
@@ -5732,8 +5822,23 @@
 
               const inboundPrekeyMetadata = getInboundPrekeyBootstrapMetadata(envelope);
               const envelopeId = typeof envelope?.aad?.messageId === "string" ? envelope.aad.messageId : "";
+              const staleLegacyQuarantineId = buildStaleLegacyPrekeyEnvelopeQuarantineId({
+                envelopeId,
+                keySessionRef: inboundPrekeyMetadata.keySessionRef,
+                messageId: inboundPrekeyMetadata.envelopeId,
+              });
 
               if (legacyInvalidEnvelopeIds.has(envelopeId)) {
+                continue;
+              }
+
+              if (staleLegacyQuarantineId && staleLegacyQuarantine.idSet.has(staleLegacyQuarantineId)) {
+                console.debug("[inbound-prekey-stale-legacy-envelope-quarantined]", {
+                  quarantineId: staleLegacyQuarantineId,
+                  envelopeId: inboundPrekeyMetadata.envelopeId,
+                  keySessionRef: inboundPrekeyMetadata.keySessionRef,
+                  envelopeOrigin,
+                });
                 continue;
               }
 
@@ -5760,9 +5865,24 @@
               }
 
               if (!session || session.stage !== "established") {
+                if (
+                  inboundPrekeyMetadata.indicated &&
+                  envelopeOrigin === "queue_replay" &&
+                  inboundPrekeyMetadata.strictMetadataVersion !== PREKEY_ENVELOPE_METADATA_STRICT_VERSION &&
+                  !inboundPrekeyMetadata.establishedSession
+                ) {
+                  const quarantineResult = recordStaleLegacyPrekeyEnvelope(staleLegacyQuarantineEntries, staleLegacyQuarantineId, Date.now());
+                  staleLegacyQuarantineEntries = quarantineResult.entries;
+                  staleLegacyQuarantine = {
+                    entries: staleLegacyQuarantineEntries,
+                    idSet: new Set(staleLegacyQuarantineEntries.map((entry) => entry.id)),
+                  };
+                  staleLegacyQuarantineChanged = staleLegacyQuarantineChanged || quarantineResult.isNew;
+                }
                 throw new InboundPrekeyEnvelopeMetadataError({
                   envelopeId: inboundPrekeyMetadata.envelopeId,
                   keySessionRef: inboundPrekeyMetadata.keySessionRef,
+                  messageId: inboundPrekeyMetadata.envelopeId,
                   missingFields: inboundPrekeyMetadata.indicated ? ["establishedSession"] : ["session"],
                   strictMetadataVersion: inboundPrekeyMetadata.strictMetadataVersion,
                   envelopeOrigin,
@@ -5801,13 +5921,15 @@
                   retryAttempts: 0,
                 },
                 inboundLegacyInvalidEnvelopeIds: Array.from(legacyInvalidEnvelopeIds),
+                staleLegacyPrekeyEnvelopeIds: staleLegacyQuarantineEntries,
               });
               setMessages((current) => [...current, ...nextMessages]);
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
-            } else if (sawNewLegacyInvalidEnvelope && session) {
+            } else if ((sawNewLegacyInvalidEnvelope || staleLegacyQuarantineChanged) && session) {
               await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
                 ...session,
                 inboundLegacyInvalidEnvelopeIds: Array.from(legacyInvalidEnvelopeIds),
+                staleLegacyPrekeyEnvelopeIds: staleLegacyQuarantineEntries,
               });
             }
 
@@ -5828,26 +5950,76 @@
             const message = error instanceof Error ? error.message : "Unable to sync messages.";
             if (error instanceof InboundPrekeyEnvelopeMetadataError) {
               const normalizedEnvelopeId = typeof error.envelopeId === "string" && error.envelopeId.trim() ? error.envelopeId.trim() : "unknown-envelope";
-              const alreadyLogged = loggedInboundPrekeyMetadataFailuresRef.current.has(normalizedEnvelopeId);
+              const quarantineId = buildStaleLegacyPrekeyEnvelopeQuarantineId({
+                envelopeId: normalizedEnvelopeId,
+                keySessionRef: error.keySessionRef,
+                messageId: error.messageId,
+              });
+              const reportedKey = quarantineId || normalizedEnvelopeId;
+              const alreadyLogged = loggedInboundPrekeyMetadataFailuresRef.current.has(reportedKey);
               if (!alreadyLogged) {
-                loggedInboundPrekeyMetadataFailuresRef.current.add(normalizedEnvelopeId);
-                console.error("[inbound-prekey-envelope-metadata-error]", {
+                loggedInboundPrekeyMetadataFailuresRef.current.add(reportedKey);
+                if (error.isStaleLegacyQueueReplayEnvelope) {
+                  console.warn("[inbound-prekey-stale-legacy-envelope-first-seen]", {
+                    quarantineId,
+                    envelopeId: normalizedEnvelopeId,
+                    keySessionRef: error.keySessionRef,
+                    strictMetadataVersion: error.strictMetadataVersion,
+                    missingFields: Array.isArray(error.missingFields) ? error.missingFields : [],
+                    envelopeOrigin: error.envelopeOrigin,
+                  });
+                } else {
+                  console.error("[inbound-prekey-envelope-metadata-error]", {
+                    envelopeId: normalizedEnvelopeId,
+                    keySessionRef: error.keySessionRef,
+                    strictMetadataVersion: error.strictMetadataVersion,
+                    missingFields: Array.isArray(error.missingFields) ? error.missingFields : [],
+                    envelopeOrigin: error.envelopeOrigin,
+                  });
+                }
+              } else if (error.isStaleLegacyQueueReplayEnvelope) {
+                console.debug("[inbound-prekey-stale-legacy-envelope-repeat]", {
+                  quarantineId,
+                  envelopeId: normalizedEnvelopeId,
+                  keySessionRef: error.keySessionRef,
+                  envelopeOrigin: error.envelopeOrigin,
+                });
+              }
+
+              const session = await readStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId);
+              const now = Date.now();
+              const staleLegacyQuarantine = normalizeStaleLegacyPrekeyEnvelopeIds(session, now);
+              const trackedQuarantineId = error.isStaleLegacyQueueReplayEnvelope ? quarantineId : "";
+              const wasAlreadyQuarantined = trackedQuarantineId ? staleLegacyQuarantine.idSet.has(trackedQuarantineId) : false;
+              const quarantineUpdate = trackedQuarantineId
+                ? recordStaleLegacyPrekeyEnvelope(staleLegacyQuarantine.entries, trackedQuarantineId, now)
+                : { entries: staleLegacyQuarantine.entries, isNew: false };
+
+              if (session && trackedQuarantineId) {
+                await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
+                  ...session,
+                  staleLegacyPrekeyEnvelopeIds: quarantineUpdate.entries,
+                });
+              }
+
+              const shouldShowFatalBanner = !error.isStaleLegacyQueueReplayEnvelope || !wasAlreadyQuarantined;
+              if (shouldShowFatalBanner) {
+                setInboundPrekeyMetadataDebug({
                   envelopeId: normalizedEnvelopeId,
                   keySessionRef: error.keySessionRef,
                   strictMetadataVersion: error.strictMetadataVersion,
                   missingFields: Array.isArray(error.missingFields) ? error.missingFields : [],
                   envelopeOrigin: error.envelopeOrigin,
                 });
+                setChatError(
+                  error.isStaleLegacyQueueReplayEnvelope
+                    ? "stale legacy envelope quarantined; ask sender to resend this message."
+                    : error.userHint || message
+                );
+              } else {
+                setInboundPrekeyMetadataDebug(null);
+                setChatError("");
               }
-
-              setInboundPrekeyMetadataDebug({
-                envelopeId: normalizedEnvelopeId,
-                keySessionRef: error.keySessionRef,
-                strictMetadataVersion: error.strictMetadataVersion,
-                missingFields: Array.isArray(error.missingFields) ? error.missingFields : [],
-                envelopeOrigin: error.envelopeOrigin,
-              });
-              setChatError(error.userHint || message);
               setShowSessionResetHint(false);
               return;
             }
