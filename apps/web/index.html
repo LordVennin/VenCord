@@ -2829,18 +2829,15 @@
 
       function getInboundPrekeyBootstrapMetadata(envelope) {
         const metadata = envelope?.metadata && typeof envelope.metadata === "object" ? envelope.metadata : null;
-        const bootstrap = envelope?.prekeyBootstrap && typeof envelope.prekeyBootstrap === "object" ? envelope.prekeyBootstrap : null;
         const prekeyMetadata = metadata?.prekey && typeof metadata.prekey === "object" ? metadata.prekey : null;
         const establishedSession =
-          (prekeyMetadata?.establishedSession && typeof prekeyMetadata.establishedSession === "object" ? prekeyMetadata.establishedSession : null) ||
-          (bootstrap?.establishedSession && typeof bootstrap.establishedSession === "object" ? bootstrap.establishedSession : null) ||
-          null;
+          prekeyMetadata?.establishedSession && typeof prekeyMetadata.establishedSession === "object" ? prekeyMetadata.establishedSession : null;
         const keySessionRef = typeof envelope?.keySessionRef === "string" ? envelope.keySessionRef : "";
         const envelopeId = typeof envelope?.aad?.messageId === "string" ? envelope.aad.messageId : "";
         const keySessionPrekeyKeyId = extractSignedPrekeyKeyIdFromSessionRef(keySessionRef);
         const keySessionOneTimePrekeyKeyId = extractOneTimePrekeyKeyIdFromSessionRef(keySessionRef);
         const keySessionRefIndicatesPrekey = Number.isSafeInteger(keySessionPrekeyKeyId);
-        const metadataIndicatesPrekey = Boolean(metadata?.prekeySession === true || prekeyMetadata || bootstrap);
+        const metadataIndicatesPrekey = Boolean(metadata?.prekeySession === true || prekeyMetadata);
         const indicated = keySessionRefIndicatesPrekey || metadataIndicatesPrekey;
         const strictMetadataVersionRaw = Number.isSafeInteger(metadata?.prekeyMetadataVersion)
           ? metadata.prekeyMetadataVersion
@@ -2848,17 +2845,13 @@
             ? prekeyMetadata.metadataVersion
             : Number.isSafeInteger(establishedSession?.metadataVersion)
               ? establishedSession.metadataVersion
-              : Number.isSafeInteger(bootstrap?.metadataVersion)
-                ? bootstrap.metadataVersion
-                : null;
+              : null;
         const strictMetadataVersion = Number.isSafeInteger(strictMetadataVersionRaw) ? strictMetadataVersionRaw : null;
         const shouldEnforceStrictMetadata = strictMetadataVersion === PREKEY_ENVELOPE_METADATA_STRICT_VERSION;
         const senderEphemeralPublicKey =
           typeof establishedSession?.senderEphemeralPublicKey === "string"
             ? establishedSession.senderEphemeralPublicKey
-            : typeof bootstrap?.senderEphemeralPublicKey === "string"
-              ? bootstrap.senderEphemeralPublicKey
-              : typeof prekeyMetadata?.senderEphemeralPublicKey === "string"
+            : typeof prekeyMetadata?.senderEphemeralPublicKey === "string"
                 ? prekeyMetadata.senderEphemeralPublicKey
                 : typeof metadata?.senderEphemeralPublicKey === "string"
                   ? metadata.senderEphemeralPublicKey
@@ -2866,27 +2859,21 @@
         const prekeyAlgorithm =
           typeof establishedSession?.algorithm === "string"
             ? establishedSession.algorithm
-            : typeof bootstrap?.algorithm === "string"
-              ? bootstrap.algorithm
-              : typeof prekeyMetadata?.algorithm === "string"
+            : typeof prekeyMetadata?.algorithm === "string"
                 ? prekeyMetadata.algorithm
                 : typeof metadata?.prekeyAlgorithm === "string"
                   ? metadata.prekeyAlgorithm
                   : "";
         const signedPrekeyKeyId = Number.isSafeInteger(establishedSession?.signedPrekeyKeyId)
           ? establishedSession.signedPrekeyKeyId
-          : Number.isSafeInteger(bootstrap?.signedPrekeyKeyId)
-            ? bootstrap.signedPrekeyKeyId
-            : Number.isSafeInteger(prekeyMetadata?.signedPrekeyKeyId)
+          : Number.isSafeInteger(prekeyMetadata?.signedPrekeyKeyId)
               ? prekeyMetadata.signedPrekeyKeyId
               : Number.isSafeInteger(metadata?.signedPrekeyKeyId)
                 ? metadata.signedPrekeyKeyId
                 : keySessionPrekeyKeyId;
         const oneTimePrekeyKeyId = Number.isSafeInteger(establishedSession?.oneTimePrekeyKeyId)
           ? establishedSession.oneTimePrekeyKeyId
-          : Number.isSafeInteger(bootstrap?.oneTimePrekeyKeyId)
-            ? bootstrap.oneTimePrekeyKeyId
-            : Number.isSafeInteger(prekeyMetadata?.oneTimePrekeyKeyId)
+          : Number.isSafeInteger(prekeyMetadata?.oneTimePrekeyKeyId)
               ? prekeyMetadata.oneTimePrekeyKeyId
               : Number.isSafeInteger(metadata?.oneTimePrekeyKeyId)
                 ? metadata.oneTimePrekeyKeyId
@@ -3143,10 +3130,6 @@
             ...(envelopeMetadata
               ? {
                   metadata: envelopeMetadata,
-                  prekeyBootstrap: {
-                    ...prekeyBootstrap,
-                    ...(canonicalEstablishedSession ? { establishedSession: canonicalEstablishedSession } : {}),
-                  },
                 }
               : {}),
           },
