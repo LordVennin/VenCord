@@ -6022,6 +6022,33 @@
           };
         }
 
+        function buildInboundEmptyFetchDiagnostic({
+          envelopeCount,
+          hasDeliveredBadge,
+          conversationId,
+          selectedSenderDeviceId,
+          localDeviceId,
+          usedFallbackUnfilteredFetch,
+        }) {
+          if (envelopeCount > 0 || !hasDeliveredBadge) {
+            return null;
+          }
+
+          const debugStatus = `Inbox empty after poll (conversationId=${conversationId || "unknown"}, senderDeviceFilter=${selectedSenderDeviceId || "none"}, unfilteredRetry=${usedFallbackUnfilteredFetch ? "yes" : "no"}).`;
+          return {
+            debugStatus,
+            uiHint: "No envelopes for selected sender device; try unfiltered inbox fetch.",
+            debugPayload: {
+              conversationId,
+              selectedSenderDeviceId: selectedSenderDeviceId || "",
+              localDeviceId: localDeviceId || "",
+              hasDeliveredBadge,
+              usedFallbackUnfilteredFetch,
+              envelopeCount,
+            },
+          };
+        }
+
         async function pollConversationMessages() {
           if (inboundSyncInFlightRef.current) {
             return;
@@ -6127,6 +6154,21 @@
                 localDeviceId,
                 unfilteredCount: envelopeCount,
               });
+            }
+
+            const hasDeliveredBadge = deliveryBadges.some((badge) => badge?.key === "delivered");
+            const emptyFetchDiagnostic = buildInboundEmptyFetchDiagnostic({
+              envelopeCount,
+              hasDeliveredBadge,
+              conversationId,
+              selectedSenderDeviceId: selectedRecipientDeviceId,
+              localDeviceId,
+              usedFallbackUnfilteredFetch,
+            });
+
+            if (emptyFetchDiagnostic) {
+              setChatStatus(`${emptyFetchDiagnostic.debugStatus} ${emptyFetchDiagnostic.uiHint}`);
+              console.debug("[inbound-poll-empty-result-diagnostic]", emptyFetchDiagnostic.debugPayload);
             }
 
             const nextMessages = [];
