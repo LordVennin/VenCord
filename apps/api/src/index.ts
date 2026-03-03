@@ -416,49 +416,98 @@ function parseUserSearchParams(requestUrl: URL): { query: string; limit: number;
   return { query, limit, cursor };
 }
 
+function derivePeerUsernameFromConversationId(conversationId: string, localUsername: string): string | null {
+  const normalizedConversationId = conversationId.trim().toLowerCase();
+  const normalizedLocalUsername = localUsername.trim().toLowerCase();
+  const segments = normalizedConversationId.split(":");
+
+  if (segments.length !== 3 || segments[0] !== "dm") {
+    return null;
+  }
+
+  const firstUsername = (segments[1] ?? "").trim();
+  const secondUsername = (segments[2] ?? "").trim();
+
+  if (!firstUsername || !secondUsername) {
+    return null;
+  }
+
+  if (firstUsername === normalizedLocalUsername && secondUsername !== normalizedLocalUsername) {
+    return secondUsername;
+  }
+
+  if (secondUsername === normalizedLocalUsername && firstUsername !== normalizedLocalUsername) {
+    return firstUsername;
+  }
+
+  if (firstUsername !== normalizedLocalUsername) {
+    return firstUsername;
+  }
+
+  if (secondUsername !== normalizedLocalUsername) {
+    return secondUsername;
+  }
+
+  return null;
+}
+
 function listConversationSummariesForUser(userId: string): ConversationSummaryRow[] {
-  return db.prepare(
+  const currentUser = userRepository.getById(userId);
+
+  if (!currentUser) {
+    return [];
+  }
+
+  const interactions = db.prepare(
     `
       SELECT
         interactions.conversation_id AS conversationId,
-        MIN(peer_users.username) AS username,
-        MIN(peer_users.display_name) AS displayName,
         MAX(interactions.created_at) AS updatedAt
       FROM (
-        SELECT e.conversation_id, e.receiver_device_id AS peer_device_id, e.created_at
+        SELECT e.conversation_id, e.created_at
         FROM message_envelopes e
         INNER JOIN devices sender_devices ON sender_devices.id = e.sender_device_id
         WHERE sender_devices.user_id = ?
 
         UNION ALL
 
-        SELECT e.conversation_id, e.sender_device_id AS peer_device_id, e.created_at
+        SELECT e.conversation_id, e.created_at
         FROM message_envelopes e
         INNER JOIN devices receiver_devices ON receiver_devices.id = e.receiver_device_id
         WHERE receiver_devices.user_id = ?
 
         UNION ALL
 
-        SELECT h.conversation_id, h.recipient_device_id AS peer_device_id, h.created_at
+        SELECT h.conversation_id, h.created_at
         FROM handshake_events h
         INNER JOIN devices sender_devices ON sender_devices.id = h.sender_device_id
         WHERE sender_devices.user_id = ?
 
         UNION ALL
 
-        SELECT h.conversation_id, h.sender_device_id AS peer_device_id, h.created_at
+        SELECT h.conversation_id, h.created_at
         FROM handshake_events h
         INNER JOIN devices recipient_devices ON recipient_devices.id = h.recipient_device_id
         WHERE recipient_devices.user_id = ?
       ) interactions
-      LEFT JOIN devices peer_devices ON peer_devices.id = interactions.peer_device_id
-      LEFT JOIN users peer_users ON peer_users.id = peer_devices.user_id
       WHERE interactions.conversation_id IS NOT NULL
         AND TRIM(interactions.conversation_id) <> ''
       GROUP BY interactions.conversation_id
       ORDER BY datetime(updatedAt) DESC, interactions.conversation_id ASC
     `,
-  ).all(userId, userId, userId, userId) as ConversationSummaryRow[];
+  ).all(userId, userId, userId, userId) as Array<{ conversationId: string; updatedAt: string }>;
+
+  return interactions.map((interaction) => {
+    const peerUsername = derivePeerUsernameFromConversationId(interaction.conversationId, currentUser.username);
+    const peerUser = peerUsername ? userRepository.getByUsername(peerUsername) : undefined;
+
+    return {
+      conversationId: interaction.conversationId,
+      username: peerUser?.username ?? peerUsername,
+      displayName: peerUser?.displayName ?? peerUsername,
+      updatedAt: interaction.updatedAt,
+    };
+  });
 }
 
 function validateDeviceRegisterPayload(body: unknown): { deviceName: string; installationId: string } {

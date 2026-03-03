@@ -72,7 +72,7 @@ async function selectFirstRecipientDevice(page: Page): Promise<void> {
   });
 }
 
-test("first inbound prekey envelope derives receiver session and decrypts without reset", async (t) => {
+test("recipient sees first inbound conversation in sidebar without manual start and can sync/decrypt", async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "web-prekey-test-db-"));
   const databasePath = join(tempDir, "api.sqlite");
 
@@ -220,6 +220,10 @@ test("first inbound prekey envelope derives receiver session and decrypts withou
   }
 
   await receiverPage.waitForSelector(`.conversation-list-item:has-text("@${sender}")`, { timeout: 20_000 });
+  await receiverPage.waitForFunction(() => {
+    const conversationIdLabel = Array.from(document.querySelectorAll(".timestamp")).find((entry) => entry.textContent?.startsWith("Conversation ID:"));
+    return Boolean(conversationIdLabel && !conversationIdLabel.textContent?.includes("Unavailable"));
+  });
   await receiverPage.locator(`.conversation-list-item:has-text("@${sender}")`).click();
   await selectFirstRecipientDevice(receiverPage);
   await receiverPage.click('button:has-text("Sync inbound")');
