@@ -1496,6 +1496,13 @@
               keySessionRef: deterministicKeySessionRef,
               prekeyBootstrap: queuedPrekeyBootstrap,
             });
+            console.debug("[outbound-envelope-send]", {
+              conversationId,
+              receiverDeviceId: remoteDeviceId,
+              senderDeviceId: localDeviceId,
+              aadMessageId: encrypted.envelope?.aad?.messageId || "",
+              keySessionRef: encrypted.envelope?.keySessionRef || "",
+            });
             const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/messages?installationId=${encodeURIComponent(installationId)}`, {
               method: "POST",
               headers: { "Content-Type": "application/json", "x-device-id": localDeviceId },
@@ -6148,6 +6155,14 @@
                 query.set("senderDeviceId", senderDeviceId);
               }
 
+              console.debug("[inbound-poll-request]", {
+                conversationId,
+                receiverDeviceId: localDeviceId,
+                senderDeviceId: senderDeviceId || "",
+                installationId,
+                consume: true,
+              });
+
               const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/messages?${query.toString()}`, {
                 headers: { "x-device-id": localDeviceId },
               });
@@ -6158,6 +6173,16 @@
               }
 
               const envelopes = Array.isArray(body.envelopes) ? body.envelopes : [];
+              console.debug(
+                "[inbound-poll-response-envelopes]",
+                envelopes.map((entry) => ({
+                  conversationId: entry?.conversationId || entry?.envelope?.aad?.conversationId || "",
+                  receiverDeviceId: entry?.receiverDeviceId || "",
+                  senderDeviceId: entry?.senderDeviceId || entry?.envelope?.senderDeviceId || "",
+                  aadMessageId: entry?.envelope?.aad?.messageId || "",
+                  keySessionRef: entry?.keySessionRef || entry?.envelope?.keySessionRef || "",
+                }))
+              );
 
               return {
                 count: Number.isSafeInteger(body.count) ? body.count : envelopes.length,
