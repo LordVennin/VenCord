@@ -3298,11 +3298,14 @@
         const queuedPrekeyBootstrap = normalizeQueuedPrekeyBootstrapMetadata(options.prekeyBootstrap);
         const sessionPrekeyBootstrap = normalizeQueuedPrekeyBootstrapMetadata(buildQueuedPrekeyBootstrapMetadata(session));
         const prekeyBootstrap = queuedPrekeyBootstrap || sessionPrekeyBootstrap;
-        const prekeyRefSuffix = buildPrekeySessionRefSuffix(prekeyRecord);
-        const keySessionRef =
+        const baseKeySessionRef =
           typeof options.keySessionRef === "string" && options.keySessionRef
-            ? appendPrekeyOtpkSessionRefSuffix(options.keySessionRef, prekeyRecord)
-            : `${session.handshakeId}:epoch:${keyEpoch}${prekeyRefSuffix}`;
+            ? options.keySessionRef
+            : `${session.handshakeId}:epoch:${keyEpoch}`;
+        const keySessionRef =
+          prekeyBootstrap
+            ? appendPrekeyOtpkSessionRefSuffix(`${baseKeySessionRef}${buildPrekeySessionRefSuffix(prekeyRecord)}`, prekeyRecord)
+            : baseKeySessionRef;
 
         const canonicalEstablishedSession = prekeyBootstrap
           ? {
