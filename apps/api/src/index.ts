@@ -33,7 +33,9 @@ const PREKEY_OTPK_LOW_WATERMARK = Number.parseInt(process.env.PREKEY_OTPK_LOW_WA
 const PREKEY_OTPK_TARGET_POOL_SIZE = Number.parseInt(process.env.PREKEY_OTPK_TARGET_POOL_SIZE ?? "100", 10);
 const PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS = Number.parseInt(process.env.PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS ?? "30", 10);
 const PREKEY_SIGNED_PREKEY_MAX_AGE_MS = Math.max(PREKEY_SIGNED_PREKEY_MAX_AGE_DAYS, 1) * 24 * 60 * 60 * 1000;
-const IS_DEV_MODE = (process.env.NODE_ENV ?? "").trim().toLowerCase() === "development";
+const NODE_ENV = (process.env.NODE_ENV ?? "").trim().toLowerCase();
+const IS_DEV_OR_TEST_MODE = NODE_ENV === "development" || NODE_ENV === "test";
+const DEV_ADMIN_TOKEN = (process.env.DEV_ADMIN_TOKEN ?? "").trim();
 
 function getPrekeyPolicy() {
   return {
@@ -166,6 +168,8 @@ type DevDeleteMessageEnvelopeRequestBody = {
   conversationId?: unknown;
   receiverDeviceId?: unknown;
   messageId?: unknown;
+  messageIdPattern?: unknown;
+  keySessionRefPattern?: unknown;
 };
 
 type DeviceKeyRequestBody = {
@@ -271,12 +275,19 @@ async function parseJsonBody(req: IncomingMessage): Promise<unknown> {
 
 function validateDevDeleteMessageEnvelopePayload(body: unknown):
   | { quarantineId: string; conversationId?: never; receiverDeviceId?: never; messageId?: never }
-  | { quarantineId?: never; conversationId: string; receiverDeviceId: string; messageId: string } {
+  | {
+      quarantineId?: never;
+      conversationId: string;
+      receiverDeviceId: string;
+      messageId?: string;
+      messageIdPattern?: string;
+      keySessionRefPattern?: string;
+    } {
   if (!body || typeof body !== "object") {
     throw new BadRequestError("request body must be an object");
   }
 
-  const { quarantineId, conversationId, receiverDeviceId, messageId } = body as DevDeleteMessageEnvelopeRequestBody;
+  const { quarantineId, conversationId, receiverDeviceId, messageId, messageIdPattern, keySessionRefPattern } = body as DevDeleteMessageEnvelopeRequestBody;
 
   if (typeof quarantineId === "string" && quarantineId.trim()) {
     return { quarantineId: quarantineId.trim() };
@@ -290,15 +301,43 @@ function validateDevDeleteMessageEnvelopePayload(body: unknown):
     throw new BadRequestError("receiverDeviceId is required when quarantineId is not provided");
   }
 
-  if (typeof messageId !== "string" || !messageId.trim()) {
-    throw new BadRequestError("messageId is required when quarantineId is not provided");
+  if (messageId !== undefined && (typeof messageId !== "string" || !messageId.trim())) {
+    throw new BadRequestError("messageId must be a non-empty string when provided");
+  }
+
+  if (messageIdPattern !== undefined && (typeof messageIdPattern !== "string" || !messageIdPattern.trim())) {
+    throw new BadRequestError("messageIdPattern must be a non-empty string when provided");
+  }
+
+  if (keySessionRefPattern !== undefined && (typeof keySessionRefPattern !== "string" || !keySessionRefPattern.trim())) {
+    throw new BadRequestError("keySessionRefPattern must be a non-empty string when provided");
+  }
+
+  if (
+    (typeof messageId !== "string" || !messageId.trim()) &&
+    (typeof messageIdPattern !== "string" || !messageIdPattern.trim()) &&
+    (typeof keySessionRefPattern !== "string" || !keySessionRefPattern.trim())
+  ) {
+    throw new BadRequestError("Provide at least one of messageId, messageIdPattern, or keySessionRefPattern");
   }
 
   return {
     conversationId: conversationId.trim(),
     receiverDeviceId: receiverDeviceId.trim(),
-    messageId: messageId.trim(),
+    messageId: typeof messageId === "string" ? messageId.trim() : undefined,
+    messageIdPattern: typeof messageIdPattern === "string" ? messageIdPattern.trim() : undefined,
+    keySessionRefPattern: typeof keySessionRefPattern === "string" ? keySessionRefPattern.trim() : undefined,
   };
+}
+
+function isDevAdminRequest(req: IncomingMessage): boolean {
+  if (!DEV_ADMIN_TOKEN) {
+    return false;
+  }
+
+  const rawHeader = req.headers["x-dev-admin-token"];
+  const token = typeof rawHeader === "string" ? rawHeader.trim() : Array.isArray(rawHeader) ? (rawHeader[0] ?? "").trim() : "";
+  return token.length > 0 && token === DEV_ADMIN_TOKEN;
 }
 
 function validateRegisterPayload(body: unknown): { username: string; displayName: string; password: string } {
@@ -1133,16 +1172,30 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  if (IS_DEV_MODE && req.method === "POST" && requestUrl.pathname === "/dev/ratchet/message-envelopes/delete") {
+  if (req.method === "POST" && requestUrl.pathname === "/dev/ratchet/message-envelopes/delete") {
+    if (!IS_DEV_OR_TEST_MODE) {
+      sendJson(res, 403, { code: "DEV_ONLY_ENDPOINT", message: "This endpoint is only available in development/test mode." });
+      return;
+    }
+
+    if (!isDevAdminRequest(req)) {
+      sendJson(res, 403, { code: "FORBIDDEN", message: "Missing or invalid dev admin token." });
+      return;
+    }
+
     try {
       const body = await parseJsonBody(req);
       const payload = validateDevDeleteMessageEnvelopePayload(body);
-      const result = ratchetSessionRepository.deleteEnvelopeAndOrderingForDebug({
-        envelopeId: payload.quarantineId,
-        conversationId: payload.conversationId,
-        receiverDeviceId: payload.receiverDeviceId,
-        messageId: payload.messageId,
-      });
+      const result = "quarantineId" in payload
+        ? ratchetSessionRepository.deleteEnvelopeAndOrderingForDebug({
+            envelopeId: payload.quarantineId,
+          })
+        : ratchetSessionRepository.deleteLegacyEnvelopeRowsForReceiver({
+            conversationId: payload.conversationId,
+            receiverDeviceId: payload.receiverDeviceId,
+            messageIdPattern: payload.messageId ?? payload.messageIdPattern,
+            keySessionRefPattern: payload.keySessionRefPattern,
+          });
 
       sendJson(res, 200, {
         ok: true,

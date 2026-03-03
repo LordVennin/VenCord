@@ -239,3 +239,106 @@ test("listEncryptedEnvelopesForReceiver filters by optional sender and conversat
   db.close();
   rmSync(tempDir, { recursive: true, force: true });
 });
+
+test("deleteLegacyEnvelopeRowsForReceiver removes matching rows from envelopes and ordering", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-ratchet-session-cleanup-"));
+  const dbPath = join(tempDir, "api.sqlite");
+  const db = createDatabase(dbPath);
+
+  db.exec(`
+    INSERT INTO users (id, username, display_name, password_hash, created_at)
+    VALUES ('u1', 'user1', 'User One', 'hash', '2024-01-01T00:00:00.000Z');
+  `);
+
+  db.exec(`
+    INSERT INTO devices (id, user_id, installation_id, device_name, created_at, last_seen_at, revoked_at)
+    VALUES
+      ('d1', 'u1', 'inst-1', 'Laptop', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', NULL),
+      ('d2', 'u1', 'inst-2', 'Phone', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', NULL);
+  `);
+
+  const repository = new RatchetSessionRepository(db);
+
+  repository.recordDeliveryMetadata({
+    conversationId: "conv-1",
+    messageId: "legacy-1",
+    senderDeviceId: "d1",
+    receiverDeviceId: "d2",
+    keySessionRef: "legacy:epoch:1",
+    keyEpoch: 1,
+    messageCounter: 1,
+    receiveCounterHint: 0,
+  });
+
+  repository.recordDeliveryMetadata({
+    conversationId: "conv-1",
+    messageId: "keep-1",
+    senderDeviceId: "d1",
+    receiverDeviceId: "d2",
+    keySessionRef: "fresh:epoch:4",
+    keyEpoch: 4,
+    messageCounter: 2,
+    receiveCounterHint: 0,
+  });
+
+  repository.storeEncryptedEnvelope({
+    conversationId: "conv-1",
+    messageId: "legacy-1",
+    senderDeviceId: "d1",
+    receiverDeviceId: "d2",
+    keySessionRef: "legacy:epoch:1",
+    keyEpoch: 1,
+    messageCounter: 1,
+    receiveCounterHint: 0,
+    envelopeVersion: "v1",
+    algorithmVersion: "aead-aes-256-gcm-v1",
+    nonce: "nonce-1",
+    ciphertext: "cipher-1",
+    authTag: "tag-1",
+    aadJson: '{"conversationId":"conv-1"}',
+    ratchetJson: null,
+  });
+
+  repository.storeEncryptedEnvelope({
+    conversationId: "conv-1",
+    messageId: "keep-1",
+    senderDeviceId: "d1",
+    receiverDeviceId: "d2",
+    keySessionRef: "fresh:epoch:4",
+    keyEpoch: 4,
+    messageCounter: 2,
+    receiveCounterHint: 0,
+    envelopeVersion: "v1",
+    algorithmVersion: "aead-aes-256-gcm-v1",
+    nonce: "nonce-2",
+    ciphertext: "cipher-2",
+    authTag: "tag-2",
+    aadJson: '{"conversationId":"conv-1"}',
+    ratchetJson: null,
+  });
+
+  const removed = repository.deleteLegacyEnvelopeRowsForReceiver({
+    conversationId: "conv-1",
+    receiverDeviceId: "d2",
+    messageIdPattern: "legacy-%",
+    keySessionRefPattern: "legacy:%",
+  });
+
+  assert.equal(removed.removedEnvelopes, 1);
+  assert.equal(removed.removedOrderingRows, 1);
+
+  const remainingEnvelopes = repository.listEncryptedEnvelopesForReceiver({ receiverDeviceId: "d2" });
+  assert.equal(remainingEnvelopes.envelopes.length, 1);
+  assert.equal(remainingEnvelopes.envelopes[0]?.messageId, "keep-1");
+
+  const remainingOrdering = repository.listPendingDeliveryMetadata({
+    receiverDeviceId: "d2",
+    senderDeviceId: "d1",
+    afterMessageCounter: 0,
+  });
+  assert.equal(remainingOrdering.length, 1);
+  assert.equal(remainingOrdering[0]?.messageId, "keep-1");
+
+  db.close();
+  rmSync(tempDir, { recursive: true, force: true });
+});
