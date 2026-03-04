@@ -2218,6 +2218,7 @@ const server = createServer(async (req, res) => {
 
   if (req.method === "POST") {
     const conversationHandshakeMatch = requestUrl.pathname.match(/^\/conversations\/([^/]+)\/handshake$/);
+    const conversationAckMatch = requestUrl.pathname.match(/^\/conversations\/([^/]+)\/messages\/ack$/);
 
     if (conversationHandshakeMatch) {
       const session = requireAuth(req, res);
@@ -2298,6 +2299,77 @@ const server = createServer(async (req, res) => {
         }
 
         console.error("Unexpected error storing handshake event", error);
+        sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
+        return;
+      }
+    }
+
+    if (conversationAckMatch) {
+      const session = requireAuth(req, res);
+
+      if (!session) {
+        return;
+      }
+
+      const installationId = requestUrl.searchParams.get("installationId")?.trim();
+
+      if (!installationId) {
+        sendValidationError(res, [{ field: "installationId", message: "installationId query param is required" }]);
+        return;
+      }
+
+      const deviceContext = resolveDeviceContext(req, session.userId, installationId);
+
+      if ("error" in deviceContext) {
+        sendJson(res, deviceContext.error.status, {
+          code: deviceContext.error.code,
+          message: deviceContext.error.message,
+        });
+        return;
+      }
+
+      touchDeviceLastSeen(deviceContext.deviceId);
+
+      try {
+        const body = await parseJsonBody(req);
+        const conversationId = decodeURIComponent(conversationAckMatch[1] ?? "").trim();
+        const cursorToken = typeof body?.cursor === "string" ? body.cursor.trim() : "";
+
+        if (!conversationId) {
+          throw new BadRequestError("conversation id is required");
+        }
+
+        if (!cursorToken) {
+          throw new BadRequestError("cursor is required");
+        }
+
+        const committedCursor = ratchetSessionRepository.commitDeliveryCursorFromToken({
+          receiverDeviceId: deviceContext.deviceId,
+          conversationId,
+          cursorToken,
+        });
+
+        sendJson(res, 200, {
+          ack: "committed",
+          receiverDeviceId: committedCursor.receiverDeviceId,
+          senderDeviceId: committedCursor.senderDeviceId,
+          conversationId: committedCursor.conversationId,
+          cursor: Buffer.from(JSON.stringify(committedCursor), "utf-8").toString("base64url"),
+          updatedAt: committedCursor.updatedAt,
+        });
+        return;
+      } catch (error) {
+        if (error instanceof BadRequestError) {
+          sendValidationError(res, [{ field: "body", message: error.message }]);
+          return;
+        }
+
+        if (error instanceof Error && error.message.includes("cursor")) {
+          sendValidationError(res, [{ field: "cursor", message: "Invalid cursor token." }]);
+          return;
+        }
+
+        console.error("Unexpected error committing encrypted envelope cursor", error);
         sendJson(res, 500, { code: "INTERNAL_ERROR", message: "Internal server error." });
         return;
       }

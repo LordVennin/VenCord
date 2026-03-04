@@ -292,7 +292,7 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
 });
 
 
-test("inbox consume semantics return once and cursor survives restart", async (t) => {
+test("inbox consume semantics require explicit ack commit and cursor survives restart", async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "api-test-db-"));
   const databasePath = join(tempDir, "api.sqlite");
 
@@ -387,7 +387,7 @@ test("inbox consume semantics return once and cursor survives restart", async (t
   }
 
   const firstFetch = await fetch(
-    `${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}&conversationId=conv-consume&senderDeviceId=${encodeURIComponent(sender.deviceId)}`,
+    `${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}&conversationId=conv-consume&senderDeviceId=${encodeURIComponent(sender.deviceId)}&consume=false`,
     {
       headers: {
         Authorization: `Bearer ${receiver.token}`,
@@ -401,8 +401,36 @@ test("inbox consume semantics return once and cursor survives restart", async (t
   assert.equal(firstBody.count, 2);
   assert.equal(typeof firstBody.cursor, "string");
 
-  const secondFetch = await fetch(
-    `${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}&conversationId=conv-consume&senderDeviceId=${encodeURIComponent(sender.deviceId)}`,
+  const secondFetchWithoutAck = await fetch(
+    `${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}&conversationId=conv-consume&senderDeviceId=${encodeURIComponent(sender.deviceId)}&consume=false`,
+    {
+      headers: {
+        Authorization: `Bearer ${receiver.token}`,
+        "x-device-id": receiver.deviceId,
+      },
+    },
+  );
+  assert.equal(secondFetchWithoutAck.status, 200);
+  const secondBodyWithoutAck = (await secondFetchWithoutAck.json()) as { count: number };
+  assert.equal(secondBodyWithoutAck.count, 2);
+
+  const ackResponse = await fetch(
+    `${API_BASE}/conversations/conv-consume/messages/ack?installationId=${encodeURIComponent(receiver.installationId)}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${receiver.token}`,
+        "x-device-id": receiver.deviceId,
+      },
+      body: JSON.stringify({ cursor: firstBody.cursor }),
+    },
+  );
+
+  assert.equal(ackResponse.status, 200);
+
+  const thirdFetchAfterAck = await fetch(
+    `${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}&conversationId=conv-consume&senderDeviceId=${encodeURIComponent(sender.deviceId)}&consume=false`,
     {
       headers: {
         Authorization: `Bearer ${receiver.token}`,
@@ -411,9 +439,23 @@ test("inbox consume semantics return once and cursor survives restart", async (t
     },
   );
 
-  assert.equal(secondFetch.status, 200);
-  const secondBody = (await secondFetch.json()) as { count: number };
-  assert.equal(secondBody.count, 0);
+  assert.equal(thirdFetchAfterAck.status, 200);
+  const thirdBodyAfterAck = (await thirdFetchAfterAck.json()) as { count: number };
+  assert.equal(thirdBodyAfterAck.count, 0);
+
+  const duplicateAckResponse = await fetch(
+    `${API_BASE}/conversations/conv-consume/messages/ack?installationId=${encodeURIComponent(receiver.installationId)}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${receiver.token}`,
+        "x-device-id": receiver.deviceId,
+      },
+      body: JSON.stringify({ cursor: firstBody.cursor }),
+    },
+  );
+  assert.equal(duplicateAckResponse.status, 200);
 
   serverProcess.kill("SIGTERM");
   await new Promise((resolve) => setTimeout(resolve, 250));
@@ -421,7 +463,7 @@ test("inbox consume semantics return once and cursor survives restart", async (t
   await waitForServer();
 
   const postRestartFetch = await fetch(
-    `${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}&conversationId=conv-consume&senderDeviceId=${encodeURIComponent(sender.deviceId)}`,
+    `${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}&conversationId=conv-consume&senderDeviceId=${encodeURIComponent(sender.deviceId)}&consume=false`,
     {
       headers: {
         Authorization: `Bearer ${receiver.token}`,
@@ -435,7 +477,7 @@ test("inbox consume semantics return once and cursor survives restart", async (t
   assert.equal(postRestartBody.count, 0);
 
   const withCursorFetch = await fetch(
-    `${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}&cursor=${encodeURIComponent(firstBody.cursor as string)}`,
+    `${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}&cursor=${encodeURIComponent(firstBody.cursor as string)}&consume=false`,
     {
       headers: {
         Authorization: `Bearer ${receiver.token}`,
@@ -448,6 +490,7 @@ test("inbox consume semantics return once and cursor survives restart", async (t
   const withCursorBody = (await withCursorFetch.json()) as { count: number };
   assert.equal(withCursorBody.count, 0);
 });
+
 
 
 test("sender can store encrypted message while recipient is offline and recipient receives after next login", async (t) => {

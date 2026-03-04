@@ -6242,6 +6242,38 @@
           };
         }
 
+        function getInboundCursorCommitToken(nextMessagesLength, inboundCursorToken) {
+          if (!Number.isSafeInteger(nextMessagesLength) || nextMessagesLength < 1) {
+            return null;
+          }
+
+          if (typeof inboundCursorToken !== "string" || !inboundCursorToken.trim()) {
+            return null;
+          }
+
+          return inboundCursorToken;
+        }
+
+        async function commitInboundCursorIfNeeded({ conversationId, installationId, localDeviceId, cursorToken }) {
+          if (!cursorToken) {
+            return;
+          }
+
+          const commitResponse = await fetch(`/conversations/${encodeURIComponent(conversationId)}/messages/ack?${new URLSearchParams({ installationId }).toString()}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-device-id": localDeviceId,
+            },
+            body: JSON.stringify({ cursor: cursorToken }),
+          });
+          const commitBody = await commitResponse.json().catch(() => ({}));
+
+          if (!commitResponse.ok) {
+            throw new Error(commitBody && typeof commitBody.message === "string" ? commitBody.message : "Unable to commit inbound cursor.");
+          }
+        }
+
       function buildInboundEmptyFetchDiagnostic({
           envelopeCount,
           hasDeliveredBadge,
@@ -6391,7 +6423,7 @@
             }
 
             async function fetchConversationEnvelopes(senderDeviceId) {
-              const query = new URLSearchParams({ installationId });
+              const query = new URLSearchParams({ installationId, consume: "false" });
 
               if (senderDeviceId) {
                 query.set("senderDeviceId", senderDeviceId);
@@ -6402,7 +6434,7 @@
                 receiverDeviceId: localDeviceId,
                 senderDeviceId: senderDeviceId || "",
                 installationId,
-                consume: true,
+                consume: false,
               });
 
               const response = await fetch(`/conversations/${encodeURIComponent(conversationId)}/messages?${query.toString()}`, {
@@ -6434,6 +6466,7 @@
               return {
                 count: Number.isSafeInteger(body.count) ? body.count : envelopes.length,
                 envelopes,
+                cursor: typeof body.cursor === "string" && body.cursor.trim() ? body.cursor : null,
               };
             }
 
@@ -6448,6 +6481,7 @@
             const {
               count: envelopeCount,
               envelopes,
+              cursor: inboundCursorToken,
               modeUsed,
               usedFallbackUnfilteredFetch,
             } = await fetchConversationEnvelopesWithFallback(fetchConversationEnvelopes, selectedRecipientDeviceId, {
@@ -6692,6 +6726,14 @@
                 staleLegacyPrekeyEnvelopeIds: staleLegacyQuarantineEntries,
               });
               savePersistedStaleLegacyPrekeyEnvelopeIds(conversationId, localDeviceId, selectedRecipientDeviceId, staleLegacyQuarantineEntries);
+              const inboundCursorCommitToken = getInboundCursorCommitToken(nextMessages.length, inboundCursorToken);
+              await commitInboundCursorIfNeeded({
+                conversationId,
+                installationId,
+                localDeviceId,
+                cursorToken: inboundCursorCommitToken,
+              });
+
               setMessages((current) => [...current, ...nextMessages]);
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
             } else if ((sawNewLegacyInvalidEnvelope || staleLegacyQuarantineChanged || replayDropDiagnosticsChanged || inboundDropDiagnosticsChanged) && session) {
