@@ -4,8 +4,9 @@ import { join } from "node:path";
 import test from "node:test";
 
 function extractFunctionSource(file: string, functionName: string): string {
-  const marker = `function ${functionName}(`;
-  const start = file.indexOf(marker);
+  const asyncMarker = `async function ${functionName}(`;
+  const plainMarker = `function ${functionName}(`;
+  const start = file.indexOf(asyncMarker) >= 0 ? file.indexOf(asyncMarker) : file.indexOf(plainMarker);
   if (start < 0) {
     throw new Error(`Unable to find ${functionName} in index.html`);
   }
@@ -40,14 +41,30 @@ ${extractFunctionSource(indexHtml, "readStoredPrekeyRecord")}
 ${extractFunctionSource(indexHtml, "buildPrekeySessionRefSuffix")}
 ${extractFunctionSource(indexHtml, "buildExpectedInboundPrekeySessionRefPrefix")}
 ${extractFunctionSource(indexHtml, "doesEstablishedSessionMatchInboundPrekeyContext")}
+${extractFunctionSource(indexHtml, "isInboundPrekeyFallbackRecoveryError")}
+${extractFunctionSource(indexHtml, "attemptInboundHandshakeRecovery")}
 return {
   doesEstablishedSessionMatchInboundPrekeyContext,
+  isInboundPrekeyFallbackRecoveryError,
+  attemptInboundHandshakeRecovery,
 };
 `
 )();
 
-const { doesEstablishedSessionMatchInboundPrekeyContext } = bootstrap as {
+const {
+  doesEstablishedSessionMatchInboundPrekeyContext,
+  isInboundPrekeyFallbackRecoveryError,
+  attemptInboundHandshakeRecovery,
+} = bootstrap as {
   doesEstablishedSessionMatchInboundPrekeyContext: (session: unknown, inboundPrekeyMetadata: unknown) => boolean;
+  isInboundPrekeyFallbackRecoveryError: (error: unknown) => boolean;
+  attemptInboundHandshakeRecovery: (
+    conversationId: string,
+    localDeviceId: string,
+    remoteDeviceId: string,
+    remoteIdentityPublicJwk: unknown,
+    installationId: string
+  ) => Promise<unknown>;
 };
 
 function establishedSession(overrides: Record<string, unknown> = {}) {
@@ -124,4 +141,64 @@ test("matching established inbound metadata remains compatible", () => {
   };
 
   assert.equal(doesEstablishedSessionMatchInboundPrekeyContext(session, inboundPrekeyMetadata), true);
+});
+
+
+test("fallback-required prekey errors are classified for handshake recovery", () => {
+  assert.equal(
+    isInboundPrekeyFallbackRecoveryError(new Error("Prekey storage migration required: missing local signed prekey private material")),
+    true
+  );
+  assert.equal(
+    isInboundPrekeyFallbackRecoveryError(new Error("Inbound prekey envelope referenced retired one-time prekey key id 41; fallback to explicit handshake required.")),
+    true
+  );
+  assert.equal(isInboundPrekeyFallbackRecoveryError(new Error("Handshake identity signature verification failed.")), false);
+});
+
+test("fallback required triggers explicit handshake recovery attempt instead of permanent inbound failure", async () => {
+  const calls: string[] = [];
+  let persistedSession: Record<string, unknown> | null = null;
+
+  (globalThis as Record<string, unknown>).createHandshakeInitPayload = async () => {
+    calls.push("create-init");
+    return { handshakeId: "hs-recovery" };
+  };
+  (globalThis as Record<string, unknown>).postConversationHandshakeEvent = async (_conversationId: string, _installationId: string, payload: { stage: string }) => {
+    calls.push(`post:${payload.stage}`);
+  };
+  (globalThis as Record<string, unknown>).listConversationHandshakeEvents = async (_conversationId: string, _installationId: string, _remoteDeviceId: string, stage: string) => {
+    calls.push(`list:${stage}`);
+    if (stage === "response") {
+      return [{ handshakeId: "hs-recovery", payload: { handshakeId: "hs-recovery" } }];
+    }
+    return [];
+  };
+  (globalThis as Record<string, unknown>).completeHandshakeWithResponse = async () => {
+    calls.push("complete-response");
+    persistedSession = { stage: "established", handshakeId: "hs-recovery" };
+  };
+  (globalThis as Record<string, unknown>).respondToHandshakePayload = async () => {
+    calls.push("respond-init");
+    return { responsePayload: { handshakeId: "hs-recovery" } };
+  };
+  (globalThis as Record<string, unknown>).readStoredHandshakeSession = async () => {
+    calls.push("read-session");
+    return persistedSession;
+  };
+  (globalThis as Record<string, unknown>).saveStoredHandshakeSession = async () => {
+    calls.push("save-session");
+  };
+
+  const recovered = await attemptInboundHandshakeRecovery("c1", "local-a", "remote-b", { kty: "RSA" }, "install-x");
+
+  assert.deepEqual(recovered, { stage: "established", handshakeId: "hs-recovery" });
+  assert.deepEqual(calls, [
+    "create-init",
+    "post:init",
+    "list:response",
+    "complete-response",
+    "read-session",
+    "save-session",
+  ]);
 });
