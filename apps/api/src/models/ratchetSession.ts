@@ -564,6 +564,30 @@ export class RatchetSessionRepository {
     return { ...input, updatedAt };
   }
 
+  commitDeliveryCursorFromToken(input: {
+    receiverDeviceId: string;
+    conversationId?: string;
+    cursorToken: string;
+  }): DeliveryCursorRecord {
+    const cursor = this.decodeCursorToken(input.cursorToken);
+
+    if (cursor.receiverDeviceId !== input.receiverDeviceId) {
+      throw new Error("cursor receiver_device_id mismatch");
+    }
+
+    if (input.conversationId && cursor.conversationId !== input.conversationId) {
+      throw new Error("cursor conversation_id mismatch");
+    }
+
+    return this.upsertDeliveryCursor({
+      receiverDeviceId: cursor.receiverDeviceId,
+      senderDeviceId: cursor.senderDeviceId,
+      conversationId: cursor.conversationId,
+      lastEnvelopeCreatedAt: cursor.lastEnvelopeCreatedAt,
+      lastEnvelopeId: cursor.lastEnvelopeId,
+    });
+  }
+
   private encodeCursorToken(cursor: DeliveryCursorRecord): string {
     return Buffer.from(JSON.stringify(cursor), "utf-8").toString("base64url");
   }
