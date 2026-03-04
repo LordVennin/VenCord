@@ -2120,6 +2120,27 @@
         return typeof selectedRecipientDeviceId === "string" ? selectedRecipientDeviceId.trim() : "";
       }
 
+      function resolveInboundRecipientDeviceRecord(effectiveRemoteSenderDeviceId, recipientDevices, selectedRecipientDeviceId = "") {
+        const normalizedRemoteSenderDeviceId =
+          typeof effectiveRemoteSenderDeviceId === "string" ? effectiveRemoteSenderDeviceId.trim() : "";
+        const normalizedSelectedRecipientDeviceId =
+          typeof selectedRecipientDeviceId === "string" ? selectedRecipientDeviceId.trim() : "";
+        const list = Array.isArray(recipientDevices) ? recipientDevices : [];
+
+        if (normalizedRemoteSenderDeviceId) {
+          const matchedRecord = list.find((entry) => entry?.deviceId === normalizedRemoteSenderDeviceId);
+          if (matchedRecord) {
+            return matchedRecord;
+          }
+        }
+
+        if (normalizedSelectedRecipientDeviceId) {
+          return list.find((entry) => entry?.deviceId === normalizedSelectedRecipientDeviceId) || null;
+        }
+
+        return null;
+      }
+
       function assertSuccessfulPrekeySessionState(session, fallbackCategory, contextLabel) {
         if (!session || typeof session !== "object") {
           throw buildPrekeyError(`Prekey assertion failed (${contextLabel}): session is missing.`, {
@@ -6582,6 +6603,7 @@
             const nextMessages = [];
             const discoveredConversationIds = new Set();
             const sessionByRemoteSenderDeviceId = new Map();
+            const remoteIdentityPublicJwkBySenderDeviceId = new Map();
             const legacyInvalidEnvelopeIds = new Set(getInboundLegacyInvalidEnvelopeIds(session));
             let sawNewLegacyInvalidEnvelope = false;
             const persistedStaleLegacyQuarantineEntries = readPersistedStaleLegacyPrekeyEnvelopeIds(
@@ -6610,6 +6632,22 @@
               const envelope = entry?.envelope;
               const envelopeOrigin = resolveEnvelopeOrigin(entry, "queue_replay");
               const effectiveRemoteSenderDeviceId = resolveInboundRemoteSenderDeviceId(entry, selectedRecipientDeviceId);
+              const effectiveRecipientRecord = resolveInboundRecipientDeviceRecord(
+                effectiveRemoteSenderDeviceId,
+                recipientDevices,
+                selectedRecipientDeviceId
+              );
+              const effectiveRecipientFingerprint =
+                typeof effectiveRecipientRecord?.fingerprint === "string" ? effectiveRecipientRecord.fingerprint : "";
+              const effectiveRemotePublicJwk = remoteIdentityPublicJwkBySenderDeviceId.has(effectiveRemoteSenderDeviceId)
+                ? remoteIdentityPublicJwkBySenderDeviceId.get(effectiveRemoteSenderDeviceId)
+                : effectiveRecipientRecord?.publicKey
+                  ? await importRemoteIdentityPublicJwkFromSpki(effectiveRecipientRecord.publicKey)
+                  : remotePublicJwk;
+
+              if (effectiveRemotePublicJwk && effectiveRemoteSenderDeviceId) {
+                remoteIdentityPublicJwkBySenderDeviceId.set(effectiveRemoteSenderDeviceId, effectiveRemotePublicJwk);
+              }
 
               if (!effectiveRemoteSenderDeviceId) {
                 incrementInboundDropCounter(inboundDropCounters, "quarantine");
@@ -6687,7 +6725,7 @@
                     conversationId,
                     localDeviceId,
                     effectiveRemoteSenderDeviceId,
-                    typeof recipient?.fingerprint === "string" ? recipient.fingerprint : "",
+                    effectiveRecipientFingerprint,
                     envelope,
                     envelopeOrigin
                   );
@@ -6710,7 +6748,7 @@
                     conversationId,
                     localDeviceId,
                     effectiveRemoteSenderDeviceId,
-                    remotePublicJwk,
+                    effectiveRemotePublicJwk,
                     installationId
                   );
                   didReplaceSessionFromInboundPrekeyEnvelope = Boolean(sessionForEnvelope && sessionForEnvelope.stage === "established");
@@ -6807,7 +6845,7 @@
                     conversationId,
                     localDeviceId,
                     effectiveRemoteSenderDeviceId,
-                    remotePublicJwk,
+                    effectiveRemotePublicJwk,
                     installationId
                   );
 
