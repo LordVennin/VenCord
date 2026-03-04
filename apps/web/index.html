@@ -2106,6 +2106,20 @@
         return fallback;
       }
 
+      function resolveInboundRemoteSenderDeviceId(entry, selectedRecipientDeviceId = "") {
+        const senderDeviceIdFromEntry = typeof entry?.senderDeviceId === "string" ? entry.senderDeviceId.trim() : "";
+        if (senderDeviceIdFromEntry) {
+          return senderDeviceIdFromEntry;
+        }
+
+        const senderDeviceIdFromEnvelope = typeof entry?.envelope?.senderDeviceId === "string" ? entry.envelope.senderDeviceId.trim() : "";
+        if (senderDeviceIdFromEnvelope) {
+          return senderDeviceIdFromEnvelope;
+        }
+
+        return typeof selectedRecipientDeviceId === "string" ? selectedRecipientDeviceId.trim() : "";
+      }
+
       function assertSuccessfulPrekeySessionState(session, fallbackCategory, contextLabel) {
         if (!session || typeof session !== "object") {
           throw buildPrekeyError(`Prekey assertion failed (${contextLabel}): session is missing.`, {
@@ -6567,6 +6581,7 @@
 
             const nextMessages = [];
             const discoveredConversationIds = new Set();
+            const sessionByRemoteSenderDeviceId = new Map();
             const legacyInvalidEnvelopeIds = new Set(getInboundLegacyInvalidEnvelopeIds(session));
             let sawNewLegacyInvalidEnvelope = false;
             const persistedStaleLegacyQuarantineEntries = readPersistedStaleLegacyPrekeyEnvelopeIds(
@@ -6594,6 +6609,22 @@
             for (const entry of envelopes) {
               const envelope = entry?.envelope;
               const envelopeOrigin = resolveEnvelopeOrigin(entry, "queue_replay");
+              const effectiveRemoteSenderDeviceId = resolveInboundRemoteSenderDeviceId(entry, selectedRecipientDeviceId);
+
+              if (!effectiveRemoteSenderDeviceId) {
+                incrementInboundDropCounter(inboundDropCounters, "quarantine");
+                inboundDropDiagnosticsChanged = true;
+                continue;
+              }
+
+              let sessionForEnvelope = sessionByRemoteSenderDeviceId.has(effectiveRemoteSenderDeviceId)
+                ? sessionByRemoteSenderDeviceId.get(effectiveRemoteSenderDeviceId)
+                : await readStoredHandshakeSession(conversationId, localDeviceId, effectiveRemoteSenderDeviceId);
+              sessionByRemoteSenderDeviceId.set(effectiveRemoteSenderDeviceId, sessionForEnvelope || null);
+
+              if (effectiveRemoteSenderDeviceId === selectedRecipientDeviceId && sessionForEnvelope) {
+                session = sessionForEnvelope;
+              }
 
               if (envelope?.aad?.conversationId && typeof envelope.aad.conversationId === "string") {
                 const discoveredConversationId = envelope.aad.conversationId.trim().toLowerCase();
@@ -6645,22 +6676,22 @@
                 continue;
               }
 
-              const sessionMatchesInboundPrekeyContext = doesEstablishedSessionMatchInboundPrekeyContext(session, inboundPrekeyMetadata);
+              const sessionMatchesInboundPrekeyContext = doesEstablishedSessionMatchInboundPrekeyContext(sessionForEnvelope, inboundPrekeyMetadata);
               const shouldDeriveResponderSessionFromInboundPrekeyEnvelope =
-                inboundPrekeyMetadata.indicated && (!session || session.stage !== "established" || !sessionMatchesInboundPrekeyContext);
+                inboundPrekeyMetadata.indicated && (!sessionForEnvelope || sessionForEnvelope.stage !== "established" || !sessionMatchesInboundPrekeyContext);
               let didReplaceSessionFromInboundPrekeyEnvelope = false;
 
               if (shouldDeriveResponderSessionFromInboundPrekeyEnvelope) {
                 try {
-                  session = await deriveResponderSessionFromInboundPrekeyEnvelope(
+                  sessionForEnvelope = await deriveResponderSessionFromInboundPrekeyEnvelope(
                     conversationId,
                     localDeviceId,
-                    selectedRecipientDeviceId,
+                    effectiveRemoteSenderDeviceId,
                     typeof recipient?.fingerprint === "string" ? recipient.fingerprint : "",
                     envelope,
                     envelopeOrigin
                   );
-                  didReplaceSessionFromInboundPrekeyEnvelope = Boolean(session && session.stage === "established");
+                  didReplaceSessionFromInboundPrekeyEnvelope = Boolean(sessionForEnvelope && sessionForEnvelope.stage === "established");
                 } catch (error) {
                   if (!isInboundPrekeyFallbackRecoveryError(error)) {
                     throw error;
@@ -6669,28 +6700,29 @@
                   console.warn("[inbound-prekey-fallback-recovery-required]", {
                     conversationId,
                     localDeviceId,
-                    remoteDeviceId: selectedRecipientDeviceId,
+                    remoteDeviceId: effectiveRemoteSenderDeviceId,
                     envelopeId,
                     keySessionRef: inboundPrekeyMetadata.keySessionRef,
                     reason: error instanceof Error ? error.message : String(error || "unknown"),
                   });
                   setChatStatus("Inbound prekey material missing; attempting handshake recovery.");
-                  session = await attemptInboundHandshakeRecovery(
+                  sessionForEnvelope = await attemptInboundHandshakeRecovery(
                     conversationId,
                     localDeviceId,
-                    selectedRecipientDeviceId,
+                    effectiveRemoteSenderDeviceId,
                     remotePublicJwk,
                     installationId
                   );
-                  didReplaceSessionFromInboundPrekeyEnvelope = Boolean(session && session.stage === "established");
+                  didReplaceSessionFromInboundPrekeyEnvelope = Boolean(sessionForEnvelope && sessionForEnvelope.stage === "established");
                 }
               }
 
-              if (didReplaceSessionFromInboundPrekeyEnvelope && session) {
-                await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, session);
+              if (didReplaceSessionFromInboundPrekeyEnvelope && sessionForEnvelope) {
+                await saveStoredHandshakeSession(conversationId, localDeviceId, effectiveRemoteSenderDeviceId, sessionForEnvelope);
+                sessionByRemoteSenderDeviceId.set(effectiveRemoteSenderDeviceId, sessionForEnvelope);
               }
 
-              if (!session || session.stage !== "established") {
+              if (!sessionForEnvelope || sessionForEnvelope.stage !== "established") {
                 if (
                   inboundPrekeyMetadata.indicated &&
                   envelopeOrigin === "queue_replay" &&
@@ -6717,20 +6749,25 @@
                 continue;
               }
 
-              try {
-                const decrypted = await decryptConversationEnvelope(session, envelope);
+                try {
+                const decrypted = await decryptConversationEnvelope(sessionForEnvelope, envelope);
                 nextMessages.push({ id: envelope.aad.messageId, sender: "peer", text: decrypted.plaintext, counter: decrypted.counter });
                 consecutiveReplayDropCount = 0;
-                session = {
-                  ...session,
+                sessionForEnvelope = {
+                  ...sessionForEnvelope,
                   ratchet: {
-                    ...(session.ratchet || {}),
-                    sendCounter: Number(session?.ratchet?.sendCounter || 0),
+                    ...(sessionForEnvelope.ratchet || {}),
+                    sendCounter: Number(sessionForEnvelope?.ratchet?.sendCounter || 0),
                     receiveCounter: decrypted.counter,
                     keyEpoch: decrypted.keyEpoch,
                     skippedMessageKeys: decrypted.skippedMessageKeys,
                   },
                 };
+                sessionByRemoteSenderDeviceId.set(effectiveRemoteSenderDeviceId, sessionForEnvelope);
+                await saveStoredHandshakeSession(conversationId, localDeviceId, effectiveRemoteSenderDeviceId, sessionForEnvelope);
+                if (effectiveRemoteSenderDeviceId === selectedRecipientDeviceId) {
+                  session = sessionForEnvelope;
+                }
               } catch (error) {
                 const message = error instanceof Error ? error.message : "";
 
@@ -6743,7 +6780,7 @@
                   const replayDropReport = recordInboundReplayDrop(
                     replayDropDiagnostics,
                     envelope,
-                    session,
+                    sessionForEnvelope,
                     localReplayDropCount,
                     consecutiveReplayDropCount
                   );
@@ -6760,23 +6797,23 @@
                   console.warn("[inbound-prekey-decrypt-recovery-required]", {
                     conversationId,
                     localDeviceId,
-                    remoteDeviceId: selectedRecipientDeviceId,
+                    remoteDeviceId: effectiveRemoteSenderDeviceId,
                     envelopeId,
                     keySessionRef: inboundPrekeyMetadata.keySessionRef,
                     reason: message || "unknown",
                   });
                   setChatStatus("Inbound decrypt fallback required; attempting handshake recovery.");
-                  session = await attemptInboundHandshakeRecovery(
+                  sessionForEnvelope = await attemptInboundHandshakeRecovery(
                     conversationId,
                     localDeviceId,
-                    selectedRecipientDeviceId,
+                    effectiveRemoteSenderDeviceId,
                     remotePublicJwk,
                     installationId
                   );
 
-                  if (session?.stage === "established") {
+                  if (sessionForEnvelope?.stage === "established") {
                     try {
-                      const decryptedAfterRecovery = await decryptConversationEnvelope(session, envelope);
+                      const decryptedAfterRecovery = await decryptConversationEnvelope(sessionForEnvelope, envelope);
                       nextMessages.push({
                         id: envelope.aad.messageId,
                         sender: "peer",
@@ -6784,22 +6821,27 @@
                         counter: decryptedAfterRecovery.counter,
                       });
                       consecutiveReplayDropCount = 0;
-                      session = {
-                        ...session,
+                      sessionForEnvelope = {
+                        ...sessionForEnvelope,
                         ratchet: {
-                          ...(session.ratchet || {}),
-                          sendCounter: Number(session?.ratchet?.sendCounter || 0),
+                          ...(sessionForEnvelope.ratchet || {}),
+                          sendCounter: Number(sessionForEnvelope?.ratchet?.sendCounter || 0),
                           receiveCounter: decryptedAfterRecovery.counter,
                           keyEpoch: decryptedAfterRecovery.keyEpoch,
                           skippedMessageKeys: decryptedAfterRecovery.skippedMessageKeys,
                         },
                       };
+                      sessionByRemoteSenderDeviceId.set(effectiveRemoteSenderDeviceId, sessionForEnvelope);
+                      await saveStoredHandshakeSession(conversationId, localDeviceId, effectiveRemoteSenderDeviceId, sessionForEnvelope);
+                      if (effectiveRemoteSenderDeviceId === selectedRecipientDeviceId) {
+                        session = sessionForEnvelope;
+                      }
                       continue;
                     } catch (retryError) {
                       console.warn("[inbound-prekey-decrypt-recovery-retry-failed]", {
                         conversationId,
                         localDeviceId,
-                        remoteDeviceId: selectedRecipientDeviceId,
+                        remoteDeviceId: effectiveRemoteSenderDeviceId,
                         envelopeId,
                         keySessionRef: inboundPrekeyMetadata.keySessionRef,
                         reason: retryError instanceof Error ? retryError.message : String(retryError || "unknown"),
@@ -6832,21 +6874,25 @@
               setInboundDropStatusBadge("");
             }
 
+            const selectedRecipientSession = sessionByRemoteSenderDeviceId.get(selectedRecipientDeviceId) || session;
+
             if (nextMessages.length > 0) {
-              await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
-                ...session,
-                syncFailureMetadata: {
-                  failureReason: "",
-                  retryAttempts: 0,
-                },
-                replayDropDiagnostics: {
-                  ...replayDropDiagnostics,
-                  consecutiveDrops: consecutiveReplayDropCount,
-                },
-                inboundDropDiagnostics: inboundDropDiagnosticsPayload,
-                inboundLegacyInvalidEnvelopeIds: Array.from(legacyInvalidEnvelopeIds),
-                staleLegacyPrekeyEnvelopeIds: staleLegacyQuarantineEntries,
-              });
+              if (selectedRecipientSession) {
+                await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
+                  ...selectedRecipientSession,
+                  syncFailureMetadata: {
+                    failureReason: "",
+                    retryAttempts: 0,
+                  },
+                  replayDropDiagnostics: {
+                    ...replayDropDiagnostics,
+                    consecutiveDrops: consecutiveReplayDropCount,
+                  },
+                  inboundDropDiagnostics: inboundDropDiagnosticsPayload,
+                  inboundLegacyInvalidEnvelopeIds: Array.from(legacyInvalidEnvelopeIds),
+                  staleLegacyPrekeyEnvelopeIds: staleLegacyQuarantineEntries,
+                });
+              }
               savePersistedStaleLegacyPrekeyEnvelopeIds(conversationId, localDeviceId, selectedRecipientDeviceId, staleLegacyQuarantineEntries);
               const inboundCursorCommitToken = getInboundCursorCommitToken(nextMessages.length, inboundCursorToken);
               await commitInboundCursorIfNeeded({
@@ -6858,9 +6904,9 @@
 
               setMessages((current) => [...current, ...nextMessages]);
               setChatStatus(`Received ${nextMessages.length} encrypted message(s).`);
-            } else if ((sawNewLegacyInvalidEnvelope || staleLegacyQuarantineChanged || replayDropDiagnosticsChanged || inboundDropDiagnosticsChanged) && session) {
+            } else if ((sawNewLegacyInvalidEnvelope || staleLegacyQuarantineChanged || replayDropDiagnosticsChanged || inboundDropDiagnosticsChanged) && selectedRecipientSession) {
               await saveStoredHandshakeSession(conversationId, localDeviceId, selectedRecipientDeviceId, {
-                ...session,
+                ...selectedRecipientSession,
                 replayDropDiagnostics: {
                   ...replayDropDiagnostics,
                   consecutiveDrops: consecutiveReplayDropCount,
