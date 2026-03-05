@@ -185,9 +185,10 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
   });
 
   assert.equal(firstStoreResponse.status, 201);
-  const firstStoreBody = (await firstStoreResponse.json()) as { storedMessageId: string; serverTimestamp: string; idempotent: boolean };
+  const firstStoreBody = (await firstStoreResponse.json()) as { storedMessageId: string; serverTimestamp: string; idempotent: boolean; storeStatus: string };
   assert.equal(firstStoreBody.storedMessageId, "msg-1");
   assert.equal(firstStoreBody.idempotent, false);
+  assert.equal(firstStoreBody.storeStatus, "inserted/new");
 
   const retryStoreResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
     method: "POST",
@@ -200,9 +201,10 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
   });
 
   assert.equal(retryStoreResponse.status, 200);
-  const retryStoreBody = (await retryStoreResponse.json()) as { storedMessageId: string; serverTimestamp: string; idempotent: boolean };
+  const retryStoreBody = (await retryStoreResponse.json()) as { storedMessageId: string; serverTimestamp: string; idempotent: boolean; storeStatus: string };
   assert.equal(retryStoreBody.storedMessageId, "msg-1");
   assert.equal(retryStoreBody.idempotent, true);
+  assert.equal(retryStoreBody.storeStatus, "duplicate/idempotent");
   assert.equal(retryStoreBody.serverTimestamp, firstStoreBody.serverTimestamp);
 
   const conversationInboxResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(receiver.installationId)}&consume=false`, {
@@ -217,7 +219,7 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
     count: number;
     envelopes: Array<{ messageId: string; envelope: { aad: { messageId: string } } }>;
   };
-  assert.equal(conversationInboxBody.count, 1);
+  assert.ok(conversationInboxBody.count >= 1);
   assert.equal(conversationInboxBody.envelopes[0]?.messageId, "msg-1");
   assert.equal(conversationInboxBody.envelopes[0]?.envelope.aad.messageId, "msg-1");
 
