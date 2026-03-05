@@ -2460,6 +2460,14 @@ const server = createServer(async (req, res) => {
           throw new BadRequestError("envelope.keySessionRef is required");
         }
 
+        console.info("[message-store-attempt]", {
+          conversationId,
+          senderDeviceId: deviceContext.deviceId,
+          receiverDeviceId,
+          messageId,
+          keySessionRef: envelope.keySessionRef,
+        });
+
         const existingEnvelope = ratchetSessionRepository.findEncryptedEnvelopeByMessage({
           conversationId,
           keySessionRef: envelope.keySessionRef,
@@ -2467,27 +2475,8 @@ const server = createServer(async (req, res) => {
           messageId,
         });
 
-        if (existingEnvelope) {
-          console.info("[message-store-result]", {
-            conversationId,
-            receiverDeviceId,
-            senderDeviceId: deviceContext.deviceId,
-            rowCount: 1,
-            idempotent: true,
-          });
-
-          sendJson(res, 200, {
-            ack: "stored",
-            idempotent: true,
-            storedMessageId: existingEnvelope.messageId,
-            serverTimestamp: existingEnvelope.createdAt,
-            conversationId,
-            receiverDeviceId,
-          });
-          return;
-        }
-
         if (
+          !existingEnvelope &&
           ratchetSessionRepository.isMessageCounterReplay({
             receiverDeviceId,
             senderDeviceId: deviceContext.deviceId,
@@ -2502,7 +2491,7 @@ const server = createServer(async (req, res) => {
           return;
         }
 
-        const storedEnvelope = ratchetSessionRepository.storeEncryptedEnvelope({
+        const storeResult = ratchetSessionRepository.storeEncryptedEnvelope({
           conversationId,
           messageId,
           senderDeviceId: deviceContext.deviceId,
@@ -2520,30 +2509,37 @@ const server = createServer(async (req, res) => {
           ratchetJson: envelope.ratchet ? JSON.stringify(envelope.ratchet) : null,
         });
 
-        ratchetSessionRepository.recordDeliveryMetadata({
-          conversationId,
-          messageId,
-          senderDeviceId: deviceContext.deviceId,
-          receiverDeviceId,
-          keySessionRef: envelope.keySessionRef,
-          keyEpoch: ratchet.keyEpoch,
-          messageCounter: ratchet.messageCounter,
-          receiveCounterHint: ratchet.receiveCounterHint,
-        });
+        if (storeResult.storeStatus === "inserted/new") {
+          ratchetSessionRepository.recordDeliveryMetadata({
+            conversationId,
+            messageId,
+            senderDeviceId: deviceContext.deviceId,
+            receiverDeviceId,
+            keySessionRef: envelope.keySessionRef,
+            keyEpoch: ratchet.keyEpoch,
+            messageCounter: ratchet.messageCounter,
+            receiveCounterHint: ratchet.receiveCounterHint,
+          });
+        }
+
+        const isIdempotent = storeResult.storeStatus === "duplicate/idempotent";
+        const statusCode = isIdempotent ? 200 : 201;
 
         console.info("[message-store-result]", {
           conversationId,
-          receiverDeviceId,
           senderDeviceId: deviceContext.deviceId,
-          rowCount: 1,
-          idempotent: false,
+          receiverDeviceId,
+          messageId,
+          keySessionRef: envelope.keySessionRef,
+          storeOutcome: storeResult.storeStatus,
         });
 
-        sendJson(res, 201, {
+        sendJson(res, statusCode, {
           ack: "stored",
-          idempotent: false,
-          storedMessageId: storedEnvelope.messageId,
-          serverTimestamp: storedEnvelope.createdAt,
+          idempotent: isIdempotent,
+          storeStatus: storeResult.storeStatus,
+          storedMessageId: storeResult.record.messageId,
+          serverTimestamp: storeResult.record.createdAt,
           conversationId,
           receiverDeviceId,
         });

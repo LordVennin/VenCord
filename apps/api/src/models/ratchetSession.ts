@@ -54,6 +54,11 @@ export type MessageEnvelopeRecord = {
   createdAt: string;
 };
 
+export type StoreEncryptedEnvelopeResult = {
+  record: MessageEnvelopeRecord;
+  storeStatus: "inserted/new" | "duplicate/idempotent";
+};
+
 
 
 export type DeliveryCursorRecord = {
@@ -291,12 +296,13 @@ export class RatchetSessionRepository {
     authTag: string;
     aadJson: string;
     ratchetJson: string | null;
-  }): MessageEnvelopeRecord {
+  }): StoreEncryptedEnvelopeResult {
     const id = randomUUID();
     const createdAt = new Date().toISOString();
 
-    this.db.prepare(
-      `
+    try {
+      this.db.prepare(
+        `
       INSERT INTO message_envelopes (
         id,
         conversation_id,
@@ -316,32 +322,57 @@ export class RatchetSessionRepository {
         ratchet_json,
         created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `,
-    ).run(
-      id,
-      input.conversationId,
-      input.messageId,
-      input.senderDeviceId,
-      input.receiverDeviceId,
-      input.keySessionRef,
-      input.keyEpoch,
-      input.messageCounter,
-      input.receiveCounterHint,
-      input.envelopeVersion,
-      input.algorithmVersion,
-      input.nonce,
-      input.ciphertext,
-      input.authTag,
-      input.aadJson,
-      input.ratchetJson,
-      createdAt,
-    );
+        `,
+      ).run(
+        id,
+        input.conversationId,
+        input.messageId,
+        input.senderDeviceId,
+        input.receiverDeviceId,
+        input.keySessionRef,
+        input.keyEpoch,
+        input.messageCounter,
+        input.receiveCounterHint,
+        input.envelopeVersion,
+        input.algorithmVersion,
+        input.nonce,
+        input.ciphertext,
+        input.authTag,
+        input.aadJson,
+        input.ratchetJson,
+        createdAt,
+      );
 
-    return {
-      id,
-      ...input,
-      createdAt,
-    };
+      return {
+        record: {
+          id,
+          ...input,
+          createdAt,
+        },
+        storeStatus: "inserted/new",
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (!message.includes("UNIQUE constraint failed")) {
+        throw error;
+      }
+
+      const existingByMessage = this.findEncryptedEnvelopeByMessage({
+        conversationId: input.conversationId,
+        keySessionRef: input.keySessionRef,
+        receiverDeviceId: input.receiverDeviceId,
+        messageId: input.messageId,
+      });
+
+      if (existingByMessage) {
+        return {
+          record: existingByMessage,
+          storeStatus: "duplicate/idempotent",
+        };
+      }
+
+      throw error;
+    }
   }
 
   listEncryptedEnvelopesForReceiver(input: {

@@ -1515,6 +1515,7 @@
               }),
             });
             const body = await response.json().catch(() => ({}));
+            const responseStoreStatus = typeof body?.storeStatus === "string" ? body.storeStatus : body?.idempotent ? "duplicate/idempotent" : "inserted/new";
 
             if (!response.ok) {
               throw new Error(getApiErrorMessage(body, "Unable to flush queued encrypted message."));
@@ -1537,6 +1538,7 @@
               conversationId,
               receiverDeviceId: remoteDeviceId,
               messageId: normalized.messageId,
+              storeStatus: responseStoreStatus,
             });
             delivered += 1;
             const nextRatchet = {
@@ -6209,13 +6211,15 @@
           try {
             const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(sendTargetRecipient.publicKey);
             const messageId = resolveStableMessageIdForRetry(trimmed, sendTargetDeviceId, conversationId);
-            const appendSendCorrelationLine = (phase, entryMessageId = messageId) => {
-              const line = `${phase} envelope: conversationId=${conversationId} receiverDeviceId=${sendTargetDeviceId} messageId=${entryMessageId}`;
+            const appendSendCorrelationLine = (phase, entryMessageId = messageId, storeStatus = "") => {
+              const statusSuffix = storeStatus ? ` storeStatus=${storeStatus}` : "";
+              const line = `${phase} envelope: conversationId=${conversationId} receiverDeviceId=${sendTargetDeviceId} messageId=${entryMessageId}${statusSuffix}`;
               console.debug("[outbound-correlation]", {
                 phase,
                 conversationId,
                 receiverDeviceId: sendTargetDeviceId,
                 messageId: entryMessageId,
+                storeStatus,
               });
               setSendCorrelationLines((current) => [line, ...current].slice(0, 8));
             };
@@ -6249,7 +6253,7 @@
               recipientUsername: normalizedRecipientUsername,
               messageId,
               onStatus: setChatStatus,
-              onEnvelopeSent: (details) => appendSendCorrelationLine("sent", details?.messageId),
+              onEnvelopeSent: (details) => appendSendCorrelationLine("sent", details?.messageId, details?.storeStatus),
               session,
             });
 
