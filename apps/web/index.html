@@ -6630,7 +6630,7 @@
 
             for (const entry of envelopes) {
               const envelope = entry?.envelope;
-              const envelopeOrigin = resolveEnvelopeOrigin(entry, "queue_replay");
+              const envelopeOrigin = resolveEnvelopeOrigin(entry, "fresh_inbox_fetch");
               const effectiveRemoteSenderDeviceId = resolveInboundRemoteSenderDeviceId(entry, selectedRecipientDeviceId);
               const effectiveRecipientRecord = resolveInboundRecipientDeviceRecord(
                 effectiveRemoteSenderDeviceId,
@@ -6704,7 +6704,7 @@
                 continue;
               }
 
-              if (isLegacyInvalidStrictPrekeyEnvelope(inboundPrekeyMetadata)) {
+              if (isLegacyInvalidStrictPrekeyEnvelope(inboundPrekeyMetadata) && envelopeOrigin === "queue_replay") {
                 if (envelopeId) {
                   legacyInvalidEnvelopeIds.add(envelopeId);
                   sawNewLegacyInvalidEnvelope = true;
