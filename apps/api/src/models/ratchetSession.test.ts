@@ -342,3 +342,85 @@ test("deleteLegacyEnvelopeRowsForReceiver removes matching rows from envelopes a
   db.close();
   rmSync(tempDir, { recursive: true, force: true });
 });
+
+test("cursor comparison preserves envelopes created later within the same second", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "api-ratchet-session-cursor-ordering-"));
+  const dbPath = join(tempDir, "api.sqlite");
+  const db = createDatabase(dbPath);
+
+  db.exec(`
+    INSERT INTO users (id, username, display_name, password_hash, created_at)
+    VALUES ('u1', 'user1', 'User One', 'hash', '2024-01-01T00:00:00.000Z');
+  `);
+
+  db.exec(`
+    INSERT INTO devices (id, user_id, installation_id, device_name, created_at, last_seen_at, revoked_at)
+    VALUES
+      ('d1', 'u1', 'inst-1', 'Laptop', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', NULL),
+      ('d2', 'u1', 'inst-2', 'Phone', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', NULL);
+  `);
+
+  const repository = new RatchetSessionRepository(db);
+
+  const first = repository.storeEncryptedEnvelope({
+    conversationId: "conv-1",
+    messageId: "m-1",
+    senderDeviceId: "d1",
+    receiverDeviceId: "d2",
+    keySessionRef: "session-1:epoch:0",
+    keyEpoch: 0,
+    messageCounter: 1,
+    receiveCounterHint: 0,
+    envelopeVersion: "v1",
+    algorithmVersion: "aead-aes-256-gcm-v1",
+    nonce: "nonce-1",
+    ciphertext: "cipher-1",
+    authTag: "tag-1",
+    aadJson: '{"conversationId":"conv-1"}',
+    ratchetJson: null,
+  });
+
+  db.prepare("UPDATE message_envelopes SET created_at = ? WHERE id = ?").run("2026-01-01T00:00:00.100Z", first.id);
+
+  const firstRead = repository.listEncryptedEnvelopesForReceiver({
+    receiverDeviceId: "d2",
+    senderDeviceId: "d1",
+    conversationId: "conv-1",
+    consume: true,
+  });
+
+  assert.equal(firstRead.envelopes.length, 1);
+
+  const second = repository.storeEncryptedEnvelope({
+    conversationId: "conv-1",
+    messageId: "m-2",
+    senderDeviceId: "d1",
+    receiverDeviceId: "d2",
+    keySessionRef: "session-1:epoch:0",
+    keyEpoch: 0,
+    messageCounter: 2,
+    receiveCounterHint: 0,
+    envelopeVersion: "v1",
+    algorithmVersion: "aead-aes-256-gcm-v1",
+    nonce: "nonce-2",
+    ciphertext: "cipher-2",
+    authTag: "tag-2",
+    aadJson: '{"conversationId":"conv-1"}',
+    ratchetJson: null,
+  });
+
+  db.prepare("UPDATE message_envelopes SET created_at = ? WHERE id = ?").run("2026-01-01T00:00:00.900Z", second.id);
+
+  const secondRead = repository.listEncryptedEnvelopesForReceiver({
+    receiverDeviceId: "d2",
+    senderDeviceId: "d1",
+    conversationId: "conv-1",
+    consume: false,
+  });
+
+  assert.equal(secondRead.envelopes.length, 1);
+  assert.equal(secondRead.envelopes[0]?.messageId, "m-2");
+
+  db.close();
+  rmSync(tempDir, { recursive: true, force: true });
+});
