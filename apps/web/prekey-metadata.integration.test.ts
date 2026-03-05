@@ -341,12 +341,117 @@ test("both users sending first messages concurrently reconciles sessions without
   await bobPage.locator(`.conversation-list-item:has-text("@${alice}")`).click();
   await selectFirstRecipientDevice(bobPage);
 
+  const aliceSendResponsePromise = alicePage.waitForResponse((response) => {
+    if (response.request().method() !== "POST") return false;
+    return /\/conversations\/[^/]+\/messages/.test(new URL(response.url()).pathname);
+  });
+  const bobSendResponsePromise = bobPage.waitForResponse((response) => {
+    if (response.request().method() !== "POST") return false;
+    return /\/conversations\/[^/]+\/messages/.test(new URL(response.url()).pathname);
+  });
+
   await alicePage.fill('textarea[placeholder="Write encrypted message"]', "alice first");
   await bobPage.fill('textarea[placeholder="Write encrypted message"]', "bob first");
   await Promise.all([
     alicePage.click('button:has-text("Queue encrypted")'),
     bobPage.click('button:has-text("Queue encrypted")'),
   ]);
+
+  const aliceSendResponse = await aliceSendResponsePromise;
+  const bobSendResponse = await bobSendResponsePromise;
+  assert.ok(aliceSendResponse.ok());
+  assert.ok(bobSendResponse.ok());
+
+  const aliceSendRequestBody = aliceSendResponse.request().postDataJSON() as {
+    receiverDeviceId: string;
+    messageId: string;
+    envelope: {
+      keySessionRef: string;
+      senderDeviceId: string;
+    };
+  };
+  const bobSendRequestBody = bobSendResponse.request().postDataJSON() as {
+    receiverDeviceId: string;
+    messageId: string;
+    envelope: {
+      keySessionRef: string;
+      senderDeviceId: string;
+    };
+  };
+
+  const aliceSendPayload = (await aliceSendResponse.json()) as {
+    ack: string;
+    storeStatus: string;
+    conversationId: string;
+    receiverDeviceId: string;
+    storedMessageId: string;
+  };
+  const bobSendPayload = (await bobSendResponse.json()) as {
+    ack: string;
+    storeStatus: string;
+    conversationId: string;
+    receiverDeviceId: string;
+    storedMessageId: string;
+  };
+
+  assert.equal(aliceSendPayload.ack, "stored");
+  assert.equal(bobSendPayload.ack, "stored");
+  assert.ok(typeof aliceSendPayload.storeStatus === "string" && aliceSendPayload.storeStatus.length > 0);
+  assert.ok(typeof bobSendPayload.storeStatus === "string" && bobSendPayload.storeStatus.length > 0);
+
+  const bobInstallationId = new URL(bobSendResponse.url()).searchParams.get("installationId") ?? "";
+  assert.ok(bobInstallationId.length > 0);
+
+  const pollDiagnostics: Array<{ attempt: number; filteredCount: number; unfilteredCount: number }> = [];
+  const maxZeroPollAttempts = 5;
+  let observedNonZeroPoll = false;
+
+  for (let attempt = 1; attempt <= maxZeroPollAttempts; attempt += 1) {
+    const filteredPollResponse = await bobContext.request.get(
+      `${WEB_BASE}/conversations/${encodeURIComponent(aliceSendPayload.conversationId)}/messages?installationId=${encodeURIComponent(
+        bobInstallationId
+      )}&senderDeviceId=${encodeURIComponent(aliceSendRequestBody.envelope.senderDeviceId)}&consume=false`
+    );
+    assert.equal(filteredPollResponse.status(), 200);
+    const filteredPollBody = (await filteredPollResponse.json()) as { count: number };
+
+    const unfilteredPollResponse = await bobContext.request.get(
+      `${WEB_BASE}/conversations/${encodeURIComponent(aliceSendPayload.conversationId)}/messages?installationId=${encodeURIComponent(
+        bobInstallationId
+      )}&consume=false`
+    );
+    assert.equal(unfilteredPollResponse.status(), 200);
+    const unfilteredPollBody = (await unfilteredPollResponse.json()) as { count: number };
+
+    pollDiagnostics.push({
+      attempt,
+      filteredCount: filteredPollBody.count,
+      unfilteredCount: unfilteredPollBody.count,
+    });
+
+    if (filteredPollBody.count > 0 || unfilteredPollBody.count > 0) {
+      observedNonZeroPoll = true;
+      break;
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+
+  t.diagnostic(
+    `[prekey-race-observability] senderDeviceId=${aliceSendRequestBody.envelope.senderDeviceId} receiverDeviceId=${aliceSendRequestBody.receiverDeviceId} messageId=${aliceSendRequestBody.messageId} keySessionRef=${aliceSendRequestBody.envelope.keySessionRef} filteredPollCounts=${pollDiagnostics
+      .map(({ attempt, filteredCount }) => `${attempt}:${filteredCount}`)
+      .join(",")} unfilteredPollCounts=${pollDiagnostics.map(({ attempt, unfilteredCount }) => `${attempt}:${unfilteredCount}`).join(",")}`
+  );
+  t.diagnostic(
+    `[prekey-race-observability] senderDeviceId=${bobSendRequestBody.envelope.senderDeviceId} receiverDeviceId=${bobSendRequestBody.receiverDeviceId} messageId=${bobSendRequestBody.messageId} keySessionRef=${bobSendRequestBody.envelope.keySessionRef} storeStatus=${bobSendPayload.storeStatus}`
+  );
+
+  assert.ok(
+    observedNonZeroPoll,
+    `Receiver polls stayed at zero for ${maxZeroPollAttempts} attempts despite sender store success=${aliceSendPayload.storeStatus}. Diagnostics=${JSON.stringify(
+      pollDiagnostics
+    )}`
+  );
 
   await Promise.all([
     alicePage.click('button:has-text("Sync inbound")'),
