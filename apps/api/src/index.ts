@@ -2414,11 +2414,10 @@ const server = createServer(async (req, res) => {
           messageId,
           keySessionRef: envelope?.keySessionRef || "",
         });
-        console.info("[message-store-correlation]", {
-          senderDeviceId: deviceContext.deviceId,
-          receiverDeviceId,
+        console.info("[message-post-correlation]", {
           conversationId,
           messageId,
+          receiverDeviceId,
         });
 
         if (!conversationId) {
@@ -2698,6 +2697,13 @@ const server = createServer(async (req, res) => {
           senderDeviceId: senderDeviceId || undefined,
           rowCount: result.envelopes.length,
           consume,
+        });
+        console.info("[message-list-correlation]", {
+          conversationId,
+          messageIds: result.envelopes.map((envelope) => envelope.messageId),
+          receiverDeviceId: deviceContext.deviceId,
+          senderDeviceIdFilter: senderDeviceId || undefined,
+          rowCount: result.envelopes.length,
         });
 
         sendJson(res, 200, {

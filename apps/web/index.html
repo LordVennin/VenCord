@@ -1414,6 +1414,7 @@
 
       async function flushQueuedOutboundMessages(conversationId, localDeviceId, remoteDeviceId, installationId, session, options = {}) {
         const onEnvelopeSent = typeof options?.onEnvelopeSent === "function" ? options.onEnvelopeSent : null;
+        const selectedRecipientDeviceId = typeof options?.selectedRecipientDeviceId === "string" ? options.selectedRecipientDeviceId : remoteDeviceId;
         if (!session || session.stage !== "established") {
           return { delivered: 0, failed: 0, pending: 0, session };
         }
@@ -1498,6 +1499,12 @@
               messageId: normalized.messageId,
               keySessionRef: deterministicKeySessionRef,
               prekeyBootstrap: queuedPrekeyBootstrap,
+            });
+            console.info("[target-integrity]", {
+              selectedRecipientDeviceId,
+              sendTargetDeviceId: remoteDeviceId,
+              conversationId,
+              messageId: normalized.messageId,
             });
             console.debug("[outbound-envelope-send]", {
               conversationId,
@@ -6062,6 +6069,7 @@
           const initialSession = options?.session;
           const first = await flushQueuedOutboundMessages(conversationId, localDeviceId, remoteDeviceId, installationId, initialSession, {
             onEnvelopeSent,
+            selectedRecipientDeviceId: options?.selectedRecipientDeviceId,
           });
 
           if (!queueContainsRecoverableFailure(first.session)) {
@@ -6095,6 +6103,7 @@
 
           const second = await flushQueuedOutboundMessages(conversationId, localDeviceId, remoteDeviceId, installationId, ensured.session, {
             onEnvelopeSent,
+            selectedRecipientDeviceId: options?.selectedRecipientDeviceId,
           });
           return {
             delivered: first.delivered + second.delivered,
@@ -6211,6 +6220,12 @@
           try {
             const remotePublicJwk = await importRemoteIdentityPublicJwkFromSpki(sendTargetRecipient.publicKey);
             const messageId = resolveStableMessageIdForRetry(trimmed, sendTargetDeviceId, conversationId);
+            console.info("[target-integrity]", {
+              selectedRecipientDeviceId,
+              sendTargetDeviceId,
+              conversationId,
+              messageId,
+            });
             const appendSendCorrelationLine = (phase, entryMessageId = messageId, storeStatus = "") => {
               const statusSuffix = storeStatus ? ` storeStatus=${storeStatus}` : "";
               const line = `${phase} envelope: conversationId=${conversationId} receiverDeviceId=${sendTargetDeviceId} messageId=${entryMessageId}${statusSuffix}`;
@@ -6252,6 +6267,7 @@
             const flushResult = await flushQueueWithSessionRecovery(localDeviceId, sendTargetDeviceId, remotePublicJwk, installationId, {
               recipientUsername: normalizedRecipientUsername,
               messageId,
+              selectedRecipientDeviceId,
               onStatus: setChatStatus,
               onEnvelopeSent: (details) => appendSendCorrelationLine("sent", details?.messageId, details?.storeStatus),
               session,
