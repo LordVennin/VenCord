@@ -61,16 +61,23 @@ const indexHtml = readFileSync(join(process.cwd(), "apps/web/index.html"), "utf8
 const bootstrap = new Function(
   `
 ${extractFunctionSource(indexHtml, "fetchConversationEnvelopesWithFallback")}
-return { fetchConversationEnvelopesWithFallback };
+${extractFunctionSource(indexHtml, "shouldIncrementInboundFallbackBadge")}
+return { fetchConversationEnvelopesWithFallback, shouldIncrementInboundFallbackBadge };
 `
 )();
 
-const { fetchConversationEnvelopesWithFallback } = bootstrap as {
+const { fetchConversationEnvelopesWithFallback, shouldIncrementInboundFallbackBadge } = bootstrap as {
   fetchConversationEnvelopesWithFallback: (
     fetchConversationEnvelopes: (senderDeviceId?: string) => Promise<{ count: number; envelopes: Array<{ envelope: { aad: { messageId: string } } }> }>,
     preferredSenderDeviceId: string,
     options?: { preferUnfilteredFirst?: boolean }
   ) => Promise<{ count: number; envelopes: Array<{ envelope: { aad: { messageId: string } } }>; modeUsed: "filtered" | "unfiltered"; usedFallbackUnfilteredFetch: boolean }>;
+  shouldIncrementInboundFallbackBadge: (params: {
+    usedFallbackUnfilteredFetch: boolean;
+    envelopeCount: number;
+    senderFilterMissCountBefore: number;
+    senderFilterMissCountAfter: number;
+  }) => boolean;
 };
 
 test("regression: device rebinding still allows inbound after selecting conversation again", async () => {
@@ -109,4 +116,27 @@ test("regression: device rebinding still allows inbound after selecting conversa
   assert.equal(secondSelectionResult.count, 1);
   assert.equal(secondSelectionResult.modeUsed, "filtered");
   assert.deepEqual(secondSelectionResult.envelopes.map((entry) => entry.envelope.aad.messageId), ["msg-after-rebind"]);
+});
+
+
+test("fallback badge: fallback-used + zero envelopes does not increment", () => {
+  const shouldIncrement = shouldIncrementInboundFallbackBadge({
+    usedFallbackUnfilteredFetch: true,
+    envelopeCount: 0,
+    senderFilterMissCountBefore: 7,
+    senderFilterMissCountAfter: 7,
+  });
+
+  assert.equal(shouldIncrement, false);
+});
+
+test("fallback badge: fallback-used + envelopes found increments", () => {
+  const shouldIncrement = shouldIncrementInboundFallbackBadge({
+    usedFallbackUnfilteredFetch: true,
+    envelopeCount: 1,
+    senderFilterMissCountBefore: 7,
+    senderFilterMissCountAfter: 8,
+  });
+
+  assert.equal(shouldIncrement, true);
 });

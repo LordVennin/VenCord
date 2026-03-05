@@ -6327,6 +6327,23 @@
           };
         }
 
+        function shouldIncrementInboundFallbackBadge({
+          usedFallbackUnfilteredFetch,
+          envelopeCount,
+          senderFilterMissCountBefore,
+          senderFilterMissCountAfter,
+        }) {
+          if (!usedFallbackUnfilteredFetch) {
+            return false;
+          }
+
+          if (Number(envelopeCount) > 0) {
+            return true;
+          }
+
+          return Number(senderFilterMissCountAfter) > Number(senderFilterMissCountBefore);
+        }
+
         function getInboundCursorCommitToken(nextMessagesLength, inboundCursorToken) {
           if (!Number.isSafeInteger(nextMessagesLength) || nextMessagesLength < 1) {
             return null;
@@ -6562,6 +6579,7 @@
               ...inboundDropDiagnostics.dropCounters,
             };
             let inboundDropDiagnosticsChanged = false;
+            const senderFilterMissCountBeforeFallback = Number(inboundDropCounters.senderFilterMiss || 0);
 
             const {
               count: envelopeCount,
@@ -6576,17 +6594,29 @@
             setInboundFetchModeDebugLine(`Inbound fetch mode: ${modeUsed} (count=${envelopeCount})`);
 
             if (usedFallbackUnfilteredFetch) {
-              setInboundFallbackUnfilteredFetchUsed(true);
-              setInboundFallbackUnfilteredFetchCount((current) => current + 1);
               if (envelopeCount > 0) {
                 incrementInboundDropCounter(inboundDropCounters, "senderFilterMiss");
                 inboundDropDiagnosticsChanged = true;
               }
+
+              const shouldRaiseFallbackBadge = shouldIncrementInboundFallbackBadge({
+                usedFallbackUnfilteredFetch,
+                envelopeCount,
+                senderFilterMissCountBefore: senderFilterMissCountBeforeFallback,
+                senderFilterMissCountAfter: Number(inboundDropCounters.senderFilterMiss || 0),
+              });
+
+              if (shouldRaiseFallbackBadge) {
+                setInboundFallbackUnfilteredFetchUsed(true);
+                setInboundFallbackUnfilteredFetchCount((current) => current + 1);
+              }
+
               console.debug("[inbound-poll-fallback-unfiltered-fetch]", {
                 conversationId,
                 selectedRecipientDeviceId,
                 localDeviceId,
                 unfilteredCount: envelopeCount,
+                raisedFallbackBadge: shouldRaiseFallbackBadge,
               });
             }
 
