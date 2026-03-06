@@ -3287,6 +3287,66 @@
         return `${handshakeId}:epoch:${keyEpoch}${prekeySuffix}`;
       }
 
+      function normalizeInboundPrekeySessionRefVariants(keySessionRef) {
+        const normalized = typeof keySessionRef === "string" ? keySessionRef.trim() : "";
+        if (!normalized) {
+          return [];
+        }
+
+        const variants = new Set([normalized]);
+        const withoutOtpk = normalized.replace(/:otpk:\d+$/, "").trim();
+        if (withoutOtpk) {
+          variants.add(withoutOtpk);
+        }
+
+        const withoutSpk = normalized.replace(/:spk:\d+$/, "").trim();
+        if (withoutSpk) {
+          variants.add(withoutSpk);
+        }
+
+        const withoutPrekeySuffix = normalized.replace(/:spk:\d+(?::otpk:\d+)?$/, "").replace(/:otpk:\d+$/, "").trim();
+        if (withoutPrekeySuffix) {
+          variants.add(withoutPrekeySuffix);
+        }
+
+        return [...variants];
+      }
+
+      async function resolveEstablishedSessionByInboundKeySessionRef(
+        conversationId,
+        localDeviceId,
+        remoteDeviceId,
+        inboundPrekeyMetadata,
+        currentSession
+      ) {
+        if (!inboundPrekeyMetadata?.indicated) {
+          return null;
+        }
+
+        const inboundRefVariants = new Set(normalizeInboundPrekeySessionRefVariants(inboundPrekeyMetadata.keySessionRef));
+        if (inboundRefVariants.size === 0) {
+          return null;
+        }
+
+        const persistedSession = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+        const candidateSessions = [currentSession, persistedSession].filter((candidate) => candidate && candidate.stage === "established");
+
+        for (const candidate of candidateSessions) {
+          const candidateRefVariants = new Set([
+            ...normalizeInboundPrekeySessionRefVariants(typeof candidate?.handshakeId === "string" ? candidate.handshakeId : ""),
+            ...normalizeInboundPrekeySessionRefVariants(buildExpectedInboundPrekeySessionRefPrefix(candidate)),
+          ]);
+
+          for (const inboundVariant of inboundRefVariants) {
+            if (candidateRefVariants.has(inboundVariant)) {
+              return candidate;
+            }
+          }
+        }
+
+        return null;
+      }
+
       function doesEstablishedSessionMatchInboundPrekeyContext(session, inboundPrekeyMetadata) {
         if (!session || session.stage !== "established" || !inboundPrekeyMetadata?.indicated) {
           return false;
@@ -6781,38 +6841,51 @@
               let didReplaceSessionFromInboundPrekeyEnvelope = false;
 
               if (shouldDeriveResponderSessionFromInboundPrekeyEnvelope) {
-                try {
-                  sessionForEnvelope = await deriveResponderSessionFromInboundPrekeyEnvelope(
-                    conversationId,
-                    localDeviceId,
-                    effectiveRemoteSenderDeviceId,
-                    effectiveRecipientFingerprint,
-                    envelope,
-                    envelopeOrigin
-                  );
-                  didReplaceSessionFromInboundPrekeyEnvelope = Boolean(sessionForEnvelope && sessionForEnvelope.stage === "established");
-                } catch (error) {
-                  if (!isInboundPrekeyFallbackRecoveryError(error)) {
-                    throw error;
-                  }
+                const resolvedSessionByInboundKeySessionRef = await resolveEstablishedSessionByInboundKeySessionRef(
+                  conversationId,
+                  localDeviceId,
+                  effectiveRemoteSenderDeviceId,
+                  inboundPrekeyMetadata,
+                  sessionForEnvelope
+                );
 
-                  console.warn("[inbound-prekey-fallback-recovery-required]", {
-                    conversationId,
-                    localDeviceId,
-                    remoteDeviceId: effectiveRemoteSenderDeviceId,
-                    envelopeId,
-                    keySessionRef: inboundPrekeyMetadata.keySessionRef,
-                    reason: error instanceof Error ? error.message : String(error || "unknown"),
-                  });
-                  setChatStatus("Inbound prekey material missing; attempting handshake recovery.");
-                  sessionForEnvelope = await attemptInboundHandshakeRecovery(
-                    conversationId,
-                    localDeviceId,
-                    effectiveRemoteSenderDeviceId,
-                    effectiveRemotePublicJwk,
-                    installationId
-                  );
-                  didReplaceSessionFromInboundPrekeyEnvelope = Boolean(sessionForEnvelope && sessionForEnvelope.stage === "established");
+                if (resolvedSessionByInboundKeySessionRef && resolvedSessionByInboundKeySessionRef.stage === "established") {
+                  sessionForEnvelope = resolvedSessionByInboundKeySessionRef;
+                  didReplaceSessionFromInboundPrekeyEnvelope = true;
+                } else {
+                  try {
+                    sessionForEnvelope = await deriveResponderSessionFromInboundPrekeyEnvelope(
+                      conversationId,
+                      localDeviceId,
+                      effectiveRemoteSenderDeviceId,
+                      effectiveRecipientFingerprint,
+                      envelope,
+                      envelopeOrigin
+                    );
+                    didReplaceSessionFromInboundPrekeyEnvelope = Boolean(sessionForEnvelope && sessionForEnvelope.stage === "established");
+                  } catch (error) {
+                    if (!isInboundPrekeyFallbackRecoveryError(error)) {
+                      throw error;
+                    }
+
+                    console.warn("[inbound-prekey-fallback-recovery-required]", {
+                      conversationId,
+                      localDeviceId,
+                      remoteDeviceId: effectiveRemoteSenderDeviceId,
+                      envelopeId,
+                      keySessionRef: inboundPrekeyMetadata.keySessionRef,
+                      reason: error instanceof Error ? error.message : String(error || "unknown"),
+                    });
+                    setChatStatus("Inbound prekey material missing; attempting handshake recovery.");
+                    sessionForEnvelope = await attemptInboundHandshakeRecovery(
+                      conversationId,
+                      localDeviceId,
+                      effectiveRemoteSenderDeviceId,
+                      effectiveRemotePublicJwk,
+                      installationId
+                    );
+                    didReplaceSessionFromInboundPrekeyEnvelope = Boolean(sessionForEnvelope && sessionForEnvelope.stage === "established");
+                  }
                 }
               }
 
