@@ -401,7 +401,7 @@ test("cursor comparison preserves envelopes created later within the same second
     ratchetJson: null,
   });
 
-  db.prepare("UPDATE message_envelopes SET created_at = ? WHERE id = ?").run("2026-01-01T00:00:00.100Z", first.record.id);
+  db.prepare("UPDATE message_envelopes SET created_at = ? WHERE id = ?").run("2026-01-01T00:00:00.100Z", first.id);
 
   const firstRead = repository.listEncryptedEnvelopesForReceiver({
     receiverDeviceId: "d2",
@@ -430,7 +430,7 @@ test("cursor comparison preserves envelopes created later within the same second
     ratchetJson: null,
   });
 
-  db.prepare("UPDATE message_envelopes SET created_at = ? WHERE id = ?").run("2026-01-01T00:00:00.900Z", second.record.id);
+  db.prepare("UPDATE message_envelopes SET created_at = ? WHERE id = ?").run("2026-01-01T00:00:00.900Z", second.id);
 
   const secondRead = repository.listEncryptedEnvelopesForReceiver({
     receiverDeviceId: "d2",

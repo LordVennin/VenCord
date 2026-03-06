@@ -3141,6 +3141,17 @@
         return base.endsWith(otpSuffix) ? base : `${base}${otpSuffix}`;
       }
 
+      function appendPrekeySessionRefSuffix(baseKeySessionRef, prekeyRecord) {
+        const base = typeof baseKeySessionRef === "string" ? baseKeySessionRef : "";
+        const prekeySuffix = buildPrekeySessionRefSuffix(prekeyRecord);
+
+        if (!prekeySuffix) {
+          return base;
+        }
+
+        return base.endsWith(prekeySuffix) ? base : `${base}${prekeySuffix}`;
+      }
+
       function isPrekeyFallbackEligibleError(error) {
         if (!error || typeof error !== "object") {
           return false;
@@ -3608,7 +3619,7 @@
             : `${session.handshakeId}:epoch:${keyEpoch}`;
         const keySessionRef =
           prekeyBootstrap
-            ? appendPrekeyOtpkSessionRefSuffix(`${baseKeySessionRef}${buildPrekeySessionRefSuffix(prekeyRecord)}`, prekeyRecord)
+            ? appendPrekeyOtpkSessionRefSuffix(appendPrekeySessionRefSuffix(baseKeySessionRef, prekeyRecord), prekeyRecord)
             : baseKeySessionRef;
 
         const canonicalEstablishedSession = prekeyBootstrap
