@@ -10,7 +10,8 @@
     "dev:all": "node -e \"const {spawn}=require('child_process'); const isWin=process.platform==='win32'; const cmd=isWin?'start-dev.bat':'./start-dev.sh'; const child=spawn(cmd,{stdio:'inherit',shell:true}); child.on('exit',code=>process.exit(code??0));\"",
     "smoke:web:index-html": "node scripts/index-html-smoke-check.mjs",
     "test:web:prekey-roundtrip-strict": "node scripts/prekey-roundtrip-strict-check.mjs",
-    "test:web:sidebar-discovery-regression": "node scripts/sidebar-discovery-regression-check.mjs"
+    "test:web:sidebar-discovery-regression": "node scripts/sidebar-discovery-regression-check.mjs",
+    "test:web:inbound-retired-otpk-replay-window": "node scripts/inbound-retired-otpk-replay-window-regression-check.mjs"
   },
   "devDependencies": {
     "playwright": "^1.52.0"
