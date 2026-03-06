@@ -40,11 +40,17 @@ const bootstrap = new Function(
 ${extractFunctionSource(indexHtml, "readStoredPrekeyRecord")}
 ${extractFunctionSource(indexHtml, "buildPrekeySessionRefSuffix")}
 ${extractFunctionSource(indexHtml, "buildExpectedInboundPrekeySessionRefPrefix")}
+${extractFunctionSource(indexHtml, "normalizeInboundPrekeySessionRefVariants")}
+${extractFunctionSource(indexHtml, "resolveEstablishedSessionByInboundKeySessionRef")}
 ${extractFunctionSource(indexHtml, "doesEstablishedSessionMatchInboundPrekeyContext")}
+${extractFunctionSource(indexHtml, "incrementInboundDropCounter")}
 ${extractFunctionSource(indexHtml, "isInboundPrekeyFallbackRecoveryError")}
 ${extractFunctionSource(indexHtml, "attemptInboundHandshakeRecovery")}
 return {
   doesEstablishedSessionMatchInboundPrekeyContext,
+  resolveEstablishedSessionByInboundKeySessionRef,
+  normalizeInboundPrekeySessionRefVariants,
+  incrementInboundDropCounter,
   isInboundPrekeyFallbackRecoveryError,
   attemptInboundHandshakeRecovery,
 };
@@ -53,10 +59,22 @@ return {
 
 const {
   doesEstablishedSessionMatchInboundPrekeyContext,
+  resolveEstablishedSessionByInboundKeySessionRef,
+  normalizeInboundPrekeySessionRefVariants,
+  incrementInboundDropCounter,
   isInboundPrekeyFallbackRecoveryError,
   attemptInboundHandshakeRecovery,
 } = bootstrap as {
   doesEstablishedSessionMatchInboundPrekeyContext: (session: unknown, inboundPrekeyMetadata: unknown) => boolean;
+  resolveEstablishedSessionByInboundKeySessionRef: (
+    conversationId: string,
+    localDeviceId: string,
+    remoteDeviceId: string,
+    inboundPrekeyMetadata: unknown,
+    currentSession: unknown
+  ) => Promise<unknown>;
+  normalizeInboundPrekeySessionRefVariants: (keySessionRef: unknown) => string[];
+  incrementInboundDropCounter: (dropCounters: Record<string, number>, reason: string) => void;
   isInboundPrekeyFallbackRecoveryError: (error: unknown) => boolean;
   attemptInboundHandshakeRecovery: (
     conversationId: string,
@@ -143,6 +161,53 @@ test("matching established inbound metadata remains compatible", () => {
   assert.equal(doesEstablishedSessionMatchInboundPrekeyContext(session, inboundPrekeyMetadata), true);
 });
 
+
+
+test("inbound prekey keySessionRef variant reuses established session and avoids quarantine increment", async () => {
+  const storedSession = establishedSession();
+  (globalThis as Record<string, unknown>).readStoredHandshakeSession = async () => storedSession;
+
+  const inboundPrekeyMetadata = {
+    indicated: true,
+    keySessionRef: "hs-a:epoch:0:spk:17",
+    prekeyAlgorithm: "x25519",
+    signedPrekeyKeyId: 17,
+    establishedSession: {
+      algorithm: "x25519",
+      signedPrekeyKeyId: 17,
+      senderEphemeralPublicKey: "pub-a",
+    },
+  };
+
+  const variants = normalizeInboundPrekeySessionRefVariants(inboundPrekeyMetadata.keySessionRef);
+  assert.ok(variants.includes("hs-a:epoch:0:spk:17"));
+  assert.ok(variants.includes("hs-a:epoch:0"));
+
+  let sessionForEnvelope: unknown = null;
+  const sessionMatchesInboundPrekeyContext = doesEstablishedSessionMatchInboundPrekeyContext(sessionForEnvelope, inboundPrekeyMetadata);
+  const shouldDeriveResponderSessionFromInboundPrekeyEnvelope =
+    inboundPrekeyMetadata.indicated && (!sessionForEnvelope || (sessionForEnvelope as { stage?: string }).stage !== "established" || !sessionMatchesInboundPrekeyContext);
+
+  assert.equal(shouldDeriveResponderSessionFromInboundPrekeyEnvelope, true);
+
+  if (shouldDeriveResponderSessionFromInboundPrekeyEnvelope) {
+    sessionForEnvelope = await resolveEstablishedSessionByInboundKeySessionRef(
+      "conv-1",
+      "local-1",
+      "remote-1",
+      inboundPrekeyMetadata,
+      sessionForEnvelope
+    );
+  }
+
+  const dropCounters = { quarantine: 0 };
+  if (!sessionForEnvelope || (sessionForEnvelope as { stage?: string }).stage !== "established") {
+    incrementInboundDropCounter(dropCounters, "quarantine");
+  }
+
+  assert.equal((sessionForEnvelope as { handshakeId?: string }).handshakeId, "hs-a");
+  assert.equal(dropCounters.quarantine, 0);
+});
 
 test("fallback-required prekey errors are classified for handshake recovery", () => {
   assert.equal(
