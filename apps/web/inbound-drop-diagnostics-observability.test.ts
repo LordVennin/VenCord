@@ -41,8 +41,32 @@ return {
 )();
 
 const { getInboundDropDiagnostics, incrementInboundDropCounter, buildInboundDropStatusBadge, shouldShowInboundDropStatusBadge } = bootstrap as {
-  getInboundDropDiagnostics: (session: unknown) => { dropCounters: { replay: number; quarantine: number; decrypt: number; senderFilterMiss: number }; lastStatus: string };
-  incrementInboundDropCounter: (dropCounters: { replay: number; quarantine: number; decrypt: number; senderFilterMiss: number }, reason: string) => void;
+  getInboundDropDiagnostics: (session: unknown) => {
+    dropCounters: {
+      replay: number;
+      quarantine: number;
+      quarantine_missing_prekey_material: number;
+      quarantine_retired_otpk: number;
+      quarantine_legacy_strict_schema: number;
+      quarantine_recovery_unresolved: number;
+      decrypt: number;
+      senderFilterMiss: number;
+    };
+    lastStatus: string;
+  };
+  incrementInboundDropCounter: (
+    dropCounters: {
+      replay: number;
+      quarantine: number;
+      quarantine_missing_prekey_material: number;
+      quarantine_retired_otpk: number;
+      quarantine_legacy_strict_schema: number;
+      quarantine_recovery_unresolved: number;
+      decrypt: number;
+      senderFilterMiss: number;
+    },
+    reason: string
+  ) => void;
   buildInboundDropStatusBadge: (dropCounters: unknown) => string;
   shouldShowInboundDropStatusBadge: (nextMessagesLength: number, envelopeCount: number, inboundDropStatusBadge: string) => boolean;
 };
@@ -57,6 +81,10 @@ test("drop counters increment for known inbound branches", () => {
   assert.deepEqual(diagnostics.dropCounters, {
     replay: 1,
     quarantine: 1,
+    quarantine_missing_prekey_material: 0,
+    quarantine_retired_otpk: 0,
+    quarantine_legacy_strict_schema: 0,
+    quarantine_recovery_unresolved: 0,
     decrypt: 1,
     senderFilterMiss: 1,
   });
@@ -65,6 +93,24 @@ test("drop counters increment for known inbound branches", () => {
 test("drop status badge is compact and includes all counters", () => {
   const status = buildInboundDropStatusBadge({ replay: 1, quarantine: 2, decrypt: 0, senderFilterMiss: 3 });
   assert.equal(status, "Inbound drops: replay=1 quarantine=2 decrypt=0 sender_filter_miss=3");
+});
+
+test("quarantine subreasons increment and dominant reason is rendered", () => {
+  const diagnostics = getInboundDropDiagnostics({});
+
+  incrementInboundDropCounter(diagnostics.dropCounters, "quarantine_missing_prekey_material");
+  incrementInboundDropCounter(diagnostics.dropCounters, "quarantine_retired_otpk");
+  incrementInboundDropCounter(diagnostics.dropCounters, "quarantine_retired_otpk");
+
+  assert.equal(diagnostics.dropCounters.quarantine, 3);
+  assert.equal(diagnostics.dropCounters.quarantine_missing_prekey_material, 1);
+  assert.equal(diagnostics.dropCounters.quarantine_retired_otpk, 2);
+
+  const status = buildInboundDropStatusBadge(diagnostics.dropCounters);
+  assert.equal(
+    status,
+    "Inbound drops: replay=0 quarantine=3 decrypt=0 sender_filter_miss=0 quarantine_top=quarantine_retired_otpk:2"
+  );
 });
 
 test("UI diagnostic status is shown only for envelope-returned empty-decrypt polls", () => {
@@ -81,10 +127,14 @@ test("persisted inbound diagnostics metadata is normalized", () => {
       dropCounters: {
         replay: 4,
         quarantine: 5,
+        quarantine_missing_prekey_material: 2,
+        quarantine_retired_otpk: 1,
+        quarantine_legacy_strict_schema: 1,
+        quarantine_recovery_unresolved: 1,
         decrypt: 6,
         senderFilterMiss: 7,
       },
-      lastStatus: "Inbound drops: replay=4 quarantine=5 decrypt=6 sender_filter_miss=7",
+      lastStatus: "Inbound drops: replay=4 quarantine=5 decrypt=6 sender_filter_miss=7 quarantine_top=quarantine_missing_prekey_material:2",
       lastUpdatedAt: 1700000000000,
     },
   });
@@ -92,6 +142,10 @@ test("persisted inbound diagnostics metadata is normalized", () => {
   assert.deepEqual(diagnostics.dropCounters, {
     replay: 4,
     quarantine: 5,
+    quarantine_missing_prekey_material: 2,
+    quarantine_retired_otpk: 1,
+    quarantine_legacy_strict_schema: 1,
+    quarantine_recovery_unresolved: 1,
     decrypt: 6,
     senderFilterMiss: 7,
   });

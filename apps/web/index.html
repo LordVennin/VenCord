@@ -6526,6 +6526,20 @@
           dropCounters: {
             replay: Number.isSafeInteger(dropCounters?.replay) ? Math.max(0, dropCounters.replay) : 0,
             quarantine: Number.isSafeInteger(dropCounters?.quarantine) ? Math.max(0, dropCounters.quarantine) : 0,
+            quarantine_missing_prekey_material:
+              Number.isSafeInteger(dropCounters?.quarantine_missing_prekey_material)
+                ? Math.max(0, dropCounters.quarantine_missing_prekey_material)
+                : 0,
+            quarantine_retired_otpk:
+              Number.isSafeInteger(dropCounters?.quarantine_retired_otpk) ? Math.max(0, dropCounters.quarantine_retired_otpk) : 0,
+            quarantine_legacy_strict_schema:
+              Number.isSafeInteger(dropCounters?.quarantine_legacy_strict_schema)
+                ? Math.max(0, dropCounters.quarantine_legacy_strict_schema)
+                : 0,
+            quarantine_recovery_unresolved:
+              Number.isSafeInteger(dropCounters?.quarantine_recovery_unresolved)
+                ? Math.max(0, dropCounters.quarantine_recovery_unresolved)
+                : 0,
             decrypt: Number.isSafeInteger(dropCounters?.decrypt) ? Math.max(0, dropCounters.decrypt) : 0,
             senderFilterMiss: Number.isSafeInteger(dropCounters?.senderFilterMiss) ? Math.max(0, dropCounters.senderFilterMiss) : 0,
           },
@@ -6543,6 +6557,14 @@
           dropCounters.replay = Number(dropCounters.replay || 0) + 1;
         } else if (reason === "quarantine") {
           dropCounters.quarantine = Number(dropCounters.quarantine || 0) + 1;
+        } else if (
+          reason === "quarantine_missing_prekey_material" ||
+          reason === "quarantine_retired_otpk" ||
+          reason === "quarantine_legacy_strict_schema" ||
+          reason === "quarantine_recovery_unresolved"
+        ) {
+          dropCounters.quarantine = Number(dropCounters.quarantine || 0) + 1;
+          dropCounters[reason] = Number(dropCounters[reason] || 0) + 1;
         } else if (reason === "decrypt") {
           dropCounters.decrypt = Number(dropCounters.decrypt || 0) + 1;
         } else if (reason === "senderFilterMiss") {
@@ -6554,6 +6576,20 @@
         const counters = {
           replay: Number.isSafeInteger(dropCounters?.replay) ? Math.max(0, dropCounters.replay) : 0,
           quarantine: Number.isSafeInteger(dropCounters?.quarantine) ? Math.max(0, dropCounters.quarantine) : 0,
+          quarantine_missing_prekey_material:
+            Number.isSafeInteger(dropCounters?.quarantine_missing_prekey_material)
+              ? Math.max(0, dropCounters.quarantine_missing_prekey_material)
+              : 0,
+          quarantine_retired_otpk:
+            Number.isSafeInteger(dropCounters?.quarantine_retired_otpk) ? Math.max(0, dropCounters.quarantine_retired_otpk) : 0,
+          quarantine_legacy_strict_schema:
+            Number.isSafeInteger(dropCounters?.quarantine_legacy_strict_schema)
+              ? Math.max(0, dropCounters.quarantine_legacy_strict_schema)
+              : 0,
+          quarantine_recovery_unresolved:
+            Number.isSafeInteger(dropCounters?.quarantine_recovery_unresolved)
+              ? Math.max(0, dropCounters.quarantine_recovery_unresolved)
+              : 0,
           decrypt: Number.isSafeInteger(dropCounters?.decrypt) ? Math.max(0, dropCounters.decrypt) : 0,
           senderFilterMiss: Number.isSafeInteger(dropCounters?.senderFilterMiss) ? Math.max(0, dropCounters.senderFilterMiss) : 0,
         };
@@ -6563,7 +6599,27 @@
           return "";
         }
 
-        return `Inbound drops: replay=${counters.replay} quarantine=${counters.quarantine} decrypt=${counters.decrypt} sender_filter_miss=${counters.senderFilterMiss}`;
+        const quarantineSubreasons = [
+          "quarantine_missing_prekey_material",
+          "quarantine_retired_otpk",
+          "quarantine_legacy_strict_schema",
+          "quarantine_recovery_unresolved",
+        ];
+        const dominantQuarantineReason = quarantineSubreasons.reduce(
+          (best, reason) => {
+            const count = counters[reason];
+            if (!best || count > best.count) {
+              return { reason, count };
+            }
+            return best;
+          },
+          null
+        );
+        const quarantineReasonStatus = dominantQuarantineReason && dominantQuarantineReason.count > 0
+          ? ` quarantine_top=${dominantQuarantineReason.reason}:${dominantQuarantineReason.count}`
+          : "";
+
+        return `Inbound drops: replay=${counters.replay} quarantine=${counters.quarantine} decrypt=${counters.decrypt} sender_filter_miss=${counters.senderFilterMiss}${quarantineReasonStatus}`;
       }
 
       function shouldShowInboundDropStatusBadge(nextMessagesLength, envelopeCount, inboundDropStatusBadge) {
@@ -6796,7 +6852,7 @@
               }
 
               if (!effectiveRemoteSenderDeviceId) {
-                incrementInboundDropCounter(inboundDropCounters, "quarantine");
+                incrementInboundDropCounter(inboundDropCounters, "quarantine_legacy_strict_schema");
                 inboundDropDiagnosticsChanged = true;
                 continue;
               }
@@ -6833,7 +6889,7 @@
               });
 
               if (legacyInvalidEnvelopeIds.has(envelopeId)) {
-                incrementInboundDropCounter(inboundDropCounters, "quarantine");
+                incrementInboundDropCounter(inboundDropCounters, "quarantine_legacy_strict_schema");
                 inboundDropDiagnosticsChanged = true;
                 continue;
               }
@@ -6845,7 +6901,7 @@
                   keySessionRef: inboundPrekeyMetadata.keySessionRef,
                   envelopeOrigin,
                 });
-                incrementInboundDropCounter(inboundDropCounters, "quarantine");
+                incrementInboundDropCounter(inboundDropCounters, "quarantine_retired_otpk");
                 inboundDropDiagnosticsChanged = true;
                 continue;
               }
@@ -6855,7 +6911,7 @@
                   legacyInvalidEnvelopeIds.add(envelopeId);
                   sawNewLegacyInvalidEnvelope = true;
                 }
-                incrementInboundDropCounter(inboundDropCounters, "quarantine");
+                incrementInboundDropCounter(inboundDropCounters, "quarantine_legacy_strict_schema");
                 inboundDropDiagnosticsChanged = true;
                 continue;
               }
@@ -6943,12 +6999,12 @@
                   if (quarantineResult.isNew) {
                     setChatError("stale legacy envelope quarantined; ask sender to resend this message.");
                   }
-                  incrementInboundDropCounter(inboundDropCounters, "quarantine");
+                  incrementInboundDropCounter(inboundDropCounters, "quarantine_retired_otpk");
                   inboundDropDiagnosticsChanged = true;
                   continue;
                 }
                 setChatStatus("Inbound fallback recovery required; envelope quarantined for retry after handshake recovery.");
-                incrementInboundDropCounter(inboundDropCounters, "quarantine");
+                incrementInboundDropCounter(inboundDropCounters, "quarantine_missing_prekey_material");
                 inboundDropDiagnosticsChanged = true;
                 continue;
               }
@@ -7054,7 +7110,7 @@
                   }
 
                   setChatStatus("Inbound fallback recovery required; envelope quarantined without consumption.");
-                  incrementInboundDropCounter(inboundDropCounters, "quarantine");
+                  incrementInboundDropCounter(inboundDropCounters, "quarantine_recovery_unresolved");
                   inboundDropDiagnosticsChanged = true;
                   continue;
                 }
