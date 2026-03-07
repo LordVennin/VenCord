@@ -509,7 +509,7 @@ test("both users sending first messages concurrently reconciles sessions without
 });
 
 
-test("receiver auto-repairs missing local prekey private entries and retries without quarantine counter climb", async (t) => {
+test("receiver quarantines missing prekey material once, then self-heals and decrypts without duplicate quarantine increments", async (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "web-prekey-repair-test-db-"));
   const databasePath = join(tempDir, "api.sqlite");
 
@@ -577,17 +577,22 @@ test("receiver auto-repairs missing local prekey private entries and retries wit
   await receiverPage.locator(`.conversation-list-item:has-text("@${sender}")`).click();
   await selectFirstRecipientDevice(receiverPage);
 
-  const outboundRequestPromise = senderPage.waitForRequest((request) => {
-    if (request.method() !== "POST") return false;
-    if (!/\/conversations\/[^/]+\/messages/.test(new URL(request.url()).pathname)) return false;
-    const payload = request.postDataJSON() as { envelope?: { metadata?: { prekeySession?: boolean } } };
+  const outboundSendResponsePromise = senderPage.waitForResponse((response) => {
+    if (response.request().method() !== "POST") return false;
+    if (!/\/conversations\/[^/]+\/messages/.test(new URL(response.url()).pathname)) return false;
+    const payload = response.request().postDataJSON() as { envelope?: { metadata?: { prekeySession?: boolean } } };
     return payload?.envelope?.metadata?.prekeySession === true;
   });
 
   await senderPage.fill('textarea[placeholder="Write encrypted message"]', "repair bootstrap hello");
   await senderPage.click('button:has-text("Queue encrypted")');
-  const outboundRequest = await outboundRequestPromise;
-  const outboundBody = outboundRequest.postDataJSON() as {
+  const outboundSendResponse = await outboundSendResponsePromise;
+  assert.ok(outboundSendResponse.ok());
+  const outboundSendPayload = (await outboundSendResponse.json()) as { storeOutcome?: string; storeStatus?: string; ack?: string };
+  assert.equal(outboundSendPayload.ack, "stored");
+  assert.equal(outboundSendPayload.storeOutcome ?? outboundSendPayload.storeStatus, "inserted/new");
+
+  const outboundBody = outboundSendResponse.request().postDataJSON() as {
     envelope?: {
       metadata?: {
         prekey?: {
@@ -641,6 +646,72 @@ test("receiver auto-repairs missing local prekey private entries and retries wit
     inboundOneTimePrekeyKeyId: outboundBody.envelope?.metadata?.prekey?.oneTimePrekeyKeyId,
   });
 
+  await receiverPage.evaluate(() => {
+    const original = (window as unknown as { runDevicePrekeyMaintenance?: unknown }).runDevicePrekeyMaintenance;
+    if (typeof original !== "function") {
+      throw new Error("runDevicePrekeyMaintenance is unavailable for self-heal simulation.");
+    }
+    (window as unknown as { __prekeyRepairOriginal?: unknown }).__prekeyRepairOriginal = original;
+    (window as unknown as { runDevicePrekeyMaintenance: (...args: unknown[]) => Promise<unknown> }).runDevicePrekeyMaintenance =
+      async (...args: unknown[]) => {
+        const state = window.localStorage;
+        const key = "__prekey_repair_fail_once";
+        const alreadyFailed = state.getItem(key) === "1";
+        if (alreadyFailed) {
+          return (original as (...innerArgs: unknown[]) => Promise<unknown>)(...args);
+        }
+        state.setItem(key, "1");
+        return { status: "error", message: "forced one-shot repair failure" };
+      };
+  });
+
+  const readInboundDropStatus = async () =>
+    receiverPage.evaluate(() => {
+      const badge = Array.from(document.querySelectorAll(".status-badge.warning")).find((entry) =>
+        entry.textContent?.includes("Inbound drops:")
+      );
+      return badge?.textContent?.trim() || "";
+    });
+
+  const readInboundDropCounters = async () =>
+    receiverPage.evaluate(async () => {
+      const conversationIdLine = Array.from(document.querySelectorAll(".timestamp")).find((entry) =>
+        entry.textContent?.startsWith("Conversation ID:")
+      )?.textContent;
+      const conversationId = conversationIdLine?.replace("Conversation ID:", "").trim();
+      const remoteDeviceId = (document.querySelector("select") as HTMLSelectElement | null)?.value || "";
+      const localDeviceId = (window as unknown as { readStoredDeviceId?: () => string }).readStoredDeviceId?.() || "";
+      if (!conversationId || !remoteDeviceId || !localDeviceId) {
+        return null;
+      }
+      const readStoredHandshakeSession = (window as unknown as {
+        readStoredHandshakeSession?: (conversationId: string, localDeviceId: string, remoteDeviceId: string) => Promise<{
+          inboundDropDiagnostics?: { dropCounters?: Record<string, number> };
+        } | null>;
+      }).readStoredHandshakeSession;
+      if (typeof readStoredHandshakeSession !== "function") {
+        return null;
+      }
+      const session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+      return session?.inboundDropDiagnostics?.dropCounters ?? null;
+    });
+
+  await receiverPage.click('button:has-text("Sync inbound")');
+  await receiverPage.waitForSelector('.status-badge.warning:has-text("quarantine_top=quarantine_missing_prekey_material")', { timeout: 20_000 });
+
+  const initialDropStatus = await readInboundDropStatus();
+  assert.match(initialDropStatus, /quarantine_top=quarantine_missing_prekey_material/);
+  const initialDropCounters = await readInboundDropCounters();
+  assert.ok(initialDropCounters, "expected inbound drop diagnostics after first quarantine");
+  assert.equal(initialDropCounters.quarantine_missing_prekey_material, 1);
+
+  await receiverPage.evaluate(() => {
+    const replacement = (window as unknown as { __prekeyRepairOriginal?: unknown }).__prekeyRepairOriginal;
+    if (typeof replacement === "function") {
+      (window as unknown as { runDevicePrekeyMaintenance?: unknown }).runDevicePrekeyMaintenance = replacement;
+    }
+  });
+
   const repairUploadPromise = receiverPage.waitForRequest((request) => {
     if (request.method() !== "POST") return false;
     return /\/devices\/[^/]+\/prekeys/.test(new URL(request.url()).pathname);
@@ -650,27 +721,21 @@ test("receiver auto-repairs missing local prekey private entries and retries wit
   await repairUploadPromise;
   await receiverPage.waitForSelector('.message-item:not(.me):has-text("repair bootstrap hello")', { timeout: 20_000 });
 
-  const extractQuarantineCount = async () =>
-    receiverPage.evaluate(() => {
-      const badge = Array.from(document.querySelectorAll(".status-badge.warning")).find((entry) =>
-        entry.textContent?.includes("Inbound drops:")
-      );
-      if (!badge || !badge.textContent) {
-        return 0;
-      }
-      const match = badge.textContent.match(/quarantine=(\d+)/);
-      return match ? Number(match[1]) : 0;
-    });
+  const receiverPeerMessageCount = await receiverPage.locator('.message-item:not(.me)').count();
+  assert.equal(receiverPeerMessageCount, 1);
 
-  const firstQuarantineCount = await extractQuarantineCount();
+  const firstQuarantineCount = Number(initialDropCounters.quarantine || 0);
   await receiverPage.click('button:has-text("Sync inbound")');
   await receiverPage.click('button:has-text("Sync inbound")');
-  const secondQuarantineCount = await extractQuarantineCount();
+  const secondDropCounters = await readInboundDropCounters();
+  assert.ok(secondDropCounters, "expected inbound drop diagnostics after successful self-heal");
+  const secondQuarantineCount = Number(secondDropCounters.quarantine || 0);
 
-  assert.ok(
-    secondQuarantineCount <= firstQuarantineCount,
-    `quarantine counter should not monotonically climb for repaired envelope (${firstQuarantineCount} -> ${secondQuarantineCount})`
-  );
+  assert.equal(secondDropCounters.quarantine_missing_prekey_material, 1);
+  assert.equal(secondQuarantineCount, firstQuarantineCount);
+
+  const stabilizedPeerMessageCount = await receiverPage.locator('.message-item:not(.me)').count();
+  assert.equal(stabilizedPeerMessageCount, 1);
 
   await senderContext.close();
   await receiverContext.close();
