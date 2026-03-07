@@ -2354,6 +2354,34 @@
         };
       }
 
+      function compareInboundPrekeyMetadataAgainstLocalState(localPrekeyState, inboundMetadata) {
+        const metadata = inboundMetadata && typeof inboundMetadata === "object" ? inboundMetadata : {};
+        const normalizedState = normalizeLocalPrekeyMaintenanceState(localPrekeyState || {});
+        const inboundSignedPrekeyKeyId = Number.isSafeInteger(metadata?.signedPrekeyKeyId) ? metadata.signedPrekeyKeyId : null;
+        const inboundOneTimePrekeyKeyId = Number.isSafeInteger(metadata?.oneTimePrekeyKeyId) ? metadata.oneTimePrekeyKeyId : null;
+
+        const localSignedPrekey =
+          normalizedState?.signedPrekey && typeof normalizedState.signedPrekey === "object" ? normalizedState.signedPrekey : null;
+        const signedPrivateEntry = Number.isSafeInteger(inboundSignedPrekeyKeyId)
+          ? normalizedState?.signedPrekeyPrivateById?.[String(inboundSignedPrekeyKeyId)] || null
+          : null;
+        const oneTimePrekeyEntry = Number.isSafeInteger(inboundOneTimePrekeyKeyId)
+          ? normalizedState?.oneTimePrekeyPrivateById?.[String(inboundOneTimePrekeyKeyId)] || null
+          : null;
+
+        return {
+          normalizedState,
+          inboundSignedPrekeyKeyId,
+          inboundOneTimePrekeyKeyId,
+          missingSignedPrekeyRecord:
+            Number.isSafeInteger(inboundSignedPrekeyKeyId) && (!localSignedPrekey || localSignedPrekey.keyId !== inboundSignedPrekeyKeyId),
+          missingSignedPrekeyPrivate:
+            Number.isSafeInteger(inboundSignedPrekeyKeyId) && (!signedPrivateEntry?.privateKeyJwk || typeof signedPrivateEntry.privateKeyJwk !== "object"),
+          missingOneTimePrekeyPrivate:
+            Number.isSafeInteger(inboundOneTimePrekeyKeyId) && (!oneTimePrekeyEntry?.privateKeyJwk || typeof oneTimePrekeyEntry.privateKeyJwk !== "object"),
+        };
+      }
+
       function getPrekeyPolicyFromStatus(status) {
         const policy = status?.meta?.prekeyPolicy;
 
@@ -2542,6 +2570,73 @@
         });
 
         return { status: "ok" };
+      }
+
+      async function repairLocalPrekeyStateForInboundEnvelope({
+        conversationId,
+        localDeviceId,
+        remoteDeviceId,
+        installationId,
+        inboundMetadata,
+      }) {
+        const localStateComparison = compareInboundPrekeyMetadataAgainstLocalState(readLocalPrekeyMaintenanceState(localDeviceId) || {}, inboundMetadata);
+        const shouldRepair =
+          localStateComparison.missingSignedPrekeyRecord ||
+          localStateComparison.missingSignedPrekeyPrivate ||
+          localStateComparison.missingOneTimePrekeyPrivate;
+
+        if (!shouldRepair) {
+          return { attempted: false, repaired: false, forcedHandshakeReset: false };
+        }
+
+        const currentStatus = await fetchCurrentDeviceStatus(installationId);
+
+        if (currentStatus.status !== "ok") {
+          return {
+            attempted: true,
+            repaired: false,
+            forcedHandshakeReset: false,
+            message: currentStatus?.message || "Unable to verify local device status for prekey auto-repair.",
+          };
+        }
+
+        const maintenance = await runDevicePrekeyMaintenance({
+          ...currentStatus,
+          deviceId: localDeviceId,
+          prekeyHealth: {
+            ...(currentStatus?.prekeyHealth && typeof currentStatus.prekeyHealth === "object" ? currentStatus.prekeyHealth : {}),
+            needsSignedPrekeyRotation:
+              localStateComparison.missingSignedPrekeyRecord ||
+              localStateComparison.missingSignedPrekeyPrivate ||
+              currentStatus?.prekeyHealth?.needsSignedPrekeyRotation === true,
+            needsRefill: localStateComparison.missingOneTimePrekeyPrivate || currentStatus?.prekeyHealth?.needsRefill === true,
+            remainingUnusedOneTimePrekeys: localStateComparison.missingOneTimePrekeyPrivate
+              ? 0
+              : Number.isSafeInteger(currentStatus?.prekeyHealth?.remainingUnusedOneTimePrekeys)
+                ? currentStatus.prekeyHealth.remainingUnusedOneTimePrekeys
+                : 0,
+          },
+        });
+
+        if (maintenance?.status && maintenance.status !== "ok") {
+          return {
+            attempted: true,
+            repaired: false,
+            forcedHandshakeReset: false,
+            message: maintenance?.message || "Unable to complete local prekey auto-repair.",
+          };
+        }
+
+        await clearStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
+
+        return {
+          attempted: true,
+          repaired: true,
+          forcedHandshakeReset: true,
+          missingSignedPrekeyRecord: localStateComparison.missingSignedPrekeyRecord,
+          missingSignedPrekeyPrivate: localStateComparison.missingSignedPrekeyPrivate,
+          missingOneTimePrekeyPrivate: localStateComparison.missingOneTimePrekeyPrivate,
+        };
       }
 
       async function derivePrekeySharedSecret(localAgreementPrivateKey, recipientSignedPrekeyRaw, prekeyAlgorithm) {
@@ -3495,18 +3590,20 @@
         }
 
         const prekeyAlgorithm = assertCanonicalPrekeyAlgorithm(metadata.prekeyAlgorithm, "inbound prekey algorithm");
-        const localPrekeyState = normalizeLocalPrekeyMaintenanceState(readLocalPrekeyMaintenanceState(localDeviceId) || {});
+        const localPrekeyStateComparison = compareInboundPrekeyMetadataAgainstLocalState(
+          readLocalPrekeyMaintenanceState(localDeviceId) || {},
+          metadata
+        );
+        const localPrekeyState = localPrekeyStateComparison.normalizedState;
         if (localPrekeyState.missingPrivateEntriesMigrated) {
           saveLocalPrekeyMaintenanceState(localDeviceId, {
             ...localPrekeyState,
             updatedAt: new Date().toISOString(),
           });
         }
-        const localSignedPrekey =
-          localPrekeyState?.signedPrekey && typeof localPrekeyState.signedPrekey === "object" ? localPrekeyState.signedPrekey : null;
         const signedPrivateEntry = localPrekeyState?.signedPrekeyPrivateById?.[String(metadata.signedPrekeyKeyId)] || null;
 
-        if (!localSignedPrekey || localSignedPrekey.keyId !== metadata.signedPrekeyKeyId) {
+        if (localPrekeyStateComparison.missingSignedPrekeyRecord) {
           throw createInboundPrekeyFallbackRecoveryError(
             `Prekey storage migration required: missing local signed prekey key record ${metadata.signedPrekeyKeyId}; fallback to explicit handshake required.`,
             "",
@@ -3518,7 +3615,7 @@
           );
         }
 
-        if (!signedPrivateEntry?.privateKeyJwk || typeof signedPrivateEntry.privateKeyJwk !== "object") {
+        if (localPrekeyStateComparison.missingSignedPrekeyPrivate) {
           throw createInboundPrekeyFallbackRecoveryError(
             `Prekey storage migration required: missing local signed prekey private material for key id ${metadata.signedPrekeyKeyId}; fallback to explicit handshake required.`,
             "",
@@ -3559,7 +3656,7 @@
           const otpkKey = String(metadata.oneTimePrekeyKeyId);
           const otpkEntry = localPrekeyState?.oneTimePrekeyPrivateById?.[otpkKey] || null;
 
-          if (!otpkEntry?.privateKeyJwk || typeof otpkEntry.privateKeyJwk !== "object") {
+          if (localPrekeyStateComparison.missingOneTimePrekeyPrivate) {
             throw createInboundPrekeyFallbackRecoveryError(
               `Prekey storage migration required: missing local one-time prekey private material for key id ${metadata.oneTimePrekeyKeyId}; fallback to explicit handshake required.`,
               "",
@@ -7003,6 +7100,7 @@
             let localReplayDropCount = 0;
             let consecutiveReplayDropCount = replayDropDiagnostics.consecutiveDrops;
             const inboundRecoveryAttemptMarkers = new Set();
+            const repairedEnvelopeRetryIds = new Set();
 
             if (envelopes.length > 0) {
               refreshConversationSummaries({ immediate: true });
@@ -7167,8 +7265,22 @@
                     });
                     const didMarkRecoveryAttempt = markInboundRecoveryAttempt(inboundRecoveryAttemptMarkers, inboundRecoveryAttemptMarker);
                     if (didMarkRecoveryAttempt) {
+                      const repairResult = await repairLocalPrekeyStateForInboundEnvelope({
+                        conversationId,
+                        localDeviceId,
+                        remoteDeviceId: effectiveRemoteSenderDeviceId,
+                        installationId,
+                        inboundMetadata: inboundPrekeyMetadata,
+                      });
+
+                      if (repairResult.repaired && envelopeId) {
+                        repairedEnvelopeRetryIds.add(envelopeId);
+                      }
+
                       setChatStatus(
-                        `Inbound prekey material missing; attempting handshake recovery${inboundPrekeyDebugReason ? ` (${inboundPrekeyDebugReason})` : ""}.`
+                        repairResult.repaired
+                          ? "Inbound prekey material repaired locally; forcing handshake reset and retry."
+                          : `Inbound prekey material missing; attempting handshake recovery${inboundPrekeyDebugReason ? ` (${inboundPrekeyDebugReason})` : ""}.`
                       );
                       sessionForEnvelope = await attemptInboundHandshakeRecovery(
                         conversationId,
@@ -7210,8 +7322,10 @@
                   continue;
                 }
                 setChatStatus("Inbound fallback recovery required; envelope quarantined for retry after handshake recovery.");
-                incrementInboundDropCounter(inboundDropCounters, recoveryCounterReason);
-                inboundDropDiagnosticsChanged = true;
+                if (!repairedEnvelopeRetryIds.has(envelopeId)) {
+                  incrementInboundDropCounter(inboundDropCounters, recoveryCounterReason);
+                  inboundDropDiagnosticsChanged = true;
+                }
                 continue;
               }
 
@@ -7273,7 +7387,23 @@
                   });
 
                   if (didMarkRecoveryAttempt) {
-                    setChatStatus("Inbound decrypt fallback required; attempting handshake recovery.");
+                    const repairResult = await repairLocalPrekeyStateForInboundEnvelope({
+                      conversationId,
+                      localDeviceId,
+                      remoteDeviceId: effectiveRemoteSenderDeviceId,
+                      installationId,
+                      inboundMetadata: inboundPrekeyMetadata,
+                    });
+
+                    if (repairResult.repaired && envelopeId) {
+                      repairedEnvelopeRetryIds.add(envelopeId);
+                    }
+
+                    setChatStatus(
+                      repairResult.repaired
+                        ? "Inbound decrypt prekey material repaired locally; forcing handshake reset and retry."
+                        : "Inbound decrypt fallback required; attempting handshake recovery."
+                    );
                     sessionForEnvelope = await attemptInboundHandshakeRecovery(
                       conversationId,
                       localDeviceId,
@@ -7322,8 +7452,10 @@
                   }
 
                   setChatStatus("Inbound fallback recovery required; envelope quarantined without consumption.");
-                  incrementInboundDropCounter(inboundDropCounters, "quarantine_recovery_unresolved");
-                  inboundDropDiagnosticsChanged = true;
+                  if (!repairedEnvelopeRetryIds.has(envelopeId)) {
+                    incrementInboundDropCounter(inboundDropCounters, "quarantine_recovery_unresolved");
+                    inboundDropDiagnosticsChanged = true;
+                  }
                   continue;
                 }
 
