@@ -507,3 +507,171 @@ test("both users sending first messages concurrently reconciles sessions without
   await aliceContext.close();
   await bobContext.close();
 });
+
+
+test("receiver auto-repairs missing local prekey private entries and retries without quarantine counter climb", async (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "web-prekey-repair-test-db-"));
+  const databasePath = join(tempDir, "api.sqlite");
+
+  const apiProcess = spawn("node", ["--experimental-strip-types", "apps/api/src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      HOST: "127.0.0.1",
+      PORT: String(API_PORT),
+      DATABASE_PATH: databasePath,
+      JWT_SECRET: "test-secret",
+      PREKEYS_ENABLED: "true",
+    },
+    stdio: "pipe",
+  });
+
+  const webProcess = spawn("node", ["--experimental-strip-types", "apps/web/server.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      HOST: "127.0.0.1",
+      PORT: String(WEB_PORT),
+      API_BASE_URL: API_BASE,
+      ENABLE_PREKEY_SESSIONS: "true",
+      JWT_SECRET: "test-secret",
+    },
+    stdio: "pipe",
+  });
+
+  t.after(() => {
+    apiProcess.kill("SIGTERM");
+    webProcess.kill("SIGTERM");
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  await waitForOk(`${API_BASE}/health`);
+  await waitForOk(`${WEB_BASE}/login`);
+
+  const sender = `repair_sender_${Date.now()}`;
+  const receiver = `repair_receiver_${Date.now()}`;
+  await registerUser(sender);
+  await registerUser(receiver);
+
+  const browser = await chromium.launch({ headless: true });
+  t.after(async () => {
+    await browser.close();
+  });
+
+  const senderContext = await browser.newContext();
+  const receiverContext = await browser.newContext();
+  const senderPage = await senderContext.newPage();
+  const receiverPage = await receiverContext.newPage();
+
+  await loginAndReachApp(senderPage, sender);
+  await loginAndReachApp(receiverPage, receiver);
+
+  await senderPage.fill('input[placeholder="Search by username or display name"]', receiver);
+  await senderPage.waitForSelector(`.search-result-item:has-text("@${receiver}")`);
+  await senderPage.locator(`.search-result-item:has-text("@${receiver}") button:has-text("Start conversation")`).click();
+  await senderPage.waitForSelector(`.conversation-list-item:has-text("@${receiver}")`);
+  await senderPage.locator(`.conversation-list-item:has-text("@${receiver}")`).click();
+  await selectFirstRecipientDevice(senderPage);
+
+  await receiverPage.waitForSelector(`.conversation-list-item:has-text("@${sender}")`, { timeout: 20_000 });
+  await receiverPage.locator(`.conversation-list-item:has-text("@${sender}")`).click();
+  await selectFirstRecipientDevice(receiverPage);
+
+  const outboundRequestPromise = senderPage.waitForRequest((request) => {
+    if (request.method() !== "POST") return false;
+    if (!/\/conversations\/[^/]+\/messages/.test(new URL(request.url()).pathname)) return false;
+    const payload = request.postDataJSON() as { envelope?: { metadata?: { prekeySession?: boolean } } };
+    return payload?.envelope?.metadata?.prekeySession === true;
+  });
+
+  await senderPage.fill('textarea[placeholder="Write encrypted message"]', "repair bootstrap hello");
+  await senderPage.click('button:has-text("Queue encrypted")');
+  const outboundRequest = await outboundRequestPromise;
+  const outboundBody = outboundRequest.postDataJSON() as {
+    envelope?: {
+      metadata?: {
+        prekey?: {
+          signedPrekeyKeyId?: number;
+          oneTimePrekeyKeyId?: number;
+        };
+      };
+    };
+  };
+
+  const signedPrekeyKeyId = outboundBody.envelope?.metadata?.prekey?.signedPrekeyKeyId;
+  assert.equal(typeof signedPrekeyKeyId, "number");
+
+  await receiverPage.evaluate(({ inboundSignedPrekeyKeyId, inboundOneTimePrekeyKeyId }) => {
+    const storage = window.localStorage;
+    const maintenanceKey = Object.keys(storage).find((key) => key.startsWith("device_prekey_maintenance_v1:"));
+    if (!maintenanceKey) {
+      throw new Error("Missing local prekey maintenance state in localStorage.");
+    }
+
+    const raw = storage.getItem(maintenanceKey);
+    if (!raw) {
+      throw new Error("Missing local prekey maintenance payload.");
+    }
+
+    const state = JSON.parse(raw) as {
+      signedPrekeyPrivateById?: Record<string, unknown>;
+      oneTimePrekeyPrivateById?: Record<string, unknown>;
+    };
+
+    if (!state || typeof state !== "object") {
+      throw new Error("Malformed local prekey maintenance state.");
+    }
+
+    if (!state.signedPrekeyPrivateById || typeof state.signedPrekeyPrivateById !== "object") {
+      throw new Error("Missing signedPrekeyPrivateById bucket.");
+    }
+
+    delete state.signedPrekeyPrivateById[String(inboundSignedPrekeyKeyId)];
+
+    if (typeof inboundOneTimePrekeyKeyId === "number") {
+      if (!state.oneTimePrekeyPrivateById || typeof state.oneTimePrekeyPrivateById !== "object") {
+        throw new Error("Missing oneTimePrekeyPrivateById bucket.");
+      }
+      delete state.oneTimePrekeyPrivateById[String(inboundOneTimePrekeyKeyId)];
+    }
+
+    storage.setItem(maintenanceKey, JSON.stringify(state));
+  }, {
+    inboundSignedPrekeyKeyId: signedPrekeyKeyId,
+    inboundOneTimePrekeyKeyId: outboundBody.envelope?.metadata?.prekey?.oneTimePrekeyKeyId,
+  });
+
+  const repairUploadPromise = receiverPage.waitForRequest((request) => {
+    if (request.method() !== "POST") return false;
+    return /\/devices\/[^/]+\/prekeys/.test(new URL(request.url()).pathname);
+  });
+
+  await receiverPage.click('button:has-text("Sync inbound")');
+  await repairUploadPromise;
+  await receiverPage.waitForSelector('.message-item:not(.me):has-text("repair bootstrap hello")', { timeout: 20_000 });
+
+  const extractQuarantineCount = async () =>
+    receiverPage.evaluate(() => {
+      const badge = Array.from(document.querySelectorAll(".status-badge.warning")).find((entry) =>
+        entry.textContent?.includes("Inbound drops:")
+      );
+      if (!badge || !badge.textContent) {
+        return 0;
+      }
+      const match = badge.textContent.match(/quarantine=(\d+)/);
+      return match ? Number(match[1]) : 0;
+    });
+
+  const firstQuarantineCount = await extractQuarantineCount();
+  await receiverPage.click('button:has-text("Sync inbound")');
+  await receiverPage.click('button:has-text("Sync inbound")');
+  const secondQuarantineCount = await extractQuarantineCount();
+
+  assert.ok(
+    secondQuarantineCount <= firstQuarantineCount,
+    `quarantine counter should not monotonically climb for repaired envelope (${firstQuarantineCount} -> ${secondQuarantineCount})`
+  );
+
+  await senderContext.close();
+  await receiverContext.close();
+});
