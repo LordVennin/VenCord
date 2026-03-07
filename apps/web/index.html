@@ -6794,6 +6794,76 @@
         return [normalizedRemoteSenderDeviceId || "unknown-sender", normalizedEnvelopeId || "unknown-envelope", normalizedKeySessionRef || "unknown-session"].join("|");
       }
 
+      const INBOUND_RECOVERY_ATTEMPT_MARKER_TTL_MS = 90 * 1000;
+      const INBOUND_RECOVERY_ATTEMPT_MARKER_MAX_ENTRIES = 32;
+
+      function normalizeInboundRecoveryAttemptMetadata(session, now = Date.now()) {
+        const metadata = session && typeof session === "object" && session.inboundRecoveryAttemptMetadata && typeof session.inboundRecoveryAttemptMetadata === "object"
+          ? session.inboundRecoveryAttemptMetadata
+          : {};
+        const sourceEntries = Array.isArray(metadata.entries) ? metadata.entries : [];
+        const entries = [];
+
+        for (const entry of sourceEntries) {
+          const marker = typeof entry?.marker === "string" ? entry.marker.trim() : "";
+          const attemptedAt = Number(entry?.attemptedAt);
+          const expiresAt = Number(entry?.expiresAt);
+
+          if (!marker || !Number.isFinite(attemptedAt) || !Number.isFinite(expiresAt) || expiresAt <= now) {
+            continue;
+          }
+
+          entries.push({ marker, attemptedAt, expiresAt });
+        }
+
+        entries.sort((left, right) => right.attemptedAt - left.attemptedAt);
+        return entries.slice(0, INBOUND_RECOVERY_ATTEMPT_MARKER_MAX_ENTRIES);
+      }
+
+      function hasInboundRecoveryAttemptMarker(session, recoveryAttemptMarker, now = Date.now()) {
+        if (!recoveryAttemptMarker) {
+          return false;
+        }
+
+        const entries = normalizeInboundRecoveryAttemptMetadata(session, now);
+        return entries.some((entry) => entry.marker === recoveryAttemptMarker);
+      }
+
+      function recordInboundRecoveryAttemptMarkerInSession(session, recoveryAttemptMarker, now = Date.now()) {
+        if (!session || typeof session !== "object" || !recoveryAttemptMarker) {
+          return { session, changed: false };
+        }
+
+        const entries = normalizeInboundRecoveryAttemptMetadata(session, now);
+        const existingIndex = entries.findIndex((entry) => entry.marker === recoveryAttemptMarker);
+        const nextEntry = {
+          marker: recoveryAttemptMarker,
+          attemptedAt: now,
+          expiresAt: now + INBOUND_RECOVERY_ATTEMPT_MARKER_TTL_MS,
+        };
+
+        if (existingIndex >= 0) {
+          entries[existingIndex] = nextEntry;
+        } else {
+          entries.unshift(nextEntry);
+        }
+
+        entries.sort((left, right) => right.attemptedAt - left.attemptedAt);
+        const normalizedEntries = entries.slice(0, INBOUND_RECOVERY_ATTEMPT_MARKER_MAX_ENTRIES);
+        const previousEntries = Array.isArray(session?.inboundRecoveryAttemptMetadata?.entries) ? session.inboundRecoveryAttemptMetadata.entries : [];
+        const changed = JSON.stringify(previousEntries) !== JSON.stringify(normalizedEntries);
+
+        return {
+          session: {
+            ...session,
+            inboundRecoveryAttemptMetadata: {
+              entries: normalizedEntries,
+            },
+          },
+          changed,
+        };
+      }
+
       function markInboundRecoveryAttempt(recoveryAttemptMarkers, recoveryAttemptMarker) {
         if (!recoveryAttemptMarker || !recoveryAttemptMarkers || typeof recoveryAttemptMarkers.add !== "function") {
           return false;
@@ -7175,6 +7245,24 @@
               let sessionForEnvelope = sessionByRemoteSenderDeviceId.has(effectiveRemoteSenderDeviceId)
                 ? sessionByRemoteSenderDeviceId.get(effectiveRemoteSenderDeviceId)
                 : await readStoredHandshakeSession(conversationId, localDeviceId, effectiveRemoteSenderDeviceId);
+
+              if (sessionForEnvelope && typeof sessionForEnvelope === "object") {
+                const prunedInboundRecoveryMarkers = normalizeInboundRecoveryAttemptMetadata(sessionForEnvelope);
+                const existingInboundRecoveryMarkers = Array.isArray(sessionForEnvelope?.inboundRecoveryAttemptMetadata?.entries)
+                  ? sessionForEnvelope.inboundRecoveryAttemptMetadata.entries
+                  : [];
+
+                if (JSON.stringify(existingInboundRecoveryMarkers) !== JSON.stringify(prunedInboundRecoveryMarkers)) {
+                  sessionForEnvelope = {
+                    ...sessionForEnvelope,
+                    inboundRecoveryAttemptMetadata: {
+                      entries: prunedInboundRecoveryMarkers,
+                    },
+                  };
+                  await saveStoredHandshakeSession(conversationId, localDeviceId, effectiveRemoteSenderDeviceId, sessionForEnvelope);
+                }
+              }
+
               sessionByRemoteSenderDeviceId.set(effectiveRemoteSenderDeviceId, sessionForEnvelope || null);
 
               if (effectiveRemoteSenderDeviceId === selectedRecipientDeviceId && sessionForEnvelope) {
@@ -7301,8 +7389,17 @@
                       signedPrekeyKeyId: inboundPrekeySignedPrekeyKeyId,
                       oneTimePrekeyKeyId: inboundPrekeyOneTimePrekeyKeyId,
                     });
-                    const didMarkRecoveryAttempt = markInboundRecoveryAttempt(inboundRecoveryAttemptMarkers, inboundRecoveryAttemptMarker);
+                    const hasPersistentRecoveryAttemptMarker = hasInboundRecoveryAttemptMarker(sessionForEnvelope, inboundRecoveryAttemptMarker);
+                    const didMarkRecoveryAttempt =
+                      !hasPersistentRecoveryAttemptMarker && markInboundRecoveryAttempt(inboundRecoveryAttemptMarkers, inboundRecoveryAttemptMarker);
                     if (didMarkRecoveryAttempt) {
+                      const markerUpdate = recordInboundRecoveryAttemptMarkerInSession(sessionForEnvelope, inboundRecoveryAttemptMarker);
+                      if (markerUpdate.changed) {
+                        sessionForEnvelope = markerUpdate.session;
+                        sessionByRemoteSenderDeviceId.set(effectiveRemoteSenderDeviceId, sessionForEnvelope || null);
+                        await saveStoredHandshakeSession(conversationId, localDeviceId, effectiveRemoteSenderDeviceId, sessionForEnvelope);
+                      }
+
                       const repairResult = await repairLocalPrekeyStateForInboundEnvelope({
                         conversationId,
                         localDeviceId,
@@ -7419,7 +7516,9 @@
                       subtype: inboundPrekeyRecoverySubtype,
                     };
                   }
-                  const didMarkRecoveryAttempt = markInboundRecoveryAttempt(inboundRecoveryAttemptMarkers, inboundRecoveryAttemptMarker);
+                  const hasPersistentRecoveryAttemptMarker = hasInboundRecoveryAttemptMarker(sessionForEnvelope, inboundRecoveryAttemptMarker);
+                  const didMarkRecoveryAttempt =
+                    !hasPersistentRecoveryAttemptMarker && markInboundRecoveryAttempt(inboundRecoveryAttemptMarkers, inboundRecoveryAttemptMarker);
 
                   console.warn("[inbound-prekey-decrypt-recovery-required]", {
                     conversationId,
@@ -7432,6 +7531,13 @@
                   });
 
                   if (didMarkRecoveryAttempt) {
+                    const markerUpdate = recordInboundRecoveryAttemptMarkerInSession(sessionForEnvelope, inboundRecoveryAttemptMarker);
+                    if (markerUpdate.changed) {
+                      sessionForEnvelope = markerUpdate.session;
+                      sessionByRemoteSenderDeviceId.set(effectiveRemoteSenderDeviceId, sessionForEnvelope || null);
+                      await saveStoredHandshakeSession(conversationId, localDeviceId, effectiveRemoteSenderDeviceId, sessionForEnvelope);
+                    }
+
                     const repairResult = await repairLocalPrekeyStateForInboundEnvelope({
                       conversationId,
                       localDeviceId,
