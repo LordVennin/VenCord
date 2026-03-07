@@ -52,12 +52,12 @@ const bootstrap = new Function(
 const INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_SIGNED_PREKEY_RECORD = "missing_signed_prekey_record";
 const INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_SIGNED_PREKEY_PRIVATE = "missing_signed_prekey_private";
 const INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_OTPK_PRIVATE = "missing_otpk_private";
-const INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK = "retired_otpk";
+const INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK_REUSE = "retired_otpk_reuse";
 const INBOUND_PREKEY_TRACKED_MISSING_PREKEY_SUBTYPES = [
   INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_SIGNED_PREKEY_RECORD,
   INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_SIGNED_PREKEY_PRIVATE,
   INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_OTPK_PRIVATE,
-  INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK,
+  INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK_REUSE,
 ];
 const INBOUND_QUARANTINE_PAIR_MAX_ENTRIES = 500;
 const INBOUND_QUARANTINE_PAIR_TTL_MS = 1000 * 60 * 15;
@@ -86,13 +86,13 @@ const { getInboundDropDiagnostics, incrementInboundDropCounter, buildInboundDrop
       quarantine_missing_signed_prekey_record: number;
       quarantine_missing_signed_prekey_private: number;
       quarantine_missing_otpk_private: number;
-      quarantine_retired_otpk: number;
+      quarantine_retired_otpk_reuse: number;
       quarantine_legacy_strict_schema: number;
       quarantine_recovery_unresolved: number;
       missing_signed_prekey_record: number;
       missing_signed_prekey_private: number;
       missing_otpk_private: number;
-      retired_otpk: number;
+      retired_otpk_reuse: number;
       decrypt: number;
       senderFilterMiss: number;
     };
@@ -106,13 +106,13 @@ const { getInboundDropDiagnostics, incrementInboundDropCounter, buildInboundDrop
       quarantine_missing_signed_prekey_record: number;
       quarantine_missing_signed_prekey_private: number;
       quarantine_missing_otpk_private: number;
-      quarantine_retired_otpk: number;
+      quarantine_retired_otpk_reuse: number;
       quarantine_legacy_strict_schema: number;
       quarantine_recovery_unresolved: number;
       missing_signed_prekey_record: number;
       missing_signed_prekey_private: number;
       missing_otpk_private: number;
-      retired_otpk: number;
+      retired_otpk_reuse: number;
       decrypt: number;
       senderFilterMiss: number;
     },
@@ -136,13 +136,13 @@ test("drop counters increment for known inbound branches", () => {
     quarantine_missing_signed_prekey_record: 0,
     quarantine_missing_signed_prekey_private: 0,
     quarantine_missing_otpk_private: 0,
-    quarantine_retired_otpk: 0,
+    quarantine_retired_otpk_reuse: 0,
     quarantine_legacy_strict_schema: 0,
     quarantine_recovery_unresolved: 0,
     missing_signed_prekey_record: 0,
     missing_signed_prekey_private: 0,
     missing_otpk_private: 0,
-    retired_otpk: 0,
+    retired_otpk_reuse: 0,
     quarantineEvents: 1,
     decrypt: 1,
     senderFilterMiss: 1,
@@ -160,23 +160,23 @@ test("quarantine subreasons increment and dominant reason is rendered", () => {
   incrementInboundDropCounter(diagnostics.dropCounters, "quarantine_missing_signed_prekey_private", {
     quarantineReasonSubtype: "missing_signed_prekey_private",
   });
-  incrementInboundDropCounter(diagnostics.dropCounters, "quarantine_retired_otpk", {
-    quarantineReasonSubtype: "retired_otpk",
+  incrementInboundDropCounter(diagnostics.dropCounters, "quarantine_retired_otpk_reuse", {
+    quarantineReasonSubtype: "retired_otpk_reuse",
   });
-  incrementInboundDropCounter(diagnostics.dropCounters, "quarantine_retired_otpk", {
-    quarantineReasonSubtype: "retired_otpk",
+  incrementInboundDropCounter(diagnostics.dropCounters, "quarantine_retired_otpk_reuse", {
+    quarantineReasonSubtype: "retired_otpk_reuse",
   });
 
   assert.equal(diagnostics.dropCounters.quarantine, 3);
   assert.equal(diagnostics.dropCounters.quarantine_missing_signed_prekey_private, 1);
-  assert.equal(diagnostics.dropCounters.quarantine_retired_otpk, 2);
+  assert.equal(diagnostics.dropCounters.quarantine_retired_otpk_reuse, 2);
   assert.equal(diagnostics.dropCounters.missing_signed_prekey_private, 1);
-  assert.equal(diagnostics.dropCounters.retired_otpk, 2);
+  assert.equal(diagnostics.dropCounters.retired_otpk_reuse, 2);
 
   const status = buildInboundDropStatusBadge(diagnostics.dropCounters);
   assert.equal(
     status,
-    "Inbound drops: replay=0 quarantine_unique=3 quarantine_events=3 decrypt=0 sender_filter_miss=0 quarantine_top=retired_otpk:2"
+    "Inbound drops: replay=0 quarantine_unique=3 quarantine_events=3 decrypt=0 sender_filter_miss=0 quarantine_top=retired_otpk_reuse:2"
   );
 });
 
@@ -198,13 +198,13 @@ test("persisted inbound diagnostics metadata is normalized", () => {
         quarantine_missing_signed_prekey_record: 1,
         quarantine_missing_signed_prekey_private: 2,
         quarantine_missing_otpk_private: 1,
-        quarantine_retired_otpk: 1,
+        quarantine_retired_otpk_reuse: 1,
         quarantine_legacy_strict_schema: 1,
         quarantine_recovery_unresolved: 1,
         missing_signed_prekey_record: 1,
         missing_signed_prekey_private: 2,
         missing_otpk_private: 1,
-        retired_otpk: 1,
+        retired_otpk_reuse: 1,
         decrypt: 6,
         senderFilterMiss: 7,
       },
@@ -220,13 +220,13 @@ test("persisted inbound diagnostics metadata is normalized", () => {
     quarantine_missing_signed_prekey_record: 1,
     quarantine_missing_signed_prekey_private: 2,
     quarantine_missing_otpk_private: 1,
-    quarantine_retired_otpk: 1,
+    quarantine_retired_otpk_reuse: 1,
     quarantine_legacy_strict_schema: 1,
     quarantine_recovery_unresolved: 1,
     missing_signed_prekey_record: 1,
     missing_signed_prekey_private: 2,
     missing_otpk_private: 1,
-    retired_otpk: 1,
+    retired_otpk_reuse: 1,
     quarantineEvents: 5,
     decrypt: 6,
     senderFilterMiss: 7,
