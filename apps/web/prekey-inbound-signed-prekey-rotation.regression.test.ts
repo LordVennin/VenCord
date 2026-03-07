@@ -156,6 +156,7 @@ test("signed-prekey rotation: inbound envelope can derive with retained historic
 
   assert.equal(established.stage, "established");
   assert.equal(established.prekeyRecord.signedPrekeyKeyId, 17);
+  assert.equal((established.prekeyRecord as { localSignedPrekeyKeyIdAtBootstrap?: number | null }).localSignedPrekeyKeyIdAtBootstrap, 99);
   assert.equal((persistedSession as { prekeyRecord?: { signedPrekeyKeyId?: number } })?.prekeyRecord?.signedPrekeyKeyId, 17);
   assert.ok(calls.includes("import-jwk:old-d"));
 
