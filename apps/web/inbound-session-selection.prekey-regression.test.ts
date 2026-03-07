@@ -11,7 +11,27 @@ function extractFunctionSource(file: string, functionName: string): string {
     throw new Error(`Unable to find ${functionName} in index.html`);
   }
 
-  const bodyStart = file.indexOf("{", start);
+  const paramsStart = file.indexOf("(", start);
+  if (paramsStart < 0) {
+    throw new Error(`Unable to find parameter list for ${functionName}`);
+  }
+
+  let paramsDepth = 0;
+  let paramsEnd = paramsStart;
+  for (; paramsEnd < file.length; paramsEnd += 1) {
+    const char = file[paramsEnd];
+    if (char === "(") {
+      paramsDepth += 1;
+    } else if (char === ")") {
+      paramsDepth -= 1;
+      if (paramsDepth === 0) {
+        paramsEnd += 1;
+        break;
+      }
+    }
+  }
+
+  const bodyStart = file.indexOf("{", paramsEnd);
   if (bodyStart < 0) {
     throw new Error(`Unable to find body for ${functionName}`);
   }
@@ -37,13 +57,23 @@ function extractFunctionSource(file: string, functionName: string): string {
 const indexHtml = readFileSync(join(process.cwd(), "apps/web/index.html"), "utf8");
 const bootstrap = new Function(
   `
+const INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_SIGNED_PREKEY_RECORD = "missing_signed_prekey_record";
+const INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_SIGNED_PREKEY_PRIVATE = "missing_signed_prekey_private";
+const INBOUND_PREKEY_RECOVERY_SUBTYPE_MALFORMED_SIGNED_PREKEY_KEY_ID = "malformed_signed_prekey_key_id";
+const INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_OTPK_PRIVATE = "missing_otpk_private";
+const INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK = "retired_otpk";
+const INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK_REPLAY_WINDOW = "retired_otpk_replay_window";
 ${extractFunctionSource(indexHtml, "readStoredPrekeyRecord")}
 ${extractFunctionSource(indexHtml, "buildPrekeySessionRefSuffix")}
 ${extractFunctionSource(indexHtml, "buildExpectedInboundPrekeySessionRefPrefix")}
 ${extractFunctionSource(indexHtml, "normalizeInboundPrekeySessionRefVariants")}
 ${extractFunctionSource(indexHtml, "resolveEstablishedSessionByInboundKeySessionRef")}
 ${extractFunctionSource(indexHtml, "doesEstablishedSessionMatchInboundPrekeyContext")}
+${extractFunctionSource(indexHtml, "normalizeInboundQuarantineBookkeeping")}
+${extractFunctionSource(indexHtml, "buildInboundQuarantinePairKey")}
+${extractFunctionSource(indexHtml, "recordInboundQuarantinePair")}
 ${extractFunctionSource(indexHtml, "incrementInboundDropCounter")}
+${extractFunctionSource(indexHtml, "resolveInboundPrekeyRecoverySubtype")}
 ${extractFunctionSource(indexHtml, "isInboundPrekeyFallbackRecoveryError")}
 ${extractFunctionSource(indexHtml, "attemptInboundHandshakeRecovery")}
 ${extractFunctionSource(indexHtml, "buildInboundRecoveryAttemptMarker")}
@@ -368,4 +398,50 @@ test("missing prekey envelope increments quarantine only on terminal recovery+re
   assert.equal(recoveryCalls, 1);
   assert.equal(dropCounters.quarantine_recovery_unresolved, 1);
   assert.equal(markInboundRecoveryAttempt(markers, marker), false);
+});
+
+
+test("retired OTPK replay-window envelopes sharing context recover via session path without terminal quarantine increments", async () => {
+  const dropCounters = { quarantine_recovery_unresolved: 0 };
+  const recoveryMarkers = new Set<string>();
+  const envelopeIds = ["env-replay-1", "env-replay-2"];
+  const keySessionRef = "hs-replay:epoch:0:spk:31:otpk:90";
+  const remoteSenderDeviceId = "remote-1";
+
+  let recoveryCalls = 0;
+  let decryptCalls = 0;
+  let sessionForEnvelope: unknown = { stage: "established", handshakeId: "hs-legacy", ratchet: {} };
+
+  for (const envelopeId of envelopeIds) {
+    try {
+      if (envelopeId === "env-replay-1") {
+        const error = new Error("Inbound prekey envelope referenced retired one-time prekey key id 90; fallback to explicit handshake required.");
+        (error as Error & { inboundPrekeyRecoverySubtype?: string; inboundPrekeyRecoverableReason?: string }).inboundPrekeyRecoverySubtype =
+          "retired_otpk_replay_window";
+        (error as Error & { inboundPrekeyRecoverableReason?: string }).inboundPrekeyRecoverableReason = "retired_otpk_replay_window";
+        throw error;
+      }
+    } catch (error) {
+      if (!isInboundPrekeyFallbackRecoveryError(error)) {
+        throw error;
+      }
+
+      const marker = buildInboundRecoveryAttemptMarker(envelopeId, keySessionRef, remoteSenderDeviceId);
+      if (markInboundRecoveryAttempt(recoveryMarkers, marker)) {
+        recoveryCalls += 1;
+        sessionForEnvelope = { stage: "established", handshakeId: "hs-replay", ratchet: {} };
+      }
+    }
+
+    if ((sessionForEnvelope as { stage?: string }).stage === "established") {
+      decryptCalls += 1;
+      continue;
+    }
+
+    incrementInboundDropCounter(dropCounters, "quarantine_recovery_unresolved");
+  }
+
+  assert.equal(recoveryCalls, 1);
+  assert.equal(decryptCalls, 2);
+  assert.equal(dropCounters.quarantine_recovery_unresolved, 0);
 });
