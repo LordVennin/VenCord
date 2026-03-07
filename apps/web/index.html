@@ -3739,9 +3739,44 @@
       }
 
       function isInboundPrekeyFallbackRecoveryError(error) {
+        const subtype = resolveInboundPrekeyRecoverySubtype(error);
         const message = error instanceof Error ? error.message : "";
-        const subtype = error && typeof error.inboundPrekeyRecoverySubtype === "string" ? error.inboundPrekeyRecoverySubtype : "";
+
+        if (error && typeof error === "object" && subtype && typeof error.inboundPrekeyRecoverySubtype !== "string") {
+          error.inboundPrekeyRecoverySubtype = subtype;
+        }
+
         return Boolean(subtype) || message.includes("fallback to explicit handshake required") || message.includes("Prekey storage migration required");
+      }
+
+      function resolveInboundPrekeyRecoverySubtype(error) {
+        const subtype = error && typeof error.inboundPrekeyRecoverySubtype === "string" ? error.inboundPrekeyRecoverySubtype.trim() : "";
+        if (subtype) {
+          return subtype;
+        }
+
+        const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+        if (!message) {
+          return "";
+        }
+
+        if (message.includes("missing local signed prekey key record")) {
+          return INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_SIGNED_PREKEY_RECORD;
+        }
+
+        if (message.includes("missing local signed prekey private material")) {
+          return INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_SIGNED_PREKEY_PRIVATE;
+        }
+
+        if (message.includes("missing local one-time prekey private material")) {
+          return INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_OTPK_PRIVATE;
+        }
+
+        if (message.includes("referenced retired one-time prekey")) {
+          return INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK;
+        }
+
+        return "";
       }
 
       function createInboundPrekeyFallbackRecoveryError(message, debugReason = "", options = {}) {
@@ -6829,7 +6864,7 @@
         }
       }
 
-      function buildInboundDropStatusBadge(dropCounters) {
+      function buildInboundDropStatusBadge(dropCounters, lastRecoveryFailure) {
         const counters = {
           replay: Number.isSafeInteger(dropCounters?.replay) ? Math.max(0, dropCounters.replay) : 0,
           quarantine: Number.isSafeInteger(dropCounters?.quarantine) ? Math.max(0, dropCounters.quarantine) : 0,
@@ -6890,8 +6925,12 @@
         const quarantineReasonStatus = dominantQuarantineReason && dominantQuarantineReason.count > 0
           ? ` quarantine_top=${dominantQuarantineReason.reason}:${dominantQuarantineReason.count}`
           : "";
+        const quarantineSubtypeStatus =
+          lastRecoveryFailure && typeof lastRecoveryFailure.subtype === "string" && lastRecoveryFailure.subtype
+            ? ` quarantine_subtype=${lastRecoveryFailure.subtype}`
+            : "";
 
-        return `Inbound drops: replay=${counters.replay} quarantine=${counters.quarantine} decrypt=${counters.decrypt} sender_filter_miss=${counters.senderFilterMiss}${quarantineReasonStatus}`;
+        return `Inbound drops: replay=${counters.replay} quarantine=${counters.quarantine} decrypt=${counters.decrypt} sender_filter_miss=${counters.senderFilterMiss}${quarantineReasonStatus}${quarantineSubtypeStatus}`;
       }
 
       function shouldShowInboundDropStatusBadge(nextMessagesLength, envelopeCount, inboundDropStatusBadge) {
@@ -7234,8 +7273,7 @@
                     const inboundPrekeyDebugReason =
                       error && typeof error.inboundPrekeyDebugReason === "string" ? error.inboundPrekeyDebugReason : "";
                     const inboundPrekeyFallbackReason = error instanceof Error ? error.message : String(error || "unknown");
-                    const inboundPrekeyRecoverySubtype =
-                      error && typeof error.inboundPrekeyRecoverySubtype === "string" ? error.inboundPrekeyRecoverySubtype : "";
+                    const inboundPrekeyRecoverySubtype = resolveInboundPrekeyRecoverySubtype(error);
                     const inboundPrekeyLocalBucketFailed =
                       error && typeof error.inboundPrekeyLocalBucketFailed === "string" ? error.inboundPrekeyLocalBucketFailed : "";
                     const inboundPrekeySignedPrekeyKeyId =
@@ -7374,6 +7412,13 @@
                 }
 
                 if (isInboundPrekeyFallbackRecoveryError(error)) {
+                  const inboundPrekeyRecoverySubtype = resolveInboundPrekeyRecoverySubtype(error);
+                  if (inboundPrekeyRecoverySubtype) {
+                    inboundDropLastRecoveryFailure = {
+                      ...(inboundDropLastRecoveryFailure && typeof inboundDropLastRecoveryFailure === "object" ? inboundDropLastRecoveryFailure : {}),
+                      subtype: inboundPrekeyRecoverySubtype,
+                    };
+                  }
                   const didMarkRecoveryAttempt = markInboundRecoveryAttempt(inboundRecoveryAttemptMarkers, inboundRecoveryAttemptMarker);
 
                   console.warn("[inbound-prekey-decrypt-recovery-required]", {
@@ -7465,7 +7510,7 @@
               }
             }
 
-            const inboundDropStatusBadge = buildInboundDropStatusBadge(inboundDropCounters);
+            const inboundDropStatusBadge = buildInboundDropStatusBadge(inboundDropCounters, inboundDropLastRecoveryFailure);
             const inboundDropDiagnosticsPayload = {
               dropCounters: inboundDropCounters,
               lastStatus: inboundDropStatusBadge,
