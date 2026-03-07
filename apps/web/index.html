@@ -2384,6 +2384,217 @@
         };
       }
 
+      function validateLocalPrekeyStateConsistency(localPrekeyState, options) {
+        const normalizedState = normalizeLocalPrekeyMaintenanceState(localPrekeyState || {});
+        const resolvedOptions = options && typeof options === "object" ? options : {};
+        const currentSignedPrekeyKeyId = Number.isSafeInteger(resolvedOptions?.currentSignedPrekeyKeyId)
+          ? resolvedOptions.currentSignedPrekeyKeyId
+          : Number.isSafeInteger(normalizedState?.signedPrekey?.keyId)
+            ? normalizedState.signedPrekey.keyId
+            : null;
+        const activeOneTimePrekeyKeyIds = Array.isArray(resolvedOptions?.activeOneTimePrekeyKeyIds)
+          ? resolvedOptions.activeOneTimePrekeyKeyIds.filter((entry) => Number.isSafeInteger(entry))
+          : [];
+
+        const missingSignedPrekeyPrivate =
+          Number.isSafeInteger(currentSignedPrekeyKeyId) &&
+          (!normalizedState?.signedPrekeyPrivateById?.[String(currentSignedPrekeyKeyId)]?.privateKeyJwk ||
+            typeof normalizedState.signedPrekeyPrivateById[String(currentSignedPrekeyKeyId)].privateKeyJwk !== "object");
+
+        const missingActiveOneTimePrekeyPrivateIds = activeOneTimePrekeyKeyIds.filter((keyId) => {
+          const entry = normalizedState?.oneTimePrekeyPrivateById?.[String(keyId)] || null;
+          return !entry?.privateKeyJwk || typeof entry.privateKeyJwk !== "object";
+        });
+
+        return {
+          normalizedState,
+          currentSignedPrekeyKeyId,
+          activeOneTimePrekeyKeyIds,
+          missingSignedPrekeyPrivate,
+          missingActiveOneTimePrekeyPrivateIds,
+          consistent: !missingSignedPrekeyPrivate && missingActiveOneTimePrekeyPrivateIds.length === 0,
+        };
+      }
+
+      async function listRecentLocalPrekeySessionOneTimePrekeyIds(localDeviceId, lookbackMs = 1000 * 60 * 60 * 24 * 14) {
+        if (typeof window === "undefined" || !window.indexedDB || typeof localDeviceId !== "string" || !localDeviceId.trim()) {
+          return [];
+        }
+
+        const normalizedLocalDeviceId = localDeviceId.trim();
+        const now = Date.now();
+        const minUpdatedAtMs = now - Math.max(0, Number.isFinite(lookbackMs) ? lookbackMs : 0);
+        const db = await openHandshakeSessionDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(HANDSHAKE_SESSION_STORE_NAME, "readonly");
+          const store = transaction.objectStore(HANDSHAKE_SESSION_STORE_NAME);
+          const request = store.openCursor();
+          const keyIds = new Set();
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to enumerate local prekey sessions."));
+          request.onsuccess = () => {
+            const cursor = request.result;
+
+            if (!cursor) {
+              return;
+            }
+
+            const entry = cursor.value;
+            const entryLocalDeviceId =
+              entry && typeof entry.localDeviceId === "string" && entry.localDeviceId.trim() ? entry.localDeviceId.trim() : "";
+            const prekeyRecord = entry && typeof entry.prekeyRecord === "object" ? entry.prekeyRecord : null;
+            const updatedAtMs = Number(new Date(entry?.updatedAt || 0));
+
+            if (
+              entryLocalDeviceId === normalizedLocalDeviceId &&
+              prekeyRecord &&
+              Number.isSafeInteger(prekeyRecord.oneTimePrekeyKeyId) &&
+              updatedAtMs >= minUpdatedAtMs
+            ) {
+              keyIds.add(prekeyRecord.oneTimePrekeyKeyId);
+            }
+
+            cursor.continue();
+          };
+
+          transaction.oncomplete = () => {
+            db.close();
+            resolve(Array.from(keyIds));
+          };
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
+      async function clearLocalPrekeySessionsMissingPrivateEntries(localDeviceId, missingOneTimePrekeyIds) {
+        if (
+          typeof window === "undefined" ||
+          !window.indexedDB ||
+          typeof localDeviceId !== "string" ||
+          !localDeviceId.trim() ||
+          !Array.isArray(missingOneTimePrekeyIds) ||
+          missingOneTimePrekeyIds.length === 0
+        ) {
+          return 0;
+        }
+
+        const normalizedLocalDeviceId = localDeviceId.trim();
+        const missingSet = new Set(missingOneTimePrekeyIds.filter((entry) => Number.isSafeInteger(entry)));
+        if (missingSet.size === 0) {
+          return 0;
+        }
+
+        const db = await openHandshakeSessionDatabase();
+
+        return new Promise((resolve, reject) => {
+          const transaction = db.transaction(HANDSHAKE_SESSION_STORE_NAME, "readwrite");
+          const store = transaction.objectStore(HANDSHAKE_SESSION_STORE_NAME);
+          const request = store.openCursor();
+          let cleared = 0;
+
+          request.onerror = () => reject(request.error ?? new Error("Unable to scan sessions for prekey consistency repair."));
+          request.onsuccess = () => {
+            const cursor = request.result;
+
+            if (!cursor) {
+              return;
+            }
+
+            const entry = cursor.value;
+            const entryLocalDeviceId =
+              entry && typeof entry.localDeviceId === "string" && entry.localDeviceId.trim() ? entry.localDeviceId.trim() : "";
+            const prekeyRecord = entry && typeof entry.prekeyRecord === "object" ? entry.prekeyRecord : null;
+
+            if (entryLocalDeviceId === normalizedLocalDeviceId && Number.isSafeInteger(prekeyRecord?.oneTimePrekeyKeyId) && missingSet.has(prekeyRecord.oneTimePrekeyKeyId)) {
+              const deleteRequest = cursor.delete();
+              deleteRequest.onerror = () => reject(deleteRequest.error ?? new Error("Unable to clear inconsistent prekey session."));
+              deleteRequest.onsuccess = () => {
+                cleared += 1;
+                cursor.continue();
+              };
+              return;
+            }
+
+            cursor.continue();
+          };
+
+          transaction.oncomplete = () => {
+            db.close();
+            resolve(cleared);
+          };
+          transaction.onerror = () => db.close();
+          transaction.onabort = () => db.close();
+        });
+      }
+
+      async function runLocalPrekeyConsistencyCheckAndRepair(localDeviceId, knownStatus) {
+        if (typeof localDeviceId !== "string" || !localDeviceId.trim()) {
+          return null;
+        }
+
+        const normalizedLocalDeviceId = localDeviceId.trim();
+        const localState = readLocalPrekeyMaintenanceState(normalizedLocalDeviceId) || {};
+        const activeOneTimePrekeyKeyIds = await listRecentLocalPrekeySessionOneTimePrekeyIds(normalizedLocalDeviceId);
+        const initialValidation = validateLocalPrekeyStateConsistency(localState, { activeOneTimePrekeyKeyIds });
+
+        if (initialValidation.consistent) {
+          return null;
+        }
+
+        const warningBase = {
+          deviceId: normalizedLocalDeviceId,
+          signedPrekeyKeyId: initialValidation.currentSignedPrekeyKeyId,
+          missingSignedPrekeyPrivate: initialValidation.missingSignedPrekeyPrivate,
+          missingActiveOneTimePrekeyPrivateIds: initialValidation.missingActiveOneTimePrekeyPrivateIds,
+          action: "Repair attempted automatically. If this warning persists, rotate this device's keys or re-run device setup.",
+        };
+
+        const status = knownStatus && knownStatus.status === "ok" ? knownStatus : await fetchCurrentDeviceStatus(getOrCreateInstallationId());
+
+        if (!status || status.status !== "ok") {
+          console.warn("[local-prekey-consistency-warning]", {
+            ...warningBase,
+            repairAttempted: false,
+            reason: status?.message || "Unable to verify device status for repair.",
+          });
+          return {
+            ...warningBase,
+            repairAttempted: false,
+            repaired: false,
+          };
+        }
+
+        const maintenance = await runDevicePrekeyMaintenance({ ...status, deviceId: normalizedLocalDeviceId });
+        const clearedSessions = await clearLocalPrekeySessionsMissingPrivateEntries(
+          normalizedLocalDeviceId,
+          initialValidation.missingActiveOneTimePrekeyPrivateIds
+        );
+
+        const postValidation = validateLocalPrekeyStateConsistency(readLocalPrekeyMaintenanceState(normalizedLocalDeviceId) || {}, {
+          activeOneTimePrekeyKeyIds: await listRecentLocalPrekeySessionOneTimePrekeyIds(normalizedLocalDeviceId),
+        });
+
+        const repaired = postValidation.consistent;
+        const repairFailedMessage = maintenance?.status && maintenance.status !== "ok" ? maintenance?.message || "Prekey maintenance failed during local repair." : "";
+        console.warn("[local-prekey-consistency-warning]", {
+          ...warningBase,
+          repairAttempted: true,
+          repaired,
+          clearedSessions,
+          maintenanceStatus: maintenance?.status || "ok",
+          ...(repairFailedMessage ? { repairFailedMessage } : {}),
+        });
+
+        return {
+          ...warningBase,
+          repairAttempted: true,
+          repaired,
+          clearedSessions,
+          repairFailedMessage,
+        };
+      }
+
       function reloadAndNormalizeLocalPrekeyMaintenanceState(deviceId) {
         const normalizedState = normalizeLocalPrekeyMaintenanceState(readLocalPrekeyMaintenanceState(deviceId) || {});
 
@@ -5420,6 +5631,7 @@
         const [showPrivateKeyDebug, setShowPrivateKeyDebug] = useState(false);
         const [privateKeyDebugStatus, setPrivateKeyDebugStatus] = useState("");
         const [deviceConsistencyWarning, setDeviceConsistencyWarning] = useState(null);
+        const [prekeyConsistencyWarning, setPrekeyConsistencyWarning] = useState(null);
         const [recipientSearchQuery, setRecipientSearchQuery] = useState("");
         const [recipientSearchResults, setRecipientSearchResults] = useState([]);
         const [recipientSearchError, setRecipientSearchError] = useState("");
@@ -5550,6 +5762,32 @@
           }
 
           checkDeviceKeyConsistency();
+
+          return () => {
+            isActive = false;
+          };
+        }, [deviceId, route.pathname]);
+
+        React.useEffect(() => {
+          let isActive = true;
+
+          async function runPrekeyConsistencyCheck() {
+            if (!deviceId) {
+              if (isActive) {
+                setPrekeyConsistencyWarning(null);
+              }
+              return;
+            }
+
+            const status = await fetchCurrentDeviceStatus(getOrCreateInstallationId()).catch(() => ({ status: "error" }));
+            const warning = await runLocalPrekeyConsistencyCheckAndRepair(deviceId, status && status.status === "ok" ? status : null);
+
+            if (isActive) {
+              setPrekeyConsistencyWarning(warning);
+            }
+          }
+
+          runPrekeyConsistencyCheck();
 
           return () => {
             isActive = false;
@@ -8106,6 +8344,33 @@
                       `Candidate IndexedDB keys (${deviceConsistencyWarning.sameInstallationMatches > 0 ? "same installation" : "all records"}): ${
                         deviceConsistencyWarning.candidateKeys.length > 0 ? deviceConsistencyWarning.candidateKeys.join(", ") : "none"
                       }. Repair: re-run device setup or rotate keys for the bound device.`
+                  ),
+                prekeyConsistencyWarning &&
+                  React.createElement(
+                    "div",
+                    { className: "warning-box" },
+                    `Local prekey state inconsistency detected for device ${prekeyConsistencyWarning.deviceId}. ` +
+                      `${prekeyConsistencyWarning.missingSignedPrekeyPrivate ? `Missing signed prekey private material for key id ${prekeyConsistencyWarning.signedPrekeyKeyId}. ` : ""}` +
+                      `${
+                        prekeyConsistencyWarning.missingActiveOneTimePrekeyPrivateIds?.length > 0
+                          ? `Missing active one-time prekey private entries referenced by recent sessions: ${prekeyConsistencyWarning.missingActiveOneTimePrekeyPrivateIds.join(", ")}. `
+                          : ""
+                      }` +
+                      `${
+                        prekeyConsistencyWarning.repairAttempted
+                          ? prekeyConsistencyWarning.repaired
+                            ? `Auto-repair completed${
+                                Number.isSafeInteger(prekeyConsistencyWarning.clearedSessions) && prekeyConsistencyWarning.clearedSessions > 0
+                                  ? ` (cleared ${prekeyConsistencyWarning.clearedSessions} stale prekey session references)`
+                                  : ""
+                              }.`
+                            : `Auto-repair failed${prekeyConsistencyWarning.repairFailedMessage ? `: ${prekeyConsistencyWarning.repairFailedMessage}.` : "."}`
+                          : "Auto-repair could not be attempted due to missing device status context."
+                      } ` +
+                      `${
+                        prekeyConsistencyWarning.action ||
+                        "Action: reset encrypted session for impacted chats, then rotate this device keys or re-run device setup."
+                      }`
                   ),
                 React.createElement(
                   "div",

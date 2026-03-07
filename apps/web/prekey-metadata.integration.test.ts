@@ -664,6 +664,20 @@ test("receiver quarantines missing prekey material once, then self-heals and dec
     inboundOneTimePrekeyKeyId: outboundBody.envelope?.metadata?.prekey?.oneTimePrekeyKeyId,
   });
 
+
+  const consistencyWarnings: string[] = [];
+  receiverPage.on("console", (message) => {
+    if (message.type() !== "warning") return;
+    const text = message.text();
+    if (text.includes("[local-prekey-consistency-warning]")) {
+      consistencyWarnings.push(text);
+    }
+  });
+
+  await receiverPage.reload({ waitUntil: "domcontentloaded" });
+  await receiverPage.waitForSelector('text=1:1 conversation');
+  await receiverPage.waitForSelector('.warning-box:has-text("Local prekey state inconsistency detected")', { timeout: 20_000 });
+  assert.ok(consistencyWarnings.length > 0, "expected console warning when local prekey inconsistency is induced");
   await receiverPage.evaluate(() => {
     const original = (window as unknown as { runDevicePrekeyMaintenance?: unknown }).runDevicePrekeyMaintenance;
     if (typeof original !== "function") {
