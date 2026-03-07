@@ -494,6 +494,7 @@
       const INBOUND_PREKEY_RECOVERY_SUBTYPE_MALFORMED_SIGNED_PREKEY_KEY_ID = "malformed_signed_prekey_key_id";
       const INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_OTPK_PRIVATE = "missing_otpk_private";
       const INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK = "retired_otpk";
+      const INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK_REPLAY_WINDOW = "retired_otpk_replay_window";
       const PREKEY_UNAVAILABLE_REASON_UNKNOWN = "unknown_prekey_unavailable";
       const PREKEY_ENVELOPE_METADATA_STRICT_VERSION = 1;
       const STALE_LEGACY_PREKEY_QUARANTINE_MAX_ENTRIES = 250;
@@ -3929,7 +3930,8 @@
               `Inbound prekey envelope referenced retired one-time prekey key id ${metadata.oneTimePrekeyKeyId}; fallback to explicit handshake required.`,
               INBOUND_PREKEY_DEBUG_REASON_RETIRED_OTPK_REPLAY_WINDOW,
               {
-                subtype: INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK,
+                subtype: INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK_REPLAY_WINDOW,
+                recoverableReason: INBOUND_PREKEY_DEBUG_REASON_RETIRED_OTPK_REPLAY_WINDOW,
                 localBucketFailed: "retiredAt",
                 signedPrekeyKeyId: metadata.signedPrekeyKeyId,
                 oneTimePrekeyKeyId: metadata.oneTimePrekeyKeyId,
@@ -4019,7 +4021,7 @@
         }
 
         if (message.includes("referenced retired one-time prekey")) {
-          return INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK;
+          return INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK_REPLAY_WINDOW;
         }
 
         return "";
@@ -4042,6 +4044,10 @@
 
           if (localBucketFailed) {
             error.inboundPrekeyLocalBucketFailed = localBucketFailed;
+          }
+
+          if (typeof options.recoverableReason === "string" && options.recoverableReason.trim()) {
+            error.inboundPrekeyRecoverableReason = options.recoverableReason.trim();
           }
 
           if (Number.isSafeInteger(options.signedPrekeyKeyId)) {
@@ -7155,6 +7161,10 @@
           return "quarantine_retired_otpk";
         }
 
+        if (subtype === INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK_REPLAY_WINDOW) {
+          return "quarantine_recovery_unresolved";
+        }
+
         return "quarantine_missing_prekey_material";
       }
 
@@ -7760,6 +7770,7 @@
                 inboundPrekeyMetadata.indicated && (!sessionForEnvelope || sessionForEnvelope.stage !== "established" || !sessionMatchesInboundPrekeyContext);
               let didReplaceSessionFromInboundPrekeyEnvelope = false;
               let recoveryCounterReason = "quarantine_missing_prekey_material";
+              let shouldDeferQuarantineUntilRetryDecryptFailure = false;
 
               if (shouldDeriveResponderSessionFromInboundPrekeyEnvelope) {
                 const resolvedSessionByInboundKeySessionRef = await resolveEstablishedSessionByInboundKeySessionRef(
@@ -7799,7 +7810,12 @@
                       error && Number.isSafeInteger(error.inboundPrekeySignedPrekeyKeyId) ? error.inboundPrekeySignedPrekeyKeyId : null;
                     const inboundPrekeyOneTimePrekeyKeyId =
                       error && Number.isSafeInteger(error.inboundPrekeyOneTimePrekeyKeyId) ? error.inboundPrekeyOneTimePrekeyKeyId : null;
+                    const inboundPrekeyRecoverableReason =
+                      error && typeof error.inboundPrekeyRecoverableReason === "string" ? error.inboundPrekeyRecoverableReason.trim() : "";
                     recoveryCounterReason = getInboundPrekeyRecoveryCounterReason(inboundPrekeyRecoverySubtype);
+                    shouldDeferQuarantineUntilRetryDecryptFailure =
+                      inboundPrekeyRecoverySubtype === INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK_REPLAY_WINDOW ||
+                      inboundPrekeyRecoverableReason === INBOUND_PREKEY_DEBUG_REASON_RETIRED_OTPK_REPLAY_WINDOW;
                     inboundDropLastRecoveryFailure = {
                       subtype: inboundPrekeyRecoverySubtype,
                       localBucketFailed: inboundPrekeyLocalBucketFailed,
@@ -7816,6 +7832,7 @@
                       reason: inboundPrekeyFallbackReason,
                       debugReason: inboundPrekeyDebugReason || "none",
                       subtype: inboundPrekeyRecoverySubtype || "unknown",
+                      recoverableReason: inboundPrekeyRecoverableReason || "none",
                       localBucketFailed: inboundPrekeyLocalBucketFailed || "unknown",
                       signedPrekeyKeyId: inboundPrekeySignedPrekeyKeyId,
                       oneTimePrekeyKeyId: inboundPrekeyOneTimePrekeyKeyId,
@@ -7894,6 +7911,10 @@
                   continue;
                 }
                 setChatStatus("Inbound fallback recovery required; envelope quarantined for retry after handshake recovery.");
+                if (shouldDeferQuarantineUntilRetryDecryptFailure) {
+                  setChatStatus("Inbound fallback recovery pending; waiting for retry decrypt outcome before quarantine.");
+                  continue;
+                }
                 if (!repairedEnvelopeRetryIds.has(envelopeId)) {
                   const quarantineIncrement = incrementInboundDropCounter(inboundDropCounters, recoveryCounterReason, {
                     envelopeId,
