@@ -3881,6 +3881,8 @@
         const prekeyAlgorithm = assertCanonicalPrekeyAlgorithm(metadata.prekeyAlgorithm, "inbound prekey algorithm");
         let localPrekeyState = reloadAndNormalizeLocalPrekeyMaintenanceState(localDeviceId);
         let localPrekeyStateComparison = compareInboundPrekeyMetadataAgainstLocalState(localPrekeyState, metadata);
+        const localSignedPrekey =
+          localPrekeyState && localPrekeyState.signedPrekey && typeof localPrekeyState.signedPrekey === "object" ? localPrekeyState.signedPrekey : null;
 
         if (localPrekeyStateComparison.missingSignedPrekeyRecord) {
           throw createInboundPrekeyFallbackRecoveryError(
@@ -4021,6 +4023,7 @@
             algorithm: prekeyAlgorithm,
             recipientDeviceId: remoteDeviceId,
             signedPrekeyKeyId: metadata.signedPrekeyKeyId,
+            localSignedPrekeyKeyIdAtBootstrap: Number.isSafeInteger(localSignedPrekey?.keyId) ? localSignedPrekey.keyId : null,
             oneTimePrekeyKeyId: Number.isSafeInteger(metadata.oneTimePrekeyKeyId) ? metadata.oneTimePrekeyKeyId : null,
             claimId: "",
             senderEphemeralPublicKey: metadata.senderEphemeralPublicKey,
