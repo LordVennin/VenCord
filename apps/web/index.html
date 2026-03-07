@@ -7046,7 +7046,16 @@
           reason === "quarantine_recovery_unresolved"
         ) {
           dropCounters.quarantineEvents = Number(dropCounters.quarantineEvents || 0) + 1;
-          const recordResult = recordInboundQuarantinePair(options.quarantineBookkeeping, options.envelopeId, reason, Date.now());
+          const quarantineReasonSubtype =
+            typeof options.quarantineReasonSubtype === "string" && options.quarantineReasonSubtype.trim()
+              ? options.quarantineReasonSubtype.trim()
+              : reason;
+          const recordResult = recordInboundQuarantinePair(
+            options.quarantineBookkeeping,
+            options.envelopeId,
+            quarantineReasonSubtype,
+            Date.now()
+          );
           if (!recordResult.isDuplicateRecent) {
             dropCounters.quarantine = Number(dropCounters.quarantine || 0) + 1;
             dropCounters[reason] = Number(dropCounters[reason] || 0) + 1;
@@ -7685,6 +7694,7 @@
 
                 if (isInboundPrekeyFallbackRecoveryError(error)) {
                   const inboundPrekeyRecoverySubtype = resolveInboundPrekeyRecoverySubtype(error);
+                  const inboundPrekeyQuarantineSubtype = inboundPrekeyRecoverySubtype || "missing_prekey_material";
                   if (inboundPrekeyRecoverySubtype) {
                     inboundDropLastRecoveryFailure = {
                       ...(inboundDropLastRecoveryFailure && typeof inboundDropLastRecoveryFailure === "object" ? inboundDropLastRecoveryFailure : {}),
@@ -7705,7 +7715,7 @@
                     skippedRecoveryAttempt: !didMarkRecoveryAttempt,
                   });
 
-                  if (didMarkRecoveryAttempt) {
+                  if (didMarkRecoveryAttempt || inboundPrekeyQuarantineSubtype === "missing_prekey_material") {
                     const markerUpdate = recordInboundRecoveryAttemptMarkerInSession(sessionForEnvelope, inboundRecoveryAttemptMarker);
                     if (markerUpdate.changed) {
                       sessionForEnvelope = markerUpdate.session;
@@ -7781,6 +7791,7 @@
                   if (!repairedEnvelopeRetryIds.has(envelopeId)) {
                     const quarantineIncrement = incrementInboundDropCounter(inboundDropCounters, "quarantine_recovery_unresolved", {
                       envelopeId,
+                      quarantineReasonSubtype: inboundPrekeyQuarantineSubtype,
                       quarantineBookkeeping: inboundQuarantineBookkeeping,
                     });
                     if (quarantineIncrement.updatedQuarantineBookkeeping) {
