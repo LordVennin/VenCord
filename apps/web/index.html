@@ -6650,6 +6650,31 @@
         return "quarantine_missing_prekey_material";
       }
 
+      function buildInboundRecoveryAttemptMarker(envelopeId, keySessionRef, remoteSenderDeviceId) {
+        const normalizedEnvelopeId = typeof envelopeId === "string" ? envelopeId.trim() : "";
+        const normalizedKeySessionRef = typeof keySessionRef === "string" ? keySessionRef.trim() : "";
+        const normalizedRemoteSenderDeviceId = typeof remoteSenderDeviceId === "string" ? remoteSenderDeviceId.trim() : "";
+
+        if (!normalizedEnvelopeId && !normalizedKeySessionRef) {
+          return "";
+        }
+
+        return [normalizedRemoteSenderDeviceId || "unknown-sender", normalizedEnvelopeId || "unknown-envelope", normalizedKeySessionRef || "unknown-session"].join("|");
+      }
+
+      function markInboundRecoveryAttempt(recoveryAttemptMarkers, recoveryAttemptMarker) {
+        if (!recoveryAttemptMarker || !recoveryAttemptMarkers || typeof recoveryAttemptMarkers.add !== "function") {
+          return false;
+        }
+
+        if (recoveryAttemptMarkers.has(recoveryAttemptMarker)) {
+          return false;
+        }
+
+        recoveryAttemptMarkers.add(recoveryAttemptMarker);
+        return true;
+      }
+
       function buildInboundDropDebugLine(lastRecoveryFailure) {
         if (!lastRecoveryFailure || typeof lastRecoveryFailure !== "object") {
           return "";
@@ -6977,6 +7002,7 @@
             let replayDropDiagnosticsChanged = false;
             let localReplayDropCount = 0;
             let consecutiveReplayDropCount = replayDropDiagnostics.consecutiveDrops;
+            const inboundRecoveryAttemptMarkers = new Set();
 
             if (envelopes.length > 0) {
               refreshConversationSummaries({ immediate: true });
@@ -7039,6 +7065,11 @@
                 keySessionRef: inboundPrekeyMetadata.keySessionRef,
                 messageId: inboundPrekeyMetadata.envelopeId,
               });
+              const inboundRecoveryAttemptMarker = buildInboundRecoveryAttemptMarker(
+                envelopeId,
+                inboundPrekeyMetadata.keySessionRef,
+                effectiveRemoteSenderDeviceId
+              );
 
               if (legacyInvalidEnvelopeIds.has(envelopeId)) {
                 incrementInboundDropCounter(inboundDropCounters, "quarantine_legacy_strict_schema");
@@ -7134,16 +7165,19 @@
                       signedPrekeyKeyId: inboundPrekeySignedPrekeyKeyId,
                       oneTimePrekeyKeyId: inboundPrekeyOneTimePrekeyKeyId,
                     });
-                    setChatStatus(
-                      `Inbound prekey material missing; attempting handshake recovery${inboundPrekeyDebugReason ? ` (${inboundPrekeyDebugReason})` : ""}.`
-                    );
-                    sessionForEnvelope = await attemptInboundHandshakeRecovery(
-                      conversationId,
-                      localDeviceId,
-                      effectiveRemoteSenderDeviceId,
-                      effectiveRemotePublicJwk,
-                      installationId
-                    );
+                    const didMarkRecoveryAttempt = markInboundRecoveryAttempt(inboundRecoveryAttemptMarkers, inboundRecoveryAttemptMarker);
+                    if (didMarkRecoveryAttempt) {
+                      setChatStatus(
+                        `Inbound prekey material missing; attempting handshake recovery${inboundPrekeyDebugReason ? ` (${inboundPrekeyDebugReason})` : ""}.`
+                      );
+                      sessionForEnvelope = await attemptInboundHandshakeRecovery(
+                        conversationId,
+                        localDeviceId,
+                        effectiveRemoteSenderDeviceId,
+                        effectiveRemotePublicJwk,
+                        installationId
+                      );
+                    }
                     didReplaceSessionFromInboundPrekeyEnvelope = Boolean(sessionForEnvelope && sessionForEnvelope.stage === "established");
                   }
                 }
@@ -7226,6 +7260,8 @@
                 }
 
                 if (isInboundPrekeyFallbackRecoveryError(error)) {
+                  const didMarkRecoveryAttempt = markInboundRecoveryAttempt(inboundRecoveryAttemptMarkers, inboundRecoveryAttemptMarker);
+
                   console.warn("[inbound-prekey-decrypt-recovery-required]", {
                     conversationId,
                     localDeviceId,
@@ -7233,15 +7269,19 @@
                     envelopeId,
                     keySessionRef: inboundPrekeyMetadata.keySessionRef,
                     reason: message || "unknown",
+                    skippedRecoveryAttempt: !didMarkRecoveryAttempt,
                   });
-                  setChatStatus("Inbound decrypt fallback required; attempting handshake recovery.");
-                  sessionForEnvelope = await attemptInboundHandshakeRecovery(
-                    conversationId,
-                    localDeviceId,
-                    effectiveRemoteSenderDeviceId,
-                    effectiveRemotePublicJwk,
-                    installationId
-                  );
+
+                  if (didMarkRecoveryAttempt) {
+                    setChatStatus("Inbound decrypt fallback required; attempting handshake recovery.");
+                    sessionForEnvelope = await attemptInboundHandshakeRecovery(
+                      conversationId,
+                      localDeviceId,
+                      effectiveRemoteSenderDeviceId,
+                      effectiveRemotePublicJwk,
+                      installationId
+                    );
+                  }
 
                   if (sessionForEnvelope?.stage === "established") {
                     try {

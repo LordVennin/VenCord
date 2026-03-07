@@ -46,6 +46,8 @@ ${extractFunctionSource(indexHtml, "doesEstablishedSessionMatchInboundPrekeyCont
 ${extractFunctionSource(indexHtml, "incrementInboundDropCounter")}
 ${extractFunctionSource(indexHtml, "isInboundPrekeyFallbackRecoveryError")}
 ${extractFunctionSource(indexHtml, "attemptInboundHandshakeRecovery")}
+${extractFunctionSource(indexHtml, "buildInboundRecoveryAttemptMarker")}
+${extractFunctionSource(indexHtml, "markInboundRecoveryAttempt")}
 return {
   doesEstablishedSessionMatchInboundPrekeyContext,
   resolveEstablishedSessionByInboundKeySessionRef,
@@ -53,6 +55,8 @@ return {
   incrementInboundDropCounter,
   isInboundPrekeyFallbackRecoveryError,
   attemptInboundHandshakeRecovery,
+  buildInboundRecoveryAttemptMarker,
+  markInboundRecoveryAttempt,
 };
 `
 )();
@@ -64,6 +68,8 @@ const {
   incrementInboundDropCounter,
   isInboundPrekeyFallbackRecoveryError,
   attemptInboundHandshakeRecovery,
+  buildInboundRecoveryAttemptMarker,
+  markInboundRecoveryAttempt,
 } = bootstrap as {
   doesEstablishedSessionMatchInboundPrekeyContext: (session: unknown, inboundPrekeyMetadata: unknown) => boolean;
   resolveEstablishedSessionByInboundKeySessionRef: (
@@ -83,6 +89,8 @@ const {
     remoteIdentityPublicJwk: unknown,
     installationId: string
   ) => Promise<unknown>;
+  buildInboundRecoveryAttemptMarker: (envelopeId: unknown, keySessionRef: unknown, remoteSenderDeviceId: unknown) => string;
+  markInboundRecoveryAttempt: (recoveryAttemptMarkers: Set<string>, recoveryAttemptMarker: string) => boolean;
 };
 
 function establishedSession(overrides: Record<string, unknown> = {}) {
@@ -266,4 +274,98 @@ test("fallback required triggers explicit handshake recovery attempt instead of 
     "read-session",
     "save-session",
   ]);
+});
+
+
+test("missing prekey envelope recovery success retries decrypt once without quarantine increment", async () => {
+  const markers = new Set<string>();
+  const dropCounters = { quarantine_recovery_unresolved: 0 };
+  const marker = buildInboundRecoveryAttemptMarker("env-1", "hs-1:epoch:0:spk:11", "remote-1");
+
+  let recoveryCalls = 0;
+  let decryptCalls = 0;
+
+  const attemptRecovery = async () => {
+    recoveryCalls += 1;
+    return { stage: "established", handshakeId: "hs-1", ratchet: {} };
+  };
+
+  const decrypt = async (_session: unknown) => {
+    decryptCalls += 1;
+    if (decryptCalls === 1) {
+      throw new Error("Prekey storage migration required: missing local signed prekey private material");
+    }
+    return { plaintext: "ok", counter: 3, keyEpoch: 0, skippedMessageKeys: [] };
+  };
+
+  let sessionForEnvelope: unknown = { stage: "established", handshakeId: "hs-0", ratchet: {} };
+
+  try {
+    await decrypt(sessionForEnvelope);
+  } catch (error) {
+    if (!isInboundPrekeyFallbackRecoveryError(error)) {
+      throw error;
+    }
+
+    const didMarkRecoveryAttempt = markInboundRecoveryAttempt(markers, marker);
+    if (didMarkRecoveryAttempt) {
+      sessionForEnvelope = await attemptRecovery();
+    }
+
+    if ((sessionForEnvelope as { stage?: string }).stage === "established") {
+      await decrypt(sessionForEnvelope);
+    } else {
+      incrementInboundDropCounter(dropCounters, "quarantine_recovery_unresolved");
+    }
+  }
+
+  assert.equal(recoveryCalls, 1);
+  assert.equal(decryptCalls, 2);
+  assert.equal(dropCounters.quarantine_recovery_unresolved, 0);
+  assert.equal(markers.has(marker), true);
+});
+
+test("missing prekey envelope increments quarantine only on terminal recovery+retry failure", async () => {
+  const markers = new Set<string>();
+  const dropCounters = { quarantine_recovery_unresolved: 0 };
+  const marker = buildInboundRecoveryAttemptMarker("env-2", "hs-2:epoch:0:spk:22", "remote-1");
+
+  let recoveryCalls = 0;
+
+  const attemptRecovery = async () => {
+    recoveryCalls += 1;
+    return { stage: "established", handshakeId: "hs-2", ratchet: {} };
+  };
+
+  const decrypt = async () => {
+    throw new Error("Inbound prekey envelope referenced retired one-time prekey key id 41; fallback to explicit handshake required.");
+  };
+
+  let sessionForEnvelope: unknown = { stage: "established", handshakeId: "hs-0", ratchet: {} };
+
+  try {
+    await decrypt();
+  } catch (error) {
+    if (!isInboundPrekeyFallbackRecoveryError(error)) {
+      throw error;
+    }
+
+    if (markInboundRecoveryAttempt(markers, marker)) {
+      sessionForEnvelope = await attemptRecovery();
+    }
+
+    if ((sessionForEnvelope as { stage?: string }).stage === "established") {
+      try {
+        await decrypt();
+      } catch {
+        incrementInboundDropCounter(dropCounters, "quarantine_recovery_unresolved");
+      }
+    } else {
+      incrementInboundDropCounter(dropCounters, "quarantine_recovery_unresolved");
+    }
+  }
+
+  assert.equal(recoveryCalls, 1);
+  assert.equal(dropCounters.quarantine_recovery_unresolved, 1);
+  assert.equal(markInboundRecoveryAttempt(markers, marker), false);
 });
