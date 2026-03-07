@@ -497,6 +497,8 @@
       const PREKEY_ENVELOPE_METADATA_STRICT_VERSION = 1;
       const STALE_LEGACY_PREKEY_QUARANTINE_MAX_ENTRIES = 250;
       const STALE_LEGACY_PREKEY_QUARANTINE_TTL_MS = 1000 * 60 * 60 * 24 * 7;
+      const INBOUND_QUARANTINE_PAIR_MAX_ENTRIES = 500;
+      const INBOUND_QUARANTINE_PAIR_TTL_MS = 1000 * 60 * 15;
       const DEFAULT_PREKEY_POLICY = {
         oneTimePrekeys: { lowWatermark: 10, targetPoolSize: 100 },
         signedPrekey: { maxAgeDays: 30 },
@@ -6740,6 +6742,11 @@
               Number.isSafeInteger(dropCounters?.quarantine_recovery_unresolved)
                 ? Math.max(0, dropCounters.quarantine_recovery_unresolved)
                 : 0,
+            quarantineEvents: Number.isSafeInteger(dropCounters?.quarantineEvents)
+              ? Math.max(0, dropCounters.quarantineEvents)
+              : Number.isSafeInteger(dropCounters?.quarantine)
+                ? Math.max(0, dropCounters.quarantine)
+                : 0,
             decrypt: Number.isSafeInteger(dropCounters?.decrypt) ? Math.max(0, dropCounters.decrypt) : 0,
             senderFilterMiss: Number.isSafeInteger(dropCounters?.senderFilterMiss) ? Math.max(0, dropCounters.senderFilterMiss) : 0,
           },
@@ -6758,7 +6765,101 @@
                     : null,
                 }
               : null,
+          quarantineBookkeeping: normalizeInboundQuarantineBookkeeping(metadata),
           lastUpdatedAt: Number.isFinite(Number(metadata?.lastUpdatedAt)) ? Number(metadata.lastUpdatedAt) : 0,
+        };
+      }
+
+
+      function buildInboundQuarantinePairKey(envelopeId, reasonSubtype) {
+        const normalizedEnvelopeId = typeof envelopeId === "string" ? envelopeId.trim() : "";
+        const normalizedReasonSubtype = typeof reasonSubtype === "string" ? reasonSubtype.trim() : "";
+
+        if (!normalizedEnvelopeId || !normalizedReasonSubtype) {
+          return "";
+        }
+
+        return `${normalizedEnvelopeId}::${normalizedReasonSubtype}`;
+      }
+
+      function normalizeInboundQuarantineBookkeeping(metadata, now = Date.now()) {
+        const sourceEntries = Array.isArray(metadata?.quarantineBookkeeping?.entries) ? metadata.quarantineBookkeeping.entries : [];
+        const normalizedEntries = [];
+
+        for (const entry of sourceEntries) {
+          if (!entry || typeof entry !== "object") {
+            continue;
+          }
+
+          const envelopeId = typeof entry.envelopeId === "string" ? entry.envelopeId.trim() : "";
+          const reasonSubtype = typeof entry.reasonSubtype === "string" ? entry.reasonSubtype.trim() : "";
+          const key = buildInboundQuarantinePairKey(envelopeId, reasonSubtype);
+
+          if (!key) {
+            continue;
+          }
+
+          const firstSeenAtMs = Number(entry.firstSeenAtMs);
+          const firstSeenAt = Number.isFinite(firstSeenAtMs) ? firstSeenAtMs : now;
+          const lastSeenAtMs = Number(entry.lastSeenAtMs);
+          const lastSeenAt = Number.isFinite(lastSeenAtMs) ? Math.max(lastSeenAtMs, firstSeenAt) : firstSeenAt;
+
+          normalizedEntries.push({
+            key,
+            envelopeId,
+            reasonSubtype,
+            firstSeenAtMs: firstSeenAt,
+            lastSeenAtMs: lastSeenAt,
+          });
+        }
+
+        const ttlCutoff = now - INBOUND_QUARANTINE_PAIR_TTL_MS;
+        const entries = normalizedEntries
+          .filter((entry) => entry.lastSeenAtMs >= ttlCutoff)
+          .sort((left, right) => right.lastSeenAtMs - left.lastSeenAtMs)
+          .slice(0, INBOUND_QUARANTINE_PAIR_MAX_ENTRIES);
+
+        return {
+          entries,
+          keySet: new Set(entries.map((entry) => entry.key)),
+        };
+      }
+
+      function recordInboundQuarantinePair(quarantineBookkeeping, envelopeId, reasonSubtype, now = Date.now()) {
+        const pairKey = buildInboundQuarantinePairKey(envelopeId, reasonSubtype);
+        if (!pairKey) {
+          return { quarantineBookkeeping, isDuplicateRecent: false, changed: false };
+        }
+
+        const entries = Array.isArray(quarantineBookkeeping?.entries) ? [...quarantineBookkeeping.entries] : [];
+        const existingIndex = entries.findIndex((entry) => entry && entry.key === pairKey);
+
+        if (existingIndex >= 0) {
+          const existing = entries[existingIndex];
+          entries[existingIndex] = {
+            ...existing,
+            lastSeenAtMs: now,
+          };
+
+          return {
+            quarantineBookkeeping: normalizeInboundQuarantineBookkeeping({ quarantineBookkeeping: { entries } }, now),
+            isDuplicateRecent: true,
+            changed: true,
+          };
+        }
+
+        entries.push({
+          key: pairKey,
+          envelopeId: typeof envelopeId === "string" ? envelopeId.trim() : "",
+          reasonSubtype: typeof reasonSubtype === "string" ? reasonSubtype.trim() : "",
+          firstSeenAtMs: now,
+          lastSeenAtMs: now,
+        });
+
+        return {
+          quarantineBookkeeping: normalizeInboundQuarantineBookkeeping({ quarantineBookkeeping: { entries } }, now),
+          isDuplicateRecent: false,
+          changed: true,
         };
       }
 
@@ -6907,15 +7008,18 @@
         return `Inbound drop debug: ${fields.join(" ")}`;
       }
 
-      function incrementInboundDropCounter(dropCounters, reason) {
+      function incrementInboundDropCounter(dropCounters, reason, options = {}) {
         if (!dropCounters || typeof dropCounters !== "object") {
-          return;
+          return { incremented: false, dedupedQuarantine: false, updatedQuarantineBookkeeping: null };
         }
 
         if (reason === "replay") {
           dropCounters.replay = Number(dropCounters.replay || 0) + 1;
+          return { incremented: true, dedupedQuarantine: false, updatedQuarantineBookkeeping: null };
         } else if (reason === "quarantine") {
+          dropCounters.quarantineEvents = Number(dropCounters.quarantineEvents || 0) + 1;
           dropCounters.quarantine = Number(dropCounters.quarantine || 0) + 1;
+          return { incremented: true, dedupedQuarantine: false, updatedQuarantineBookkeeping: null };
         } else if (
           reason === "quarantine_missing_prekey_material" ||
           reason === "quarantine_missing_signed_prekey_record" ||
@@ -6925,13 +7029,26 @@
           reason === "quarantine_legacy_strict_schema" ||
           reason === "quarantine_recovery_unresolved"
         ) {
-          dropCounters.quarantine = Number(dropCounters.quarantine || 0) + 1;
-          dropCounters[reason] = Number(dropCounters[reason] || 0) + 1;
+          dropCounters.quarantineEvents = Number(dropCounters.quarantineEvents || 0) + 1;
+          const recordResult = recordInboundQuarantinePair(options.quarantineBookkeeping, options.envelopeId, reason, Date.now());
+          if (!recordResult.isDuplicateRecent) {
+            dropCounters.quarantine = Number(dropCounters.quarantine || 0) + 1;
+            dropCounters[reason] = Number(dropCounters[reason] || 0) + 1;
+          }
+          return {
+            incremented: true,
+            dedupedQuarantine: recordResult.isDuplicateRecent,
+            updatedQuarantineBookkeeping: recordResult.changed ? recordResult.quarantineBookkeeping : null,
+          };
         } else if (reason === "decrypt") {
           dropCounters.decrypt = Number(dropCounters.decrypt || 0) + 1;
+          return { incremented: true, dedupedQuarantine: false, updatedQuarantineBookkeeping: null };
         } else if (reason === "senderFilterMiss") {
           dropCounters.senderFilterMiss = Number(dropCounters.senderFilterMiss || 0) + 1;
+          return { incremented: true, dedupedQuarantine: false, updatedQuarantineBookkeeping: null };
         }
+
+        return { incremented: false, dedupedQuarantine: false, updatedQuarantineBookkeeping: null };
       }
 
       function buildInboundDropStatusBadge(dropCounters, lastRecoveryFailure) {
@@ -6964,11 +7081,16 @@
             Number.isSafeInteger(dropCounters?.quarantine_recovery_unresolved)
               ? Math.max(0, dropCounters.quarantine_recovery_unresolved)
               : 0,
+          quarantineEvents: Number.isSafeInteger(dropCounters?.quarantineEvents)
+            ? Math.max(0, dropCounters.quarantineEvents)
+            : Number.isSafeInteger(dropCounters?.quarantine)
+              ? Math.max(0, dropCounters.quarantine)
+              : 0,
           decrypt: Number.isSafeInteger(dropCounters?.decrypt) ? Math.max(0, dropCounters.decrypt) : 0,
           senderFilterMiss: Number.isSafeInteger(dropCounters?.senderFilterMiss) ? Math.max(0, dropCounters.senderFilterMiss) : 0,
         };
 
-        const totalDrops = counters.replay + counters.quarantine + counters.decrypt + counters.senderFilterMiss;
+        const totalDrops = counters.replay + counters.quarantineEvents + counters.decrypt + counters.senderFilterMiss;
         if (totalDrops === 0) {
           return "";
         }
@@ -7000,7 +7122,7 @@
             ? ` quarantine_subtype=${lastRecoveryFailure.subtype}`
             : "";
 
-        return `Inbound drops: replay=${counters.replay} quarantine=${counters.quarantine} decrypt=${counters.decrypt} sender_filter_miss=${counters.senderFilterMiss}${quarantineReasonStatus}${quarantineSubtypeStatus}`;
+        return `Inbound drops: replay=${counters.replay} quarantine_unique=${counters.quarantine} quarantine_events=${counters.quarantineEvents} decrypt=${counters.decrypt} sender_filter_miss=${counters.senderFilterMiss}${quarantineReasonStatus}${quarantineSubtypeStatus}`;
       }
 
       function shouldShowInboundDropStatusBadge(nextMessagesLength, envelopeCount, inboundDropStatusBadge) {
@@ -7129,6 +7251,7 @@
               ...inboundDropDiagnostics.dropCounters,
             };
             let inboundDropLastRecoveryFailure = inboundDropDiagnostics.lastRecoveryFailure;
+            let inboundQuarantineBookkeeping = inboundDropDiagnostics.quarantineBookkeeping;
             let inboundDropDiagnosticsChanged = false;
             const senderFilterMissCountBeforeFallback = Number(inboundDropCounters.senderFilterMiss || 0);
 
@@ -7237,7 +7360,13 @@
               }
 
               if (!effectiveRemoteSenderDeviceId) {
-                incrementInboundDropCounter(inboundDropCounters, "quarantine_legacy_strict_schema");
+                const quarantineIncrement = incrementInboundDropCounter(inboundDropCounters, "quarantine_legacy_strict_schema", {
+                  envelopeId: typeof envelope?.aad?.messageId === "string" ? envelope.aad.messageId : "",
+                  quarantineBookkeeping: inboundQuarantineBookkeeping,
+                });
+                if (quarantineIncrement.updatedQuarantineBookkeeping) {
+                  inboundQuarantineBookkeeping = quarantineIncrement.updatedQuarantineBookkeeping;
+                }
                 inboundDropDiagnosticsChanged = true;
                 continue;
               }
@@ -7297,7 +7426,13 @@
               );
 
               if (legacyInvalidEnvelopeIds.has(envelopeId)) {
-                incrementInboundDropCounter(inboundDropCounters, "quarantine_legacy_strict_schema");
+                const quarantineIncrement = incrementInboundDropCounter(inboundDropCounters, "quarantine_legacy_strict_schema", {
+                  envelopeId,
+                  quarantineBookkeeping: inboundQuarantineBookkeeping,
+                });
+                if (quarantineIncrement.updatedQuarantineBookkeeping) {
+                  inboundQuarantineBookkeeping = quarantineIncrement.updatedQuarantineBookkeeping;
+                }
                 inboundDropDiagnosticsChanged = true;
                 continue;
               }
@@ -7309,7 +7444,13 @@
                   keySessionRef: inboundPrekeyMetadata.keySessionRef,
                   envelopeOrigin,
                 });
-                incrementInboundDropCounter(inboundDropCounters, "quarantine_retired_otpk");
+                const quarantineIncrement = incrementInboundDropCounter(inboundDropCounters, "quarantine_retired_otpk", {
+                  envelopeId,
+                  quarantineBookkeeping: inboundQuarantineBookkeeping,
+                });
+                if (quarantineIncrement.updatedQuarantineBookkeeping) {
+                  inboundQuarantineBookkeeping = quarantineIncrement.updatedQuarantineBookkeeping;
+                }
                 inboundDropDiagnosticsChanged = true;
                 continue;
               }
@@ -7319,7 +7460,13 @@
                   legacyInvalidEnvelopeIds.add(envelopeId);
                   sawNewLegacyInvalidEnvelope = true;
                 }
-                incrementInboundDropCounter(inboundDropCounters, "quarantine_legacy_strict_schema");
+                const quarantineIncrement = incrementInboundDropCounter(inboundDropCounters, "quarantine_legacy_strict_schema", {
+                  envelopeId,
+                  quarantineBookkeeping: inboundQuarantineBookkeeping,
+                });
+                if (quarantineIncrement.updatedQuarantineBookkeeping) {
+                  inboundQuarantineBookkeeping = quarantineIncrement.updatedQuarantineBookkeeping;
+                }
                 inboundDropDiagnosticsChanged = true;
                 continue;
               }
@@ -7452,13 +7599,25 @@
                   if (quarantineResult.isNew) {
                     setChatError("stale legacy envelope quarantined; ask sender to resend this message.");
                   }
-                  incrementInboundDropCounter(inboundDropCounters, "quarantine_retired_otpk");
+                  const quarantineIncrement = incrementInboundDropCounter(inboundDropCounters, "quarantine_retired_otpk", {
+                    envelopeId,
+                    quarantineBookkeeping: inboundQuarantineBookkeeping,
+                  });
+                  if (quarantineIncrement.updatedQuarantineBookkeeping) {
+                    inboundQuarantineBookkeeping = quarantineIncrement.updatedQuarantineBookkeeping;
+                  }
                   inboundDropDiagnosticsChanged = true;
                   continue;
                 }
                 setChatStatus("Inbound fallback recovery required; envelope quarantined for retry after handshake recovery.");
                 if (!repairedEnvelopeRetryIds.has(envelopeId)) {
-                  incrementInboundDropCounter(inboundDropCounters, recoveryCounterReason);
+                  const quarantineIncrement = incrementInboundDropCounter(inboundDropCounters, recoveryCounterReason, {
+                    envelopeId,
+                    quarantineBookkeeping: inboundQuarantineBookkeeping,
+                  });
+                  if (quarantineIncrement.updatedQuarantineBookkeeping) {
+                    inboundQuarantineBookkeeping = quarantineIncrement.updatedQuarantineBookkeeping;
+                  }
                   inboundDropDiagnosticsChanged = true;
                 }
                 continue;
@@ -7604,7 +7763,13 @@
 
                   setChatStatus("Inbound fallback recovery required; envelope quarantined without consumption.");
                   if (!repairedEnvelopeRetryIds.has(envelopeId)) {
-                    incrementInboundDropCounter(inboundDropCounters, "quarantine_recovery_unresolved");
+                    const quarantineIncrement = incrementInboundDropCounter(inboundDropCounters, "quarantine_recovery_unresolved", {
+                      envelopeId,
+                      quarantineBookkeeping: inboundQuarantineBookkeeping,
+                    });
+                    if (quarantineIncrement.updatedQuarantineBookkeeping) {
+                      inboundQuarantineBookkeeping = quarantineIncrement.updatedQuarantineBookkeeping;
+                    }
                     inboundDropDiagnosticsChanged = true;
                   }
                   continue;
@@ -7621,6 +7786,9 @@
               dropCounters: inboundDropCounters,
               lastStatus: inboundDropStatusBadge,
               lastRecoveryFailure: inboundDropLastRecoveryFailure,
+              quarantineBookkeeping: {
+                entries: Array.isArray(inboundQuarantineBookkeeping?.entries) ? inboundQuarantineBookkeeping.entries : [],
+              },
               lastUpdatedAt: Date.now(),
             };
 
