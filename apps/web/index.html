@@ -2384,6 +2384,19 @@
         };
       }
 
+      function reloadAndNormalizeLocalPrekeyMaintenanceState(deviceId) {
+        const normalizedState = normalizeLocalPrekeyMaintenanceState(readLocalPrekeyMaintenanceState(deviceId) || {});
+
+        if (normalizedState.missingPrivateEntriesMigrated) {
+          saveLocalPrekeyMaintenanceState(deviceId, {
+            ...normalizedState,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+
+        return normalizedState;
+      }
+
       function getPrekeyPolicyFromStatus(status) {
         const policy = status?.meta?.prekeyPolicy;
 
@@ -3592,18 +3605,8 @@
         }
 
         const prekeyAlgorithm = assertCanonicalPrekeyAlgorithm(metadata.prekeyAlgorithm, "inbound prekey algorithm");
-        const localPrekeyStateComparison = compareInboundPrekeyMetadataAgainstLocalState(
-          readLocalPrekeyMaintenanceState(localDeviceId) || {},
-          metadata
-        );
-        const localPrekeyState = localPrekeyStateComparison.normalizedState;
-        if (localPrekeyState.missingPrivateEntriesMigrated) {
-          saveLocalPrekeyMaintenanceState(localDeviceId, {
-            ...localPrekeyState,
-            updatedAt: new Date().toISOString(),
-          });
-        }
-        const signedPrivateEntry = localPrekeyState?.signedPrekeyPrivateById?.[String(metadata.signedPrekeyKeyId)] || null;
+        let localPrekeyState = reloadAndNormalizeLocalPrekeyMaintenanceState(localDeviceId);
+        let localPrekeyStateComparison = compareInboundPrekeyMetadataAgainstLocalState(localPrekeyState, metadata);
 
         if (localPrekeyStateComparison.missingSignedPrekeyRecord) {
           throw createInboundPrekeyFallbackRecoveryError(
@@ -3618,6 +3621,11 @@
         }
 
         if (localPrekeyStateComparison.missingSignedPrekeyPrivate) {
+          localPrekeyState = reloadAndNormalizeLocalPrekeyMaintenanceState(localDeviceId);
+          localPrekeyStateComparison = compareInboundPrekeyMetadataAgainstLocalState(localPrekeyState, metadata);
+        }
+
+        if (localPrekeyStateComparison.missingSignedPrekeyPrivate) {
           throw createInboundPrekeyFallbackRecoveryError(
             `Prekey storage migration required: missing local signed prekey private material for key id ${metadata.signedPrekeyKeyId}; fallback to explicit handshake required.`,
             "",
@@ -3628,6 +3636,8 @@
             }
           );
         }
+
+        const signedPrivateEntry = localPrekeyState?.signedPrekeyPrivateById?.[String(metadata.signedPrekeyKeyId)] || null;
 
         const localSignedPrekeyPrivate = await crypto.subtle.importKey(
           "jwk",
@@ -3656,7 +3666,13 @@
 
         if (Number.isSafeInteger(metadata.oneTimePrekeyKeyId)) {
           const otpkKey = String(metadata.oneTimePrekeyKeyId);
-          const otpkEntry = localPrekeyState?.oneTimePrekeyPrivateById?.[otpkKey] || null;
+          let otpkEntry = localPrekeyState?.oneTimePrekeyPrivateById?.[otpkKey] || null;
+
+          if (localPrekeyStateComparison.missingOneTimePrekeyPrivate) {
+            localPrekeyState = reloadAndNormalizeLocalPrekeyMaintenanceState(localDeviceId);
+            localPrekeyStateComparison = compareInboundPrekeyMetadataAgainstLocalState(localPrekeyState, metadata);
+            otpkEntry = localPrekeyState?.oneTimePrekeyPrivateById?.[otpkKey] || null;
+          }
 
           if (localPrekeyStateComparison.missingOneTimePrekeyPrivate) {
             throw createInboundPrekeyFallbackRecoveryError(
