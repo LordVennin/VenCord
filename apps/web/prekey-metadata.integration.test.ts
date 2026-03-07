@@ -588,12 +588,18 @@ test("receiver quarantines missing prekey material once, then self-heals and dec
   await senderPage.click('button:has-text("Queue encrypted")');
   const outboundSendResponse = await outboundSendResponsePromise;
   assert.ok(outboundSendResponse.ok());
-  const outboundSendPayload = (await outboundSendResponse.json()) as { storeOutcome?: string; storeStatus?: string; ack?: string };
+  const outboundSendPayload = (await outboundSendResponse.json()) as {
+    storeOutcome?: string;
+    storeStatus?: string;
+    ack?: string;
+    conversationId: string;
+  };
   assert.equal(outboundSendPayload.ack, "stored");
   assert.equal(outboundSendPayload.storeOutcome ?? outboundSendPayload.storeStatus, "inserted/new");
 
   const outboundBody = outboundSendResponse.request().postDataJSON() as {
     envelope?: {
+      senderDeviceId?: string;
       metadata?: {
         prekey?: {
           signedPrekeyKeyId?: number;
@@ -602,6 +608,18 @@ test("receiver quarantines missing prekey material once, then self-heals and dec
       };
     };
   };
+
+  const receiverInstallationId = new URL(outboundSendResponse.url()).searchParams.get("installationId") ?? "";
+  assert.ok(receiverInstallationId.length > 0, "expected receiver installationId on outbound send URL");
+
+  const preTamperPollResponse = await receiverContext.request.get(
+    `${WEB_BASE}/conversations/${encodeURIComponent(outboundSendPayload.conversationId)}/messages?installationId=${encodeURIComponent(
+      receiverInstallationId
+    )}&senderDeviceId=${encodeURIComponent(outboundBody.envelope?.senderDeviceId ?? "")}&consume=false`
+  );
+  assert.equal(preTamperPollResponse.status(), 200);
+  const preTamperPollBody = (await preTamperPollResponse.json()) as { count: number };
+  assert.equal(preTamperPollBody.count, 1);
 
   const signedPrekeyKeyId = outboundBody.envelope?.metadata?.prekey?.signedPrekeyKeyId;
   assert.equal(typeof signedPrekeyKeyId, "number");
@@ -701,6 +719,7 @@ test("receiver quarantines missing prekey material once, then self-heals and dec
 
   const initialDropStatus = await readInboundDropStatus();
   assert.match(initialDropStatus, /quarantine_top=quarantine_missing_prekey_material/);
+  assert.match(initialDropStatus, /quarantine_missing_prekey_material=1/);
   const initialDropCounters = await readInboundDropCounters();
   assert.ok(initialDropCounters, "expected inbound drop diagnostics after first quarantine");
   assert.equal(initialDropCounters.quarantine_missing_prekey_material, 1);
@@ -733,6 +752,8 @@ test("receiver quarantines missing prekey material once, then self-heals and dec
 
   assert.equal(secondDropCounters.quarantine_missing_prekey_material, 1);
   assert.equal(secondQuarantineCount, firstQuarantineCount);
+  const stabilizedDropStatus = await readInboundDropStatus();
+  assert.match(stabilizedDropStatus, /quarantine_missing_prekey_material=1/);
 
   const stabilizedPeerMessageCount = await receiverPage.locator('.message-item:not(.me)').count();
   assert.equal(stabilizedPeerMessageCount, 1);
