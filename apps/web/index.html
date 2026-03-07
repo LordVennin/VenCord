@@ -495,6 +495,12 @@
       const INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_OTPK_PRIVATE = "missing_otpk_private";
       const INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK = "retired_otpk";
       const INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK_REPLAY_WINDOW = "retired_otpk_replay_window";
+      const INBOUND_PREKEY_TRACKED_MISSING_PREKEY_SUBTYPES = [
+        INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_SIGNED_PREKEY_RECORD,
+        INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_SIGNED_PREKEY_PRIVATE,
+        INBOUND_PREKEY_RECOVERY_SUBTYPE_MISSING_OTPK_PRIVATE,
+        INBOUND_PREKEY_RECOVERY_SUBTYPE_RETIRED_OTPK,
+      ];
       const PREKEY_UNAVAILABLE_REASON_UNKNOWN = "unknown_prekey_unavailable";
       const PREKEY_ENVELOPE_METADATA_STRICT_VERSION = 1;
       const STALE_LEGACY_PREKEY_QUARANTINE_MAX_ENTRIES = 250;
@@ -3994,6 +4000,18 @@
       }
 
       function resolveInboundPrekeyRecoverySubtype(error) {
+        const structuredSubtype =
+          error &&
+          typeof error === "object" &&
+          error.inboundPrekeyRecovery &&
+          typeof error.inboundPrekeyRecovery === "object" &&
+          typeof error.inboundPrekeyRecovery.subtype === "string"
+            ? error.inboundPrekeyRecovery.subtype.trim()
+            : "";
+        if (structuredSubtype) {
+          return structuredSubtype;
+        }
+
         const subtype = error && typeof error.inboundPrekeyRecoverySubtype === "string" ? error.inboundPrekeyRecoverySubtype.trim() : "";
         if (subtype) {
           return subtype;
@@ -4040,10 +4058,18 @@
 
           if (subtype) {
             error.inboundPrekeyRecoverySubtype = subtype;
+            error.inboundPrekeyRecovery = {
+              ...(error.inboundPrekeyRecovery && typeof error.inboundPrekeyRecovery === "object" ? error.inboundPrekeyRecovery : {}),
+              subtype,
+            };
           }
 
           if (localBucketFailed) {
             error.inboundPrekeyLocalBucketFailed = localBucketFailed;
+            error.inboundPrekeyRecovery = {
+              ...(error.inboundPrekeyRecovery && typeof error.inboundPrekeyRecovery === "object" ? error.inboundPrekeyRecovery : {}),
+              localBucketFailed,
+            };
           }
 
           if (typeof options.recoverableReason === "string" && options.recoverableReason.trim()) {
@@ -4052,10 +4078,18 @@
 
           if (Number.isSafeInteger(options.signedPrekeyKeyId)) {
             error.inboundPrekeySignedPrekeyKeyId = options.signedPrekeyKeyId;
+            error.inboundPrekeyRecovery = {
+              ...(error.inboundPrekeyRecovery && typeof error.inboundPrekeyRecovery === "object" ? error.inboundPrekeyRecovery : {}),
+              signedPrekeyKeyId: options.signedPrekeyKeyId,
+            };
           }
 
           if (Number.isSafeInteger(options.oneTimePrekeyKeyId)) {
             error.inboundPrekeyOneTimePrekeyKeyId = options.oneTimePrekeyKeyId;
+            error.inboundPrekeyRecovery = {
+              ...(error.inboundPrekeyRecovery && typeof error.inboundPrekeyRecovery === "object" ? error.inboundPrekeyRecovery : {}),
+              oneTimePrekeyKeyId: options.oneTimePrekeyKeyId,
+            };
           }
         }
 
@@ -7019,6 +7053,30 @@
               Number.isSafeInteger(dropCounters?.quarantine_recovery_unresolved)
                 ? Math.max(0, dropCounters.quarantine_recovery_unresolved)
                 : 0,
+            missing_signed_prekey_record:
+              Number.isSafeInteger(dropCounters?.missing_signed_prekey_record)
+                ? Math.max(0, dropCounters.missing_signed_prekey_record)
+                : Number.isSafeInteger(dropCounters?.quarantine_missing_signed_prekey_record)
+                  ? Math.max(0, dropCounters.quarantine_missing_signed_prekey_record)
+                  : 0,
+            missing_signed_prekey_private:
+              Number.isSafeInteger(dropCounters?.missing_signed_prekey_private)
+                ? Math.max(0, dropCounters.missing_signed_prekey_private)
+                : Number.isSafeInteger(dropCounters?.quarantine_missing_signed_prekey_private)
+                  ? Math.max(0, dropCounters.quarantine_missing_signed_prekey_private)
+                  : 0,
+            missing_otpk_private:
+              Number.isSafeInteger(dropCounters?.missing_otpk_private)
+                ? Math.max(0, dropCounters.missing_otpk_private)
+                : Number.isSafeInteger(dropCounters?.quarantine_missing_otpk_private)
+                  ? Math.max(0, dropCounters.quarantine_missing_otpk_private)
+                  : 0,
+            retired_otpk:
+              Number.isSafeInteger(dropCounters?.retired_otpk)
+                ? Math.max(0, dropCounters.retired_otpk)
+                : Number.isSafeInteger(dropCounters?.quarantine_retired_otpk)
+                  ? Math.max(0, dropCounters.quarantine_retired_otpk)
+                  : 0,
             quarantineEvents: Number.isSafeInteger(dropCounters?.quarantineEvents)
               ? Math.max(0, dropCounters.quarantineEvents)
               : Number.isSafeInteger(dropCounters?.quarantine)
@@ -7328,6 +7386,9 @@
           if (!recordResult.isDuplicateRecent) {
             dropCounters.quarantine = Number(dropCounters.quarantine || 0) + 1;
             dropCounters[reason] = Number(dropCounters[reason] || 0) + 1;
+            if (INBOUND_PREKEY_TRACKED_MISSING_PREKEY_SUBTYPES.includes(quarantineReasonSubtype)) {
+              dropCounters[quarantineReasonSubtype] = Number(dropCounters[quarantineReasonSubtype] || 0) + 1;
+            }
           }
           return {
             incremented: true,
@@ -7375,6 +7436,30 @@
             Number.isSafeInteger(dropCounters?.quarantine_recovery_unresolved)
               ? Math.max(0, dropCounters.quarantine_recovery_unresolved)
               : 0,
+          missing_signed_prekey_record:
+            Number.isSafeInteger(dropCounters?.missing_signed_prekey_record)
+              ? Math.max(0, dropCounters.missing_signed_prekey_record)
+              : Number.isSafeInteger(dropCounters?.quarantine_missing_signed_prekey_record)
+                ? Math.max(0, dropCounters.quarantine_missing_signed_prekey_record)
+                : 0,
+          missing_signed_prekey_private:
+            Number.isSafeInteger(dropCounters?.missing_signed_prekey_private)
+              ? Math.max(0, dropCounters.missing_signed_prekey_private)
+              : Number.isSafeInteger(dropCounters?.quarantine_missing_signed_prekey_private)
+                ? Math.max(0, dropCounters.quarantine_missing_signed_prekey_private)
+                : 0,
+          missing_otpk_private:
+            Number.isSafeInteger(dropCounters?.missing_otpk_private)
+              ? Math.max(0, dropCounters.missing_otpk_private)
+              : Number.isSafeInteger(dropCounters?.quarantine_missing_otpk_private)
+                ? Math.max(0, dropCounters.quarantine_missing_otpk_private)
+                : 0,
+          retired_otpk:
+            Number.isSafeInteger(dropCounters?.retired_otpk)
+              ? Math.max(0, dropCounters.retired_otpk)
+              : Number.isSafeInteger(dropCounters?.quarantine_retired_otpk)
+                ? Math.max(0, dropCounters.quarantine_retired_otpk)
+                : 0,
           quarantineEvents: Number.isSafeInteger(dropCounters?.quarantineEvents)
             ? Math.max(0, dropCounters.quarantineEvents)
             : Number.isSafeInteger(dropCounters?.quarantine)
@@ -7389,11 +7474,17 @@
           return "";
         }
 
+        const dominantQuarantineSubtype = INBOUND_PREKEY_TRACKED_MISSING_PREKEY_SUBTYPES.reduce(
+          (best, subtype) => {
+            const count = counters[subtype];
+            if (!best || count > best.count) {
+              return { subtype, count };
+            }
+            return best;
+          },
+          null
+        );
         const quarantineSubreasons = [
-          "quarantine_missing_signed_prekey_record",
-          "quarantine_missing_signed_prekey_private",
-          "quarantine_missing_otpk_private",
-          "quarantine_retired_otpk",
           "quarantine_missing_prekey_material",
           "quarantine_legacy_strict_schema",
           "quarantine_recovery_unresolved",
@@ -7408,9 +7499,13 @@
           },
           null
         );
-        const quarantineReasonStatus = dominantQuarantineReason && dominantQuarantineReason.count > 0
-          ? ` quarantine_top=${dominantQuarantineReason.reason}:${dominantQuarantineReason.count}`
-          : "";
+        const quarantineTop =
+          dominantQuarantineSubtype && dominantQuarantineSubtype.count > 0
+            ? `${dominantQuarantineSubtype.subtype}:${dominantQuarantineSubtype.count}`
+            : dominantQuarantineReason && dominantQuarantineReason.count > 0
+              ? `${dominantQuarantineReason.reason}:${dominantQuarantineReason.count}`
+              : "";
+        const quarantineReasonStatus = quarantineTop ? ` quarantine_top=${quarantineTop}` : "";
         const quarantineSubtypeStatus =
           lastRecoveryFailure && typeof lastRecoveryFailure.subtype === "string" && lastRecoveryFailure.subtype
             ? ` quarantine_subtype=${lastRecoveryFailure.subtype}`
@@ -7918,6 +8013,7 @@
                 if (!repairedEnvelopeRetryIds.has(envelopeId)) {
                   const quarantineIncrement = incrementInboundDropCounter(inboundDropCounters, recoveryCounterReason, {
                     envelopeId,
+                    quarantineReasonSubtype: inboundDropLastRecoveryFailure?.subtype || recoveryCounterReason,
                     quarantineBookkeeping: inboundQuarantineBookkeeping,
                   });
                   if (quarantineIncrement.updatedQuarantineBookkeeping) {

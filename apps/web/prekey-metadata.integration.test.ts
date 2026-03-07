@@ -729,14 +729,15 @@ test("receiver quarantines missing prekey material once, then self-heals and dec
     });
 
   await receiverPage.click('button:has-text("Sync inbound")');
-  await receiverPage.waitForSelector('.status-badge.warning:has-text("quarantine_top=quarantine_missing_prekey_material")', { timeout: 20_000 });
+  await receiverPage.waitForSelector('.status-badge.warning:has-text("quarantine_top=missing_signed_prekey_private")', { timeout: 20_000 });
 
   const initialDropStatus = await readInboundDropStatus();
-  assert.match(initialDropStatus, /quarantine_top=quarantine_missing_prekey_material/);
-  assert.match(initialDropStatus, /quarantine_missing_prekey_material=1/);
+  assert.match(initialDropStatus, /quarantine_top=missing_signed_prekey_private/);
+  assert.match(initialDropStatus, /quarantine_subtype=missing_signed_prekey_private/);
   const initialDropCounters = await readInboundDropCounters();
   assert.ok(initialDropCounters, "expected inbound drop diagnostics after first quarantine");
-  assert.equal(initialDropCounters.quarantine_missing_prekey_material, 1);
+  assert.equal(initialDropCounters.quarantine_missing_signed_prekey_private, 1);
+  assert.equal(initialDropCounters.missing_signed_prekey_private, 1);
 
   await receiverPage.evaluate(() => {
     const replacement = (window as unknown as { __prekeyRepairOriginal?: unknown }).__prekeyRepairOriginal;
@@ -764,10 +765,11 @@ test("receiver quarantines missing prekey material once, then self-heals and dec
   assert.ok(secondDropCounters, "expected inbound drop diagnostics after successful self-heal");
   const secondQuarantineCount = Number(secondDropCounters.quarantine || 0);
 
-  assert.equal(secondDropCounters.quarantine_missing_prekey_material, 1);
+  assert.equal(secondDropCounters.quarantine_missing_signed_prekey_private, 1);
+  assert.equal(secondDropCounters.missing_signed_prekey_private, 1);
   assert.equal(secondQuarantineCount, firstQuarantineCount);
   const stabilizedDropStatus = await readInboundDropStatus();
-  assert.match(stabilizedDropStatus, /quarantine_missing_prekey_material=1/);
+  assert.match(stabilizedDropStatus, /quarantine_top=missing_signed_prekey_private/);
 
   const stabilizedPeerMessageCount = await receiverPage.locator('.message-item:not(.me)').count();
   assert.equal(stabilizedPeerMessageCount, 1);
