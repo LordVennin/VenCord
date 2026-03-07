@@ -190,6 +190,34 @@ test("recipient sees first inbound conversation in sidebar without manual start 
   assert.equal(typeof outboundBody.envelope?.prekeyBootstrap?.senderEphemeralPublicKey, "string");
   assert.equal(typeof outboundBody.envelope?.prekeyBootstrap?.signedPrekeyKeyId, "number");
 
+  const secondSenderOutboundRequestPromise = senderPage.waitForRequest((request) => {
+    if (request.method() !== "POST") return false;
+    if (!/\/conversations\/[^/]+\/messages/.test(new URL(request.url()).pathname)) return false;
+    const payload = request.postDataJSON() as { envelope?: { metadata?: { prekeySession?: boolean } } };
+    return payload?.envelope?.metadata?.prekeySession !== true;
+  });
+  await senderPage.fill('textarea[placeholder="Write encrypted message"]', "post-bootstrap sender follow-up");
+  await senderPage.click('button:has-text("Queue encrypted")');
+  const secondSenderOutboundBody = (await secondSenderOutboundRequestPromise).postDataJSON() as {
+    envelope?: {
+      keySessionRef?: string;
+      metadata?: {
+        prekeySession?: boolean;
+        prekeyMetadataVersion?: number;
+        prekey?: unknown;
+      };
+      prekeyBootstrap?: unknown;
+    };
+  };
+
+  assert.equal(secondSenderOutboundBody.envelope?.metadata?.prekeySession, undefined);
+  assert.equal(secondSenderOutboundBody.envelope?.metadata?.prekeyMetadataVersion, undefined);
+  assert.equal(secondSenderOutboundBody.envelope?.metadata?.prekey, undefined);
+  assert.equal(secondSenderOutboundBody.envelope?.prekeyBootstrap, undefined);
+  assert.equal(typeof secondSenderOutboundBody.envelope?.keySessionRef, "string");
+  assert.equal(secondSenderOutboundBody.envelope?.keySessionRef?.includes(":spk:"), false);
+  assert.equal(secondSenderOutboundBody.envelope?.keySessionRef?.includes(":otpk:"), false);
+
   assert.equal(outboundBody.envelope?.metadata?.prekey?.establishedSession?.metadataVersion, 1);
   assert.equal(outboundBody.envelope?.metadata?.prekey?.establishedSession?.algorithm, "x25519");
   assert.equal(

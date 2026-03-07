@@ -1248,6 +1248,28 @@
         };
       }
 
+      function clearPrekeyBootstrapSessionState(session) {
+        if (!session || typeof session !== "object") {
+          return session;
+        }
+
+        const nextSession = { ...session };
+        delete nextSession.prekeyRecord;
+        delete nextSession.prekeyBranchOutcome;
+        delete nextSession.prekeyFallbackReason;
+        delete nextSession.prekeyUnavailableReason;
+        delete nextSession.prekeyUnavailableReasonDetail;
+        return nextSession;
+      }
+
+      function stripPrekeyBootstrapSessionRefSuffix(keySessionRef) {
+        if (typeof keySessionRef !== "string" || !keySessionRef) {
+          return "";
+        }
+
+        return keySessionRef.replace(/:spk:\d+(?::otpk:\d+)?$/u, "");
+      }
+
       function buildPrekeySessionRefSuffix(prekeyRecord) {
         if (!prekeyRecord || typeof prekeyRecord !== "object") {
           return "";
@@ -1441,7 +1463,6 @@
           return { delivered: 0, failed: 0, pending: 0, session: workingSession };
         }
 
-        const { prekeyRecord, deterministicOtpkSuffix } = assertPrekeyQueueFlushMetadata(workingSession);
         let delivered = 0;
         let failed = 0;
         let pending = 0;
@@ -1500,16 +1521,21 @@
           attemptsThisFlush += 1;
 
           try {
+            const { prekeyRecord, deterministicOtpkSuffix } = assertPrekeyQueueFlushMetadata(workingSession);
             const queuedPrekeyBootstrap =
               normalizeQueuedPrekeyBootstrapMetadata(normalized.prekeyBootstrap) ||
               normalizeQueuedPrekeyBootstrapMetadata(buildQueuedPrekeyBootstrapMetadata(workingSession));
             const deterministicKeySessionRefBase =
               typeof normalized.keySessionRef === "string" && normalized.keySessionRef
-                ? normalized.keySessionRef
+                ? queuedPrekeyBootstrap
+                  ? normalized.keySessionRef
+                  : stripPrekeyBootstrapSessionRefSuffix(normalized.keySessionRef)
                 : deterministicOtpkSuffix
                   ? `${workingSession.handshakeId}:epoch:${Number(workingSession?.ratchet?.keyEpoch || 0)}${buildPrekeySessionRefSuffix(prekeyRecord)}`
                   : "";
-            const deterministicKeySessionRef = appendPrekeyOtpkSessionRefSuffix(deterministicKeySessionRefBase, prekeyRecord);
+            const deterministicKeySessionRef = queuedPrekeyBootstrap
+              ? appendPrekeyOtpkSessionRefSuffix(deterministicKeySessionRefBase, prekeyRecord)
+              : deterministicKeySessionRefBase;
             const encrypted = await encryptConversationMessage(workingSession, normalized.plaintext, localDeviceId, conversationId, {
               messageId: normalized.messageId,
               keySessionRef: deterministicKeySessionRef,
@@ -1552,8 +1578,25 @@
               nextRetryAt: "",
               lastError: "",
               deliveredAt: attemptIso,
-              prekeyBootstrap: queuedPrekeyBootstrap,
+              prekeyBootstrap: queuedPrekeyBootstrap || null,
             };
+
+            if (queuedPrekeyBootstrap) {
+              workingSession = clearPrekeyBootstrapSessionState(workingSession);
+
+              for (let tail = index + 1; tail < nextQueue.length; tail += 1) {
+                const tailEntry = nextQueue[tail];
+                if (!tailEntry || tailEntry.state === "delivered" || tailEntry.state === "failed") {
+                  continue;
+                }
+
+                nextQueue[tail] = {
+                  ...tailEntry,
+                  keySessionRef: stripPrekeyBootstrapSessionRefSuffix(tailEntry.keySessionRef),
+                  prekeyBootstrap: null,
+                };
+              }
+            }
 
             nextQueue[index] = deliveredEntry;
             onEnvelopeSent?.({
@@ -4169,8 +4212,7 @@
 
         const prekeyRecord = readStoredPrekeyRecord(session);
         const queuedPrekeyBootstrap = normalizeQueuedPrekeyBootstrapMetadata(options.prekeyBootstrap);
-        const sessionPrekeyBootstrap = normalizeQueuedPrekeyBootstrapMetadata(buildQueuedPrekeyBootstrapMetadata(session));
-        const prekeyBootstrap = queuedPrekeyBootstrap || sessionPrekeyBootstrap;
+        const prekeyBootstrap = queuedPrekeyBootstrap;
         const baseKeySessionRef =
           typeof options.keySessionRef === "string" && options.keySessionRef
             ? options.keySessionRef
