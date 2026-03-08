@@ -6455,6 +6455,7 @@
           const messageId = typeof options.messageId === "string" ? options.messageId : "";
           const onStatus = typeof options.onStatus === "function" ? options.onStatus : null;
           const waitForHandshakeResponse = Boolean(options.waitForHandshakeResponse);
+          const forceDisablePrekeyBootstrap = Boolean(options.forceDisablePrekeyBootstrap);
           let session = await readStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId);
 
           if (session?.stage === "established" && session?.keys?.sendKey && session?.keys?.receiveKey) {
@@ -6485,7 +6486,14 @@
               prekeyBranchOutcome
             );
 
-          if (PREKEY_SESSION_FEATURE_FLAG && hasPrekeyContext) {
+          if (PREKEY_SESSION_FEATURE_FLAG && forceDisablePrekeyBootstrap) {
+            prekeyBranchOutcome = PREKEY_BRANCH_OUTCOME_DISABLED;
+            prekeyFallbackReason = "Prekey bootstrap bypassed: sender bootstrap-stuck guard forced handshake reset.";
+            logPrekeyStateTransition("prekey_bypassed_sender_bootstrap_stuck", {
+              ...prekeyTransitionContext(),
+              fallbackReason: prekeyFallbackReason,
+            });
+          } else if (PREKEY_SESSION_FEATURE_FLAG && hasPrekeyContext) {
             attemptedPrekeyBootstrap = true;
             prekeyBranchOutcome = PREKEY_BRANCH_OUTCOME_UNAVAILABLE;
             onStatus?.(`Encrypted (prekey bootstrap): attempting ${CANONICAL_PREKEY_ALGORITHM} bootstrap for selected recipient device...`);
@@ -6703,12 +6711,127 @@
           return queue.some((entry) => isRecoverableSessionErrorMessage(typeof entry?.lastError === "string" ? entry.lastError : ""));
         }
 
+        function extractOutboundPrekeyBootstrapSuffix(keySessionRef) {
+          const normalized = typeof keySessionRef === "string" ? keySessionRef.trim() : "";
+          const match = normalized.match(/(:spk:\d+(?::otpk:\d+)?)$/u);
+          return match ? match[1] : "";
+        }
+
+        function getOutboundBootstrapStuckDetails(session) {
+          if (!session || session.stage !== "established") {
+            return {
+              isBootstrapStuck: false,
+              consecutiveCount: 0,
+              keySessionRefSuffix: "",
+            };
+          }
+
+          const queue = normalizeOutboundQueue(session).filter((entry) => entry?.state !== "delivered");
+          let consecutiveCount = 0;
+          let keySessionRefSuffix = "";
+
+          for (let index = queue.length - 1; index >= 0; index -= 1) {
+            const entry = queue[index];
+            const keySessionRef = typeof entry?.keySessionRef === "string" ? entry.keySessionRef.trim() : "";
+
+            if (!keySessionRef || !keySessionRef.startsWith("prekey:")) {
+              break;
+            }
+
+            const suffix = extractOutboundPrekeyBootstrapSuffix(keySessionRef);
+
+            if (!suffix) {
+              break;
+            }
+
+            if (!keySessionRefSuffix) {
+              keySessionRefSuffix = suffix;
+              consecutiveCount = 1;
+              continue;
+            }
+
+            if (suffix !== keySessionRefSuffix) {
+              break;
+            }
+
+            consecutiveCount += 1;
+          }
+
+          return {
+            isBootstrapStuck: consecutiveCount >= 2,
+            consecutiveCount,
+            keySessionRefSuffix,
+          };
+        }
+
         async function flushQueueWithSessionRecovery(localDeviceId, remoteDeviceId, remotePublicJwk, installationId, options) {
           const recipientUsername = typeof options?.recipientUsername === "string" ? options.recipientUsername.trim().toLowerCase() : "";
           const messageId = typeof options?.messageId === "string" ? options.messageId : "";
           const onStatus = typeof options?.onStatus === "function" ? options.onStatus : null;
           const onEnvelopeSent = typeof options?.onEnvelopeSent === "function" ? options.onEnvelopeSent : null;
           const initialSession = options?.session;
+
+          const bootstrapStuck = getOutboundBootstrapStuckDetails(initialSession);
+
+          if (bootstrapStuck.isBootstrapStuck) {
+            onStatus?.(
+              `Detected bootstrap-stuck prekey session refs (${bootstrapStuck.keySessionRefSuffix || "unknown-suffix"}) across ${bootstrapStuck.consecutiveCount} consecutive queued message(s); resetting session and forcing handshake fallback.`
+            );
+            await saveStoredHandshakeSession(conversationId, localDeviceId, remoteDeviceId, {
+              ...(initialSession || {}),
+              stage: "stale",
+              handshakeId: "",
+              bootstrapStuck: true,
+              bootstrapStuckReason: "sender_prekey_ref_stuck",
+              bootstrapStuckConsecutiveCount: bootstrapStuck.consecutiveCount,
+              bootstrapStuckKeySessionRefSuffix: bootstrapStuck.keySessionRefSuffix,
+              ratchet: {
+                sendCounter: 0,
+                receiveCounter: 0,
+                keyEpoch: 0,
+                skippedMessageKeys: {},
+              },
+              outboundQueue: normalizeOutboundQueue(initialSession),
+            });
+
+            const ensuredAfterReset = await ensureEstablishedSession(localDeviceId, remoteDeviceId, remotePublicJwk, installationId, {
+              recipientUsername,
+              messageId,
+              onStatus,
+              waitForHandshakeResponse: false,
+              forceDisablePrekeyBootstrap: true,
+            });
+
+            if (!ensuredAfterReset?.session || ensuredAfterReset.session.stage !== "established") {
+              return {
+                delivered: 0,
+                failed: 0,
+                pending: normalizeOutboundQueue(ensuredAfterReset?.session).length,
+                session: ensuredAfterReset?.session || initialSession,
+                recovered: false,
+                bootstrapStuckRecoveryPending: true,
+              };
+            }
+
+            const retried = await flushQueuedOutboundMessages(
+              conversationId,
+              localDeviceId,
+              remoteDeviceId,
+              installationId,
+              ensuredAfterReset.session,
+              {
+                onEnvelopeSent,
+                selectedRecipientDeviceId: options?.selectedRecipientDeviceId,
+              }
+            );
+
+            return {
+              ...retried,
+              recovered: true,
+              bootstrapStuckRecovery: true,
+            };
+          }
+
           const first = await flushQueuedOutboundMessages(conversationId, localDeviceId, remoteDeviceId, installationId, initialSession, {
             onEnvelopeSent,
             selectedRecipientDeviceId: options?.selectedRecipientDeviceId,
