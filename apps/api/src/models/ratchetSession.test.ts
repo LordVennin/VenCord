@@ -99,7 +99,7 @@ test("persists ratchet session state per device pair and records delivery orderi
     true,
   );
 
-  repository.storeEncryptedEnvelope({
+  const insertedEnvelope = repository.storeEncryptedEnvelope({
     conversationId: "c1",
     messageId: "m2",
     senderDeviceId: "d1",
@@ -116,6 +116,27 @@ test("persists ratchet session state per device pair and records delivery orderi
     aadJson: '{"conversationId":"c1"}',
     ratchetJson: '{"messageCounter":2}',
   });
+  assert.equal(insertedEnvelope.storeStatus, "inserted/new");
+
+  const duplicateEnvelope = repository.storeEncryptedEnvelope({
+    conversationId: "c1",
+    messageId: "m2",
+    senderDeviceId: "d1",
+    receiverDeviceId: "d2",
+    keySessionRef: "session-1:epoch:0",
+    keyEpoch: 0,
+    messageCounter: 2,
+    receiveCounterHint: 1,
+    envelopeVersion: "v1",
+    algorithmVersion: "aead-aes-256-gcm-v1",
+    nonce: "bm9uY2U=",
+    ciphertext: "Y2lwaGVydGV4dA==",
+    authTag: "YXV0aA==",
+    aadJson: '{"conversationId":"c1"}',
+    ratchetJson: '{"messageCounter":2}',
+  });
+  assert.equal(duplicateEnvelope.storeStatus, "duplicate/idempotent");
+  assert.equal(duplicateEnvelope.record.id, insertedEnvelope.record.id);
 
   repository.storeEncryptedEnvelope({
     conversationId: "c1",

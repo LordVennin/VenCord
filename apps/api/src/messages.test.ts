@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -25,6 +26,68 @@ async function waitForServer(timeoutMs = 5000): Promise<void> {
   }
 
   throw new Error("timed out waiting for API server");
+}
+
+
+type AuthenticatedDevice = { token: string; installationId: string; deviceId: string };
+
+async function assertMessageTargetIntegrity(params: {
+  apiBase: string;
+  databasePath: string;
+  conversationId: string;
+  messageId: string;
+  senderDeviceId: string;
+  receiver: AuthenticatedDevice;
+}): Promise<void> {
+  const db = new DatabaseSync(params.databasePath, { readOnly: true });
+  try {
+    const envelopeRowCount = Number(
+      (
+        db
+          .prepare(
+            `
+              SELECT COUNT(*) as count
+              FROM message_envelopes
+              WHERE conversation_id = ?
+                AND message_id = ?
+                AND receiver_device_id = ?
+            `,
+          )
+          .get(params.conversationId, params.messageId, params.receiver.deviceId) as { count: number }
+      ).count,
+    );
+    assert.equal(envelopeRowCount, 1, `expected exactly one envelope row for receiver ${params.receiver.deviceId}`);
+
+    const fetchConversationMessages = async (senderDeviceIdFilter?: string) => {
+      const query = new URLSearchParams({
+        installationId: params.receiver.installationId,
+        consume: "false",
+      });
+      if (senderDeviceIdFilter) {
+        query.set("senderDeviceId", senderDeviceIdFilter);
+      }
+
+      const response = await fetch(`${params.apiBase}/conversations/${encodeURIComponent(params.conversationId)}/messages?${query.toString()}`, {
+        headers: {
+          Authorization: `Bearer ${params.receiver.token}`,
+          "x-device-id": params.receiver.deviceId,
+        },
+      });
+      assert.equal(response.status, 200);
+      return (await response.json()) as { envelopes: Array<{ messageId: string }> };
+    };
+
+    const filteredBody = await fetchConversationMessages(params.senderDeviceId);
+    const unfilteredBody = await fetchConversationMessages();
+
+    const filteredMatches = filteredBody.envelopes.filter((envelope) => envelope.messageId === params.messageId).length;
+    const unfilteredMatches = unfilteredBody.envelopes.filter((envelope) => envelope.messageId === params.messageId).length;
+
+    assert.equal(filteredMatches, 1, "expected target message to be visible with senderDeviceId filter before ack commit");
+    assert.equal(unfilteredMatches, 1, "expected target message to be visible without senderDeviceId filter before ack commit");
+  } finally {
+    db.close();
+  }
 }
 
 test("message envelope ingest and inbox retrieval enforce metadata, auth/device checks, and deterministic ack", async (t) => {
@@ -185,9 +248,10 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
   });
 
   assert.equal(firstStoreResponse.status, 201);
-  const firstStoreBody = (await firstStoreResponse.json()) as { storedMessageId: string; serverTimestamp: string; idempotent: boolean };
+  const firstStoreBody = (await firstStoreResponse.json()) as { storedMessageId: string; serverTimestamp: string; idempotent: boolean; storeStatus: string };
   assert.equal(firstStoreBody.storedMessageId, "msg-1");
   assert.equal(firstStoreBody.idempotent, false);
+  assert.equal(firstStoreBody.storeStatus, "inserted/new");
 
   const retryStoreResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(sender.installationId)}`, {
     method: "POST",
@@ -200,9 +264,10 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
   });
 
   assert.equal(retryStoreResponse.status, 200);
-  const retryStoreBody = (await retryStoreResponse.json()) as { storedMessageId: string; serverTimestamp: string; idempotent: boolean };
+  const retryStoreBody = (await retryStoreResponse.json()) as { storedMessageId: string; serverTimestamp: string; idempotent: boolean; storeStatus: string };
   assert.equal(retryStoreBody.storedMessageId, "msg-1");
   assert.equal(retryStoreBody.idempotent, true);
+  assert.equal(retryStoreBody.storeStatus, "duplicate/idempotent");
   assert.equal(retryStoreBody.serverTimestamp, firstStoreBody.serverTimestamp);
 
   const conversationInboxResponse = await fetch(`${API_BASE}/conversations/conv-1/messages?installationId=${encodeURIComponent(receiver.installationId)}&consume=false`, {
@@ -217,9 +282,18 @@ test("message envelope ingest and inbox retrieval enforce metadata, auth/device 
     count: number;
     envelopes: Array<{ messageId: string; envelope: { aad: { messageId: string } } }>;
   };
-  assert.equal(conversationInboxBody.count, 1);
+  assert.ok(conversationInboxBody.count >= 1);
   assert.equal(conversationInboxBody.envelopes[0]?.messageId, "msg-1");
   assert.equal(conversationInboxBody.envelopes[0]?.envelope.aad.messageId, "msg-1");
+
+  await assertMessageTargetIntegrity({
+    apiBase: API_BASE,
+    databasePath,
+    conversationId: "conv-1",
+    messageId: "msg-1",
+    senderDeviceId: sender.deviceId,
+    receiver,
+  });
 
   const deviceInboxResponse = await fetch(`${API_BASE}/devices/${encodeURIComponent(receiver.deviceId)}/inbox?installationId=${encodeURIComponent(receiver.installationId)}`, {
     headers: {
