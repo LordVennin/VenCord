@@ -431,8 +431,8 @@ export class RatchetSessionRepository {
       WHERE receiver_device_id = ?
         AND sender_device_id = ?
         AND conversation_id = ?
-        AND (datetime(created_at) > datetime(?) OR (created_at = ? AND id > ?))
-      ORDER BY datetime(created_at) ASC, id ASC
+        AND (created_at > ? OR (created_at = ? AND id > ?))
+      ORDER BY created_at ASC, id ASC
       `,
       )
       .all(
@@ -478,7 +478,7 @@ export class RatchetSessionRepository {
 
     clauses.push(`(
       c.last_envelope_created_at IS NULL
-      OR datetime(e.created_at) > datetime(c.last_envelope_created_at)
+      OR e.created_at > c.last_envelope_created_at
       OR (e.created_at = c.last_envelope_created_at AND e.id > c.last_envelope_id)
     )`);
 
@@ -509,7 +509,7 @@ export class RatchetSessionRepository {
         AND c.sender_device_id = e.sender_device_id
         AND c.conversation_id = e.conversation_id
       WHERE ${clauses.join(" AND ")}
-      ORDER BY datetime(e.created_at) ASC, e.id ASC
+      ORDER BY e.created_at ASC, e.id ASC
       `,
       )
       .all(...values) as MessageEnvelopeRecord[];
