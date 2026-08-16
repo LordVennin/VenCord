@@ -9,11 +9,13 @@ type HistoryEntry = {
   failed?: boolean;
 };
 
-// SSE is the primary delivery signal; the poll is a safety net that speeds
-// up whenever the stream is down (flaky tunnels, proxies), so delivery
-// degrades to "slightly delayed" rather than "stuck".
-const POLL_TICK_MS = 10_000;
-const HEALTHY_POLL_EVERY_TICKS = 3;
+// SSE is the primary delivery signal. When the stream is down (flaky
+// tunnels, buffering proxies), the sync pump switches to long-polling: the
+// server holds each request until mail arrives, so delivery stays effectively
+// instant even without a working stream.
+const HEALTHY_SAFETY_POLL_MS = 30_000;
+const LONG_POLL_WAIT_MS = 20_000;
+const LONG_POLL_SPACING_MS = 500;
 const STREAM_RECONNECT_MIN_MS = 1000;
 const STREAM_RECONNECT_MAX_MS = 30_000;
 // Server heartbeats every 15s; three missed beats (or a connect attempt whose
@@ -29,7 +31,7 @@ let signal: SignalService | null = null;
 let myDevice: ApiDevice | null = null;
 let activePeer: ApiUser | null = null;
 let contacts: ApiUser[] = [];
-let pollTimer: number | null = null;
+let pumpAbort: AbortController | null = null;
 let polling = false;
 let lastSyncOk: boolean | null = null;
 let streamAbort: AbortController | null = null;
@@ -137,7 +139,7 @@ function maybeNotify(senderUsername: string, text: string): void {
 // Inbound sync
 // ---------------------------------------------------------------------------
 
-async function syncInbound(): Promise<void> {
+async function syncInbound(options: { waitMs?: number; signal?: AbortSignal } = {}): Promise<void> {
   if (!signal || !myDevice || polling) {
     return;
   }
@@ -146,7 +148,7 @@ async function syncInbound(): Promise<void> {
 
   try {
     const afterSeq = (await store?.getValue<number>("lastAckedSeq")) ?? 0;
-    const { messages } = await api.fetchMessages(myDevice.id, afterSeq);
+    const { messages } = await api.fetchMessages(myDevice.id, afterSeq, options);
 
     let maxSeq = afterSeq;
 
@@ -204,26 +206,59 @@ async function syncInbound(): Promise<void> {
   }
 }
 
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolvePromise) => {
+    const timer = window.setTimeout(done, ms);
+
+    function done(): void {
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolvePromise();
+    }
+
+    signal.addEventListener("abort", done);
+  });
+}
+
 function startSync(): void {
   stopSync();
-  let tick = 0;
-  pollTimer = window.setInterval(() => {
-    tick += 1;
-
-    if (!streamLive || tick % HEALTHY_POLL_EVERY_TICKS === 0) {
-      void syncInbound();
-    }
-  }, POLL_TICK_MS);
   startEventStream();
+  startSyncPump();
   void syncInbound();
 }
 
-function stopSync(): void {
-  if (pollTimer !== null) {
-    window.clearInterval(pollTimer);
-    pollTimer = null;
-  }
+// While the SSE stream is live it drives delivery and the pump is just a slow
+// safety net. While the stream is down, the pump long-polls: each request is
+// held server-side until mail arrives, so delivery stays near-instant even
+// when no proxy between us will pass a streaming response.
+function startSyncPump(): void {
+  const abort = new AbortController();
+  pumpAbort = abort;
 
+  void (async () => {
+    while (!abort.signal.aborted) {
+      if (streamLive) {
+        await abortableDelay(HEALTHY_SAFETY_POLL_MS, abort.signal);
+
+        if (!abort.signal.aborted && streamLive) {
+          await syncInbound();
+        }
+      } else {
+        try {
+          await syncInbound({ waitMs: LONG_POLL_WAIT_MS, signal: abort.signal });
+        } catch {
+          // Network errors already flip lastSyncOk inside syncInbound.
+        }
+
+        await abortableDelay(LONG_POLL_SPACING_MS, abort.signal);
+      }
+    }
+  })();
+}
+
+function stopSync(): void {
+  pumpAbort?.abort();
+  pumpAbort = null;
   streamAbort?.abort();
   streamAbort = null;
   streamLive = false;
@@ -398,7 +433,7 @@ function updateStatusline(): void {
   if (line) {
     line.replaceChildren(
       el("span", {}, myDevice ? `device ${myDevice.deviceName} · ` : ""),
-      streamLive ? el("span", { class: "ok" }, "live · ") : el("span", { class: "bad" }, "reconnecting · "),
+      streamLive ? el("span", { class: "ok" }, "live · ") : el("span", { class: "warn" }, "fallback delivery · "),
       lastSyncOk === null
         ? el("span", {}, "sync pending")
         : lastSyncOk

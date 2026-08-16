@@ -59,7 +59,7 @@ export class ApiClient {
     return this.token !== null;
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const response = await fetch(`/api${path}`, {
       method,
       headers: {
@@ -67,6 +67,7 @@ export class ApiClient {
         ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
     });
 
     const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
@@ -162,8 +163,20 @@ export class ApiClient {
     return response;
   }
 
-  fetchMessages(deviceId: string, afterSeq: number): Promise<{ messages: InboundWireMessage[] }> {
-    return this.request("GET", `/devices/${encodeURIComponent(deviceId)}/messages?afterSeq=${afterSeq}`);
+  // waitMs > 0 long-polls: the server holds the response until mail arrives
+  // or the wait elapses, so callers get instant delivery without a stream.
+  fetchMessages(
+    deviceId: string,
+    afterSeq: number,
+    options: { waitMs?: number; signal?: AbortSignal } = {}
+  ): Promise<{ messages: InboundWireMessage[] }> {
+    const wait = options.waitMs && options.waitMs > 0 ? `&waitMs=${options.waitMs}` : "";
+    return this.request(
+      "GET",
+      `/devices/${encodeURIComponent(deviceId)}/messages?afterSeq=${afterSeq}${wait}`,
+      undefined,
+      options.signal
+    );
   }
 
   ackMessages(deviceId: string, upToSeq: number): Promise<{ deleted: number }> {

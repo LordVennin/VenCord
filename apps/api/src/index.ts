@@ -36,6 +36,7 @@ const mailbox = new MailboxRepository(db);
 const eventBus = new DeviceEventBus();
 
 const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_LONG_POLL_WAIT_MS = 25_000;
 
 class HttpError extends Error {
   readonly status: number;
@@ -399,7 +400,7 @@ route("GET", "/devices/:deviceId/events", ({ req, res, params }) => {
   devices.touchLastSeen(device.id);
 });
 
-route("GET", "/devices/:deviceId/messages", ({ req, res, params, url }) => {
+route("GET", "/devices/:deviceId/messages", async ({ req, res, params, url }) => {
   const session = requireAuth(req, res);
 
   if (!session) {
@@ -409,13 +410,34 @@ route("GET", "/devices/:deviceId/messages", ({ req, res, params, url }) => {
   const device = requireOwnedDevice(session, params.deviceId);
   const afterSeq = Number(url.searchParams.get("afterSeq") ?? 0);
   const limit = clampFetchLimit(Number(url.searchParams.get("limit") ?? Number.NaN));
+  const waitMsRaw = Number(url.searchParams.get("waitMs") ?? 0);
+  const waitMs = Number.isSafeInteger(waitMsRaw) ? Math.min(Math.max(waitMsRaw, 0), MAX_LONG_POLL_WAIT_MS) : 0;
 
   if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
     throw new HttpError(400, "INVALID_CURSOR", "afterSeq must be a non-negative integer.");
   }
 
   devices.touchLastSeen(device.id);
-  sendJson(res, 200, { messages: mailbox.listAfter(device.id, afterSeq, limit) });
+
+  // Long-poll: hold the request until mail arrives (or timeout / disconnect),
+  // so clients whose SSE stream is blocked by a proxy still get instant
+  // delivery. The waiter is created before the first query so an enqueue
+  // racing this request can never slip through unnoticed.
+  const waiter = waitMs > 0 ? eventBus.createMailWaiter(device.id, waitMs, req) : null;
+  let messages = mailbox.listAfter(device.id, afterSeq, limit);
+
+  if (waiter && messages.length === 0) {
+    await waiter.promise;
+
+    if (res.writableEnded || req.destroyed) {
+      return;
+    }
+
+    messages = mailbox.listAfter(device.id, afterSeq, limit);
+  }
+
+  waiter?.cancel();
+  sendJson(res, 200, { messages });
 });
 
 route("DELETE", "/devices/:deviceId/messages", ({ req, res, params, url }) => {

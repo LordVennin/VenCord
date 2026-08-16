@@ -285,3 +285,7 @@ input:focus {
 .statusline .bad {
   color: var(--danger);
 }
+
+.statusline .warn {
+  color: #f0b232;
+}

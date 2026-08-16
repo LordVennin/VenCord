@@ -237,6 +237,35 @@ test("SSE stream pings the recipient when mail arrives", async () => {
   }
 });
 
+test("long-poll holds until mail arrives, then answers immediately", async () => {
+  const mia = await createActor("mia");
+  const noah = await createActor("noah");
+
+  // Quiet mailbox + short wait → empty response after roughly the wait time.
+  const quietStart = Date.now();
+  const quiet = await noah.api.request("GET", `/devices/${noah.deviceId}/messages?afterSeq=0&waitMs=1000`);
+  const quietElapsed = Date.now() - quietStart;
+  assert.deepEqual(quiet.messages, []);
+  assert.ok(quietElapsed >= 900, `should have held ~1s, held ${quietElapsed}ms`);
+
+  // Parked long-poll answered the moment mail lands, not at the timeout.
+  const parked = noah.api.request("GET", `/devices/${noah.deviceId}/messages?afterSeq=0&waitMs=20000`);
+  const sendStart = Date.now();
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
+  await deliver(mia, noah, "instant via long-poll");
+  const result = await parked;
+  const elapsed = Date.now() - sendStart;
+  assert.equal(result.messages.length, 1);
+  assert.ok(elapsed < 5000, `long-poll should answer promptly after delivery, took ${elapsed}ms`);
+
+  const plaintext = await noah.signal.decryptFrom(
+    result.messages[0].senderDeviceId,
+    result.messages[0].messageType,
+    result.messages[0].body
+  );
+  assert.equal(plaintext, "instant via long-poll");
+});
+
 test("safety numbers match on both sides after a session is established", async () => {
   const ivy = await createActor("ivy");
   const jack = await createActor("jack");
