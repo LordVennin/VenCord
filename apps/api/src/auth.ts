@@ -17,7 +17,7 @@ export type AuthenticatedSession = {
   expiresAt: number;
 };
 
-const DEFAULT_SESSION_TTL_SECONDS = 60 * 60;
+const DEFAULT_SESSION_TTL_SECONDS = 60 * 60 * 24;
 
 function getJwtSecret(): string {
   return process.env.JWT_SECRET ?? "dev-insecure-secret";

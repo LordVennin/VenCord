@@ -1,19 +1,15 @@
 {
   "name": "vencord-monorepo",
   "private": true,
+  "type": "module",
   "workspaces": [
     "apps/*"
   ],
   "scripts": {
-    "start:web": "node --experimental-strip-types apps/web/server.ts",
-    "start:api": "node --experimental-strip-types apps/api/src/index.ts",
-    "dev:all": "node -e \"const {spawn}=require('child_process'); const isWin=process.platform==='win32'; const cmd=isWin?'start-dev.bat':'./start-dev.sh'; const child=spawn(cmd,{stdio:'inherit',shell:true}); child.on('exit',code=>process.exit(code??0));\"",
-    "smoke:web:index-html": "node scripts/index-html-smoke-check.mjs",
-    "test:web:prekey-roundtrip-strict": "node scripts/prekey-roundtrip-strict-check.mjs",
-    "test:web:sidebar-discovery-regression": "node scripts/sidebar-discovery-regression-check.mjs",
-    "test:web:inbound-retired-otpk-replay-window": "node scripts/inbound-retired-otpk-replay-window-regression-check.mjs"
-  },
-  "devDependencies": {
-    "playwright": "^1.52.0"
+    "dev:api": "npm run start --workspace api",
+    "dev:web": "npm run dev --workspace web",
+    "test": "npm test --workspaces --if-present",
+    "test:e2e": "node --experimental-strip-types --test tests/e2e-roundtrip.test.ts",
+    "typecheck": "npm run typecheck --workspaces --if-present"
   }
 }

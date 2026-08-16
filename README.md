@@ -1,71 +1,83 @@
-# VenCord Monorepo
+# VenCord
 
-## Quick start (Windows/Linux)
+End-to-end encrypted messaging built on the **Signal protocol** (X3DH + Double Ratchet) via
+[`@privacyresearch/libsignal-protocol-typescript`](https://www.npmjs.com/package/@privacyresearch/libsignal-protocol-typescript).
+The server is a dumb, zero-knowledge mailbox: it stores public key bundles and undelivered
+ciphertext, and nothing else. All cryptography happens in the client.
 
-Run both API and Web dev services from the repository root.
+> This is a ground-up rebuild. The previous hand-rolled protocol implementation (static-key
+> "ratchet", custom session-ref matching, quarantine/recovery machinery) was removed in its
+> entirety — see the git history for the archaeology.
 
-### Windows (PowerShell or CMD)
+## Layout
 
-```powershell
-.\start-dev.bat
+```
+apps/api   Node HTTP API (no framework) + SQLite via node:sqlite
+  src/index.ts          routes: auth, devices, prekey bundles, mailbox
+  src/models/prekeys.ts bundle storage + atomic one-time-prekey claims
+  src/models/mailbox.ts per-device mailbox (monotonic seq, delete-on-ack)
+apps/web   Vite + TypeScript browser client (no framework)
+  src/signal/store.ts   libsignal StorageType over IndexedDB
+  src/signal/service.ts identity/prekey publishing, encrypt/decrypt
+  src/main.ts           UI + inbound poll loop
+tests/     full-stack E2E: real API + two real Signal clients
 ```
 
-### Linux/macOS (bash)
+## Run it
 
 ```bash
-chmod +x start-dev.sh && ./start-dev.sh
+npm install
+npm run dev:api    # API on http://127.0.0.1:3001
+npm run dev:web    # Web on http://127.0.0.1:3000 (proxies /api → API)
 ```
 
-### Optional npm alias
+Open http://127.0.0.1:3000 in two browser profiles (or one normal + one private window),
+register two users, and message them at each other.
 
-You can also run:
+Environment (all optional in dev):
+
+| Variable        | Default                      | Purpose                          |
+|-----------------|------------------------------|----------------------------------|
+| `API_PORT`      | `3001`                       | API listen port                  |
+| `API_HOST`      | `127.0.0.1`                  | API bind address                 |
+| `WEB_PORT`      | `3000`                       | Vite dev server port             |
+| `WEB_HOST`      | `127.0.0.1`                  | Vite bind address                |
+| `API_ORIGIN`    | `http://127.0.0.1:3001`      | Proxy target for `/api`          |
+| `JWT_SECRET`    | `dev-insecure-secret`        | Set a real one outside dev       |
+| `DATABASE_PATH` | `apps/api/data/api.sqlite`   | Resolved relative to the api app, not cwd |
+
+## Tests
 
 ```bash
-npm run dev:all
+npm test            # unit tests (auth, models)
+npm run test:e2e    # spawns the API, runs two real Signal clients through
+                    # register → publish keys → claim → encrypt → deliver → decrypt,
+                    # including one-time-prekey exhaustion
+npm run typecheck   # tsc across both workspaces
 ```
 
-## ZeroTier / remote host testing
+## How delivery works
 
-Both startup scripts expose editable host and port variables at the top:
+- **Keys.** Each device generates a Signal identity + signed prekey + a pool of one-time
+  prekeys client-side and publishes only the public halves (`PUT /devices/:id/keys`).
+  Claims (`GET /users/:u/devices/:d/prekey-bundle`) pop a one-time prekey atomically inside a
+  SQLite `BEGIN IMMEDIATE` transaction — a prekey can never be handed out twice, and an empty
+  pool degrades to a bundle without one (X3DH still works, with weaker forward secrecy for
+  the first message).
+- **Messages.** Senders encrypt per recipient device and post ciphertext to `/messages`.
+  Each recipient device polls `GET /devices/:id/messages?afterSeq=N` — `seq` is a strictly
+  monotonic integer, so the cursor cannot skip or duplicate — decrypts, then acks with
+  `DELETE …?upToSeq=N`, which deletes the ciphertext server-side. Plaintext history exists
+  only in the recipient's IndexedDB.
+- **Sessions.** Entirely libsignal's problem. There is no server-side session state, no
+  session-ref matching, no quarantine, no recovery machinery.
 
-- `WEB_HOST` / `WEB_PORT`
-- `API_HOST` / `API_PORT`
+## Current limitations (deliberate MVP cuts)
 
-For ZeroTier testing, set hosts to the interface you want to bind to (for example your ZeroTier-assigned IP) or keep `0.0.0.0` to bind all interfaces.
-
-Examples:
-
-- `WEB_HOST=10.147.20.5`
-- `API_HOST=10.147.20.5`
-
-Then start services and access them remotely via:
-
-- `http://<WEB_HOST>:<WEB_PORT>`
-- `http://<API_HOST>:<API_PORT>`
-
-### Cookie/security environment settings for remote testing
-
-The web server cookie is configurable so local localhost development keeps working without HTTPS, while remote/ZeroTier tests can opt into stricter behavior.
-
-- `COOKIE_SECURE=true` forces the session cookie to include `Secure` even if TLS is terminated upstream.
-- `COOKIE_SAME_SITE` sets `SameSite` (`Strict` default, or `Lax` / `None`).
-- `COOKIE_DOMAIN` optionally scopes the session cookie domain for shared hostnames/subdomains.
-- `COOKIE_PATH` overrides cookie path (`/` by default).
-- `SESSION_COOKIE_NAME` overrides the cookie name (`session_token` by default).
-- `ENABLE_PREKEY_SESSIONS=true` (required for embedded/API-served web mode) enables the prekey session runtime flag injected into the embedded web app (`window.__APP_RUNTIME_ENV__.enablePrekeySessions` / `PREKEY_SESSION_FEATURE_FLAG`). The startup scripts now default this to `true` and pass it to both API and web processes unless overridden.
-- `PREKEYS_ENABLED=true` enables API prekey endpoints (`/users/:username/prekey-bundle`, claim/upload paths). The startup scripts now default this to `true` and pass it to the API process unless overridden.
-- Standalone/static web mode also supports fallback runtime overrides so `PREKEY_SESSION_FEATURE_FLAG` is never left as an unreplaced build token: `?prekeyFeatureFlag=true|false` (or `?enablePrekeySessions=true|false`) and `window.__APP_RUNTIME_ENV_BOOTSTRAP__ = { enablePrekeySessions: true|false }`.
-- `WEB_HTTPS=true` (or `HTTPS=true`) can be set when the app is effectively running behind HTTPS so cookies are marked secure in forwarded/proxied setups.
-
-Example hardened ZeroTier/remote config:
-
-```bash
-COOKIE_SECURE=true
-COOKIE_SAME_SITE=Strict
-WEB_HTTPS=true
-```
-
-## Firewall and CORS reminders
-
-- Allow inbound firewall rules for the selected API/Web ports on the host machine.
-- If clients are on another machine, ensure API CORS policy includes the remote web origin.
+- Identity trust is TOFU (trust-on-first-use) with no safety-number verification UI yet.
+- No signed-prekey rotation schedule yet (one-time prekeys do replenish on login).
+- Sending to your *own* other devices (multi-device self-sync) is not implemented; each
+  device keeps its own history.
+- Polling, not websockets/SSE.
+- An undecryptable inbound message is recorded as a gap and skipped — by design; message
+  keys are single-use and there is nothing to "recover".

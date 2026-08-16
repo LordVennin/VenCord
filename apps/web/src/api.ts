@@ -1,0 +1,156 @@
+export type ApiUser = { id: string; username: string; displayName: string };
+
+export type ApiDevice = {
+  id: string;
+  deviceName: string;
+  createdAt: string;
+  lastSeenAt: string;
+  hasBundle?: boolean;
+  oneTimePreKeyCount?: number;
+};
+
+export type WireBundle = {
+  registrationId: number;
+  identityKey: string;
+  signedPreKey: { keyId: number; publicKey: string; signature: string };
+  preKey: { keyId: number; publicKey: string } | null;
+  remainingOneTimePreKeys: number;
+};
+
+export type InboundWireMessage = {
+  seq: number;
+  senderUserId: string;
+  senderUsername: string;
+  senderDeviceId: string;
+  messageType: number;
+  body: string;
+  createdAt: string;
+};
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const TOKEN_STORAGE_KEY = "vencord.session.token";
+const USER_STORAGE_KEY = "vencord.session.user";
+
+export class ApiClient {
+  private token: string | null = localStorage.getItem(TOKEN_STORAGE_KEY);
+
+  get currentUser(): ApiUser | null {
+    const raw = localStorage.getItem(USER_STORAGE_KEY);
+
+    try {
+      return raw ? (JSON.parse(raw) as ApiUser) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  get isAuthenticated(): boolean {
+    return this.token !== null;
+  }
+
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const response = await fetch(`/api${path}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+
+    const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+
+    if (!response.ok) {
+      throw new ApiError(
+        response.status,
+        typeof payload.code === "string" ? payload.code : "UNKNOWN",
+        typeof payload.message === "string" ? payload.message : `Request failed with status ${response.status}`
+      );
+    }
+
+    return payload as T;
+  }
+
+  async register(username: string, displayName: string, password: string): Promise<ApiUser> {
+    const result = await this.request<{ user: ApiUser }>("POST", "/auth/register", { username, displayName, password });
+    return result.user;
+  }
+
+  async login(username: string, password: string): Promise<ApiUser> {
+    const result = await this.request<{ token: string; user: ApiUser }>("POST", "/auth/login", { username, password });
+    this.token = result.token;
+    localStorage.setItem(TOKEN_STORAGE_KEY, result.token);
+    localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(result.user));
+    return result.user;
+  }
+
+  logout(): void {
+    this.token = null;
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    localStorage.removeItem(USER_STORAGE_KEY);
+  }
+
+  searchUsers(query: string): Promise<{ users: ApiUser[] }> {
+    return this.request("GET", `/users/search?q=${encodeURIComponent(query)}`);
+  }
+
+  registerDevice(deviceName: string, installationId: string): Promise<{ device: ApiDevice }> {
+    return this.request("POST", "/devices", { deviceName, installationId });
+  }
+
+  listMyDevices(): Promise<{ devices: ApiDevice[] }> {
+    return this.request("GET", "/devices/mine");
+  }
+
+  listUserDevices(username: string): Promise<{ user: ApiUser; devices: ApiDevice[] }> {
+    return this.request("GET", `/users/${encodeURIComponent(username)}/devices`);
+  }
+
+  uploadBundle(deviceId: string, bundle: unknown): Promise<{ ok: boolean; oneTimePreKeyCount: number }> {
+    return this.request("PUT", `/devices/${encodeURIComponent(deviceId)}/keys`, bundle);
+  }
+
+  topUpOneTimePreKeys(deviceId: string, oneTimePreKeys: Array<{ keyId: number; publicKey: string }>): Promise<{ ok: boolean }> {
+    return this.request("POST", `/devices/${encodeURIComponent(deviceId)}/keys/one-time`, { oneTimePreKeys });
+  }
+
+  claimPrekeyBundle(username: string, deviceId: string): Promise<{ deviceId: string; bundle: WireBundle }> {
+    return this.request(
+      "GET",
+      `/users/${encodeURIComponent(username)}/devices/${encodeURIComponent(deviceId)}/prekey-bundle`
+    );
+  }
+
+  sendMessages(
+    senderDeviceId: string,
+    messages: Array<{ recipientDeviceId: string; messageType: number; body: string }>
+  ): Promise<{ accepted: number }> {
+    return this.request("POST", "/messages", {
+      senderDeviceId,
+      messages: messages.map((message) => ({
+        recipientDeviceId: message.recipientDeviceId,
+        messageType: message.messageType,
+        body: message.body,
+      })),
+    });
+  }
+
+  fetchMessages(deviceId: string, afterSeq: number): Promise<{ messages: InboundWireMessage[] }> {
+    return this.request("GET", `/devices/${encodeURIComponent(deviceId)}/messages?afterSeq=${afterSeq}`);
+  }
+
+  ackMessages(deviceId: string, upToSeq: number): Promise<{ deleted: number }> {
+    return this.request("DELETE", `/devices/${encodeURIComponent(deviceId)}/messages?upToSeq=${upToSeq}`);
+  }
+}

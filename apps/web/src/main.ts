@@ -1,0 +1,432 @@
+import { ApiClient, ApiError, type ApiDevice, type ApiUser } from "./api.ts";
+import { SignalService } from "./signal/service.ts";
+import { IndexedDbBackend, SignalProtocolStore } from "./signal/store.ts";
+
+type HistoryEntry = {
+  direction: "in" | "out";
+  text: string;
+  at: string;
+  failed?: boolean;
+};
+
+const POLL_INTERVAL_MS = 3000;
+const INSTALLATION_ID_KEY = "vencord.installation.id";
+
+const api = new ApiClient();
+const app = document.getElementById("app") as HTMLDivElement;
+
+let store: SignalProtocolStore | null = null;
+let signal: SignalService | null = null;
+let myDevice: ApiDevice | null = null;
+let activePeer: ApiUser | null = null;
+let contacts: ApiUser[] = [];
+let pollTimer: number | null = null;
+let polling = false;
+let lastSyncOk: boolean | null = null;
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, string> = {},
+  ...children: Array<Node | string>
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key === "class") {
+      node.className = value;
+    } else {
+      node.setAttribute(key, value);
+    }
+  }
+
+  node.append(...children);
+  return node;
+}
+
+function getInstallationId(): string {
+  let id = localStorage.getItem(INSTALLATION_ID_KEY);
+
+  if (!id) {
+    id = crypto.randomUUID();
+    localStorage.setItem(INSTALLATION_ID_KEY, id);
+  }
+
+  return id;
+}
+
+// ---------------------------------------------------------------------------
+// Local conversation history (plaintext never leaves this device's IndexedDB;
+// the server deletes ciphertext on ack, so history lives only here).
+// ---------------------------------------------------------------------------
+
+async function loadHistory(username: string): Promise<HistoryEntry[]> {
+  return (await store?.getValue<HistoryEntry[]>(`history:${username}`)) ?? [];
+}
+
+async function appendHistory(username: string, entry: HistoryEntry): Promise<void> {
+  const history = await loadHistory(username);
+  history.push(entry);
+  await store?.setValue(`history:${username}`, history);
+  await rememberContact(username);
+}
+
+async function rememberContact(username: string): Promise<void> {
+  const known = (await store?.getValue<ApiUser[]>("contacts")) ?? [];
+
+  if (!known.some((user) => user.username === username)) {
+    const looked = contacts.find((user) => user.username === username);
+    known.push(looked ?? { id: username, username, displayName: username });
+    await store?.setValue("contacts", known);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Inbound sync
+// ---------------------------------------------------------------------------
+
+async function syncInbound(): Promise<void> {
+  if (!signal || !myDevice || polling) {
+    return;
+  }
+
+  polling = true;
+
+  try {
+    const afterSeq = (await store?.getValue<number>("lastAckedSeq")) ?? 0;
+    const { messages } = await api.fetchMessages(myDevice.id, afterSeq);
+
+    let maxSeq = afterSeq;
+
+    for (const message of messages) {
+      maxSeq = Math.max(maxSeq, message.seq);
+
+      try {
+        const plaintext = await signal.decryptFrom(message.senderDeviceId, message.messageType, message.body);
+        await appendHistory(message.senderUsername, { direction: "in", text: plaintext, at: message.createdAt });
+      } catch (error) {
+        // An undecryptable message is unrecoverable by design (its message key
+        // is gone once the chain advances) — record the gap and move on rather
+        // than poisoning the whole queue.
+        console.error(`Failed to decrypt message seq=${message.seq} from ${message.senderUsername}:`, error);
+        await appendHistory(message.senderUsername, {
+          direction: "in",
+          text: "[message could not be decrypted]",
+          at: message.createdAt,
+          failed: true,
+        });
+      }
+    }
+
+    if (maxSeq > afterSeq) {
+      await api.ackMessages(myDevice.id, maxSeq);
+      await store?.setValue("lastAckedSeq", maxSeq);
+      await renderMain();
+    }
+
+    if (lastSyncOk !== true) {
+      lastSyncOk = true;
+      updateStatusline();
+    }
+  } catch (error) {
+    lastSyncOk = false;
+    updateStatusline();
+
+    if (error instanceof ApiError && error.status === 401) {
+      stopPolling();
+      api.logout();
+      renderAuth("Session expired — please sign in again.");
+    }
+  } finally {
+    polling = false;
+  }
+}
+
+function startPolling(): void {
+  stopPolling();
+  pollTimer = window.setInterval(() => {
+    void syncInbound();
+  }, POLL_INTERVAL_MS);
+  void syncInbound();
+}
+
+function stopPolling(): void {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sending
+// ---------------------------------------------------------------------------
+
+async function sendToActivePeer(text: string): Promise<void> {
+  if (!signal || !myDevice || !activePeer) {
+    return;
+  }
+
+  const { devices } = await api.listUserDevices(activePeer.username);
+  const targets = devices.filter((device) => device.hasBundle);
+
+  if (targets.length === 0) {
+    throw new Error(`${activePeer.username} has no devices with published keys yet.`);
+  }
+
+  const encrypted = [];
+
+  for (const target of targets) {
+    encrypted.push(await signal.encryptTo(activePeer.username, target.id, text));
+  }
+
+  await api.sendMessages(myDevice.id, encrypted);
+  await appendHistory(activePeer.username, { direction: "out", text, at: new Date().toISOString() });
+}
+
+// ---------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------
+
+function renderAuth(initialError = ""): void {
+  stopPolling();
+
+  const errorLine = el("div", { class: "error" }, initialError);
+  const username = el("input", { placeholder: "username", autocomplete: "username" });
+  const displayName = el("input", { placeholder: "display name (register only)" });
+  const password = el("input", { placeholder: "password", type: "password", autocomplete: "current-password" });
+
+  const submit = async (register: boolean) => {
+    errorLine.textContent = "";
+
+    try {
+      if (register) {
+        await api.register(username.value.trim(), displayName.value.trim(), password.value);
+      }
+
+      await api.login(username.value.trim(), password.value);
+      await bootstrapSession();
+    } catch (error) {
+      errorLine.textContent = error instanceof Error ? error.message : "Something went wrong.";
+    }
+  };
+
+  const loginButton = el("button", {}, "Log in");
+  loginButton.addEventListener("click", () => void submit(false));
+  const registerButton = el("button", { class: "ghost" }, "Register & log in");
+  registerButton.addEventListener("click", () => void submit(true));
+  password.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      void submit(false);
+    }
+  });
+
+  app.replaceChildren(
+    el(
+      "div",
+      { class: "auth-wrap" },
+      el("h1", {}, "VenCord"),
+      el("div", { class: "sub" }, "End-to-end encrypted messaging (Signal protocol)"),
+      username,
+      displayName,
+      password,
+      errorLine,
+      loginButton,
+      registerButton
+    )
+  );
+}
+
+function updateStatusline(): void {
+  const line = document.getElementById("statusline");
+
+  if (line) {
+    line.replaceChildren(
+      el("span", {}, myDevice ? `device ${myDevice.deviceName} · ` : ""),
+      lastSyncOk === null
+        ? el("span", {}, "sync pending")
+        : lastSyncOk
+          ? el("span", { class: "ok" }, "sync ok")
+          : el("span", { class: "bad" }, "sync failing (see console)")
+    );
+  }
+}
+
+async function renderMain(): Promise<void> {
+  const user = api.currentUser;
+
+  if (!user || !myDevice) {
+    return;
+  }
+
+  const knownContacts = (await store?.getValue<ApiUser[]>("contacts")) ?? [];
+  const search = el("input", { placeholder: "Find user by name…" });
+  const contactList = el("div", { class: "contact-list" });
+
+  const renderContacts = (list: ApiUser[]) => {
+    contactList.replaceChildren(
+      ...list.map((contact) => {
+        const item = el(
+          "div",
+          { class: `contact${activePeer?.username === contact.username ? " active" : ""}` },
+          `${contact.displayName} (@${contact.username})`
+        );
+        item.addEventListener("click", () => {
+          activePeer = contact;
+          void rememberContact(contact.username).then(() => renderMain());
+        });
+        return item;
+      })
+    );
+  };
+
+  renderContacts(knownContacts);
+  contacts = knownContacts;
+
+  let searchDebounce: number | undefined;
+  search.addEventListener("input", () => {
+    window.clearTimeout(searchDebounce);
+    searchDebounce = window.setTimeout(async () => {
+      const query = search.value.trim();
+
+      if (!query) {
+        renderContacts(knownContacts);
+        return;
+      }
+
+      try {
+        const result = await api.searchUsers(query);
+        contacts = result.users;
+        renderContacts(result.users);
+      } catch {
+        // Keep the current list on transient search failures.
+      }
+    }, 250);
+  });
+
+  const logoutButton = el("button", { class: "ghost" }, "Log out");
+  logoutButton.addEventListener("click", () => {
+    stopPolling();
+    api.logout();
+    renderAuth();
+  });
+
+  const sidebar = el(
+    "div",
+    { class: "sidebar" },
+    el(
+      "header",
+      {},
+      el("div", { class: "me" }, el("span", {}, user.displayName, el("small", {}, `@${user.username}`)), logoutButton),
+      search
+    ),
+    contactList,
+    el("div", { class: "statusline", id: "statusline" })
+  );
+
+  const chat = el("div", { class: "chat" });
+
+  if (!activePeer) {
+    chat.append(el("div", { class: "empty" }, "Search for a user to start an encrypted conversation."));
+  } else {
+    const history = await loadHistory(activePeer.username);
+    const messageList = el(
+      "div",
+      { class: "messages" },
+      ...history.map((entry) =>
+        el(
+          "div",
+          { class: `msg${entry.direction === "out" ? " mine" : ""}${entry.failed ? " failed" : ""}` },
+          el("div", { class: "meta" }, `${entry.direction === "out" ? "you" : activePeer!.username} · ${new Date(entry.at).toLocaleTimeString()}`),
+          entry.text
+        )
+      )
+    );
+
+    const input = el("input", { placeholder: `Message @${activePeer.username}` });
+    const sendButton = el("button", {}, "Send");
+    const errorLine = el("div", { class: "error" });
+
+    const submit = async () => {
+      const text = input.value.trim();
+
+      if (!text) {
+        return;
+      }
+
+      sendButton.setAttribute("disabled", "true");
+      errorLine.textContent = "";
+
+      try {
+        await sendToActivePeer(text);
+        input.value = "";
+        await renderMain();
+      } catch (error) {
+        errorLine.textContent = error instanceof Error ? error.message : "Send failed.";
+      } finally {
+        sendButton.removeAttribute("disabled");
+      }
+    };
+
+    sendButton.addEventListener("click", () => void submit());
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        void submit();
+      }
+    });
+
+    chat.append(
+      el("header", {}, activePeer.displayName, el("small", {}, `@${activePeer.username} · end-to-end encrypted`)),
+      messageList,
+      el("div", { class: "composer" }, input, sendButton),
+      errorLine
+    );
+
+    queueMicrotask(() => {
+      messageList.scrollTop = messageList.scrollHeight;
+    });
+  }
+
+  app.replaceChildren(sidebar, chat);
+  updateStatusline();
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap
+// ---------------------------------------------------------------------------
+
+async function bootstrapSession(): Promise<void> {
+  const user = api.currentUser;
+
+  if (!user) {
+    renderAuth();
+    return;
+  }
+
+  // One Signal store per account per browser profile.
+  store = new SignalProtocolStore(new IndexedDbBackend(`vencord-signal-${user.username}`));
+  signal = new SignalService(store, api);
+
+  const installationId = getInstallationId();
+  const registered = await api.registerDevice(`${navigator.platform || "Browser"} device`, installationId);
+  myDevice = registered.device;
+
+  const mine = await api.listMyDevices();
+  const me = mine.devices.find((device) => device.id === myDevice?.id);
+  await signal.ensurePublishedBundle(myDevice.id, me?.hasBundle ?? false, me?.oneTimePreKeyCount ?? 0);
+
+  await renderMain();
+  startPolling();
+}
+
+void (async () => {
+  if (api.isAuthenticated) {
+    try {
+      await bootstrapSession();
+      return;
+    } catch (error) {
+      console.error("Session bootstrap failed:", error);
+      api.logout();
+    }
+  }
+
+  renderAuth();
+})();

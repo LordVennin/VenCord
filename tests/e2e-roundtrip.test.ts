@@ -1,0 +1,202 @@
+// Full-stack roundtrip: spawns the real API server, then drives two real
+// Signal clients (the same SignalService the browser uses) through
+// register → device → key publish → claim → encrypt → mailbox → decrypt.
+//
+// Run from the repo root:  npm run test:e2e
+
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { after, before } from "node:test";
+
+import { SignalService } from "../apps/web/src/signal/service.ts";
+import { MapBackend, SignalProtocolStore } from "../apps/web/src/signal/store.ts";
+
+const API_PORT = 3911;
+const API_BASE = `http://127.0.0.1:${API_PORT}`;
+
+let apiProcess: ChildProcess | null = null;
+let dataDir = "";
+
+async function waitForServer(timeoutMs = 15000): Promise<void> {
+  const started = Date.now();
+
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const response = await fetch(`${API_BASE}/health`);
+
+      if (response.ok) {
+        return;
+      }
+    } catch {
+      // not up yet
+    }
+
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+  }
+
+  throw new Error("API server did not become ready in time.");
+}
+
+type Json = Record<string, any>;
+
+function clientFor(tokenRef: { token: string }) {
+  const request = async (method: string, path: string, body?: unknown): Promise<Json> => {
+    const response = await fetch(`${API_BASE}${path}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(tokenRef.token ? { Authorization: `Bearer ${tokenRef.token}` } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const payload = (await response.json().catch(() => ({}))) as Json;
+
+    if (!response.ok) {
+      throw new Error(`${method} ${path} failed (${response.status}): ${payload.code ?? "?"} ${payload.message ?? ""}`);
+    }
+
+    return payload;
+  };
+
+  return {
+    request,
+    // The subset of ApiClient that SignalService uses, backed by plain fetch.
+    signalAdapter: {
+      uploadBundle: (deviceId: string, bundle: unknown) => request("PUT", `/devices/${deviceId}/keys`, bundle),
+      topUpOneTimePreKeys: (deviceId: string, oneTimePreKeys: unknown) =>
+        request("POST", `/devices/${deviceId}/keys/one-time`, { oneTimePreKeys }),
+      claimPrekeyBundle: (username: string, deviceId: string) =>
+        request("GET", `/users/${username}/devices/${deviceId}/prekey-bundle`),
+    },
+  };
+}
+
+type Actor = {
+  username: string;
+  deviceId: string;
+  signal: SignalService;
+  api: ReturnType<typeof clientFor>;
+};
+
+async function createActor(username: string): Promise<Actor> {
+  const tokenRef = { token: "" };
+  const api = clientFor(tokenRef);
+
+  await api.request("POST", "/auth/register", { username, displayName: username, password: "correct-horse-battery" });
+  const login = await api.request("POST", "/auth/login", { username, password: "correct-horse-battery" });
+  tokenRef.token = login.token as string;
+
+  const device = await api.request("POST", "/devices", { deviceName: `${username}-laptop`, installationId: `${username}-install-1` });
+  const deviceId = device.device.id as string;
+
+  const store = new SignalProtocolStore(new MapBackend());
+  const signal = new SignalService(store, api.signalAdapter as any);
+  await signal.ensurePublishedBundle(deviceId, false, 0);
+
+  return { username, deviceId, signal, api };
+}
+
+async function deliver(from: Actor, to: Actor, text: string): Promise<void> {
+  const encrypted = await from.signal.encryptTo(to.username, to.deviceId, text);
+  await from.api.request("POST", "/messages", { senderDeviceId: from.deviceId, messages: [encrypted] });
+}
+
+async function receiveAll(actor: Actor, afterSeq: number): Promise<{ texts: string[]; maxSeq: number }> {
+  const result = await actor.api.request("GET", `/devices/${actor.deviceId}/messages?afterSeq=${afterSeq}`);
+  const texts: string[] = [];
+  let maxSeq = afterSeq;
+
+  for (const message of result.messages as Json[]) {
+    maxSeq = Math.max(maxSeq, message.seq as number);
+    texts.push(await actor.signal.decryptFrom(message.senderDeviceId, message.messageType, message.body));
+  }
+
+  return { texts, maxSeq };
+}
+
+before(async () => {
+  dataDir = mkdtempSync(join(tmpdir(), "vencord-e2e-"));
+  apiProcess = spawn(
+    process.execPath,
+    ["--experimental-strip-types", join(import.meta.dirname, "..", "apps", "api", "src", "index.ts")],
+    {
+      env: {
+        ...process.env,
+        API_PORT: String(API_PORT),
+        DATABASE_PATH: join(dataDir, "api.sqlite"),
+        JWT_SECRET: "e2e-test-secret",
+      },
+      stdio: ["ignore", "inherit", "inherit"],
+    }
+  );
+  await waitForServer();
+});
+
+after(() => {
+  apiProcess?.kill("SIGTERM");
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
+test("two clients exchange encrypted messages in both directions", async () => {
+  const alice = await createActor("alice");
+  const bob = await createActor("bob");
+
+  // Alice → Bob bootstraps the session via a claimed prekey bundle.
+  await deliver(alice, bob, "hello bob");
+  const bobInbox = await receiveAll(bob, 0);
+  assert.deepEqual(bobInbox.texts, ["hello bob"]);
+
+  // Bob → Alice rides the established session back.
+  await deliver(bob, alice, "hey alice");
+  await deliver(bob, alice, "how are you?");
+  const aliceInbox = await receiveAll(alice, 0);
+  assert.deepEqual(aliceInbox.texts, ["hey alice", "how are you?"]);
+
+  // Continued conversation, multiple messages per direction.
+  await deliver(alice, bob, "doing great");
+  await deliver(alice, bob, "want to test acks?");
+  const bobSecondBatch = await receiveAll(bob, bobInbox.maxSeq);
+  assert.deepEqual(bobSecondBatch.texts, ["doing great", "want to test acks?"]);
+
+  // Ack deletes from the mailbox: a re-fetch from seq 0 must be empty.
+  await bob.api.request("DELETE", `/devices/${bob.deviceId}/messages?upToSeq=${bobSecondBatch.maxSeq}`);
+  const bobAfterAck = await bob.api.request("GET", `/devices/${bob.deviceId}/messages?afterSeq=0`);
+  assert.deepEqual(bobAfterAck.messages, []);
+});
+
+test("one-time prekeys are consumed and never handed out twice", async () => {
+  const carol = await createActor("carol");
+  const dave = await createActor("dave");
+
+  const first = await carol.api.signalAdapter.claimPrekeyBundle(dave.username, dave.deviceId);
+  const second = await carol.api.signalAdapter.claimPrekeyBundle(dave.username, dave.deviceId);
+
+  assert.ok(first.bundle.preKey, "first claim should include a one-time prekey");
+  assert.ok(second.bundle.preKey, "second claim should include a one-time prekey");
+  assert.notEqual(first.bundle.preKey.keyId, second.bundle.preKey.keyId, "one-time prekeys must be single-use");
+  assert.equal(second.bundle.remainingOneTimePreKeys, first.bundle.remainingOneTimePreKeys - 1);
+});
+
+test("a session bootstrapped without a one-time prekey still works", async () => {
+  const erin = await createActor("erin");
+  const frank = await createActor("frank");
+
+  // Drain frank's one-time prekey pool.
+  let remaining = Number.POSITIVE_INFINITY;
+
+  while (remaining > 0) {
+    const claim = await erin.api.signalAdapter.claimPrekeyBundle(frank.username, frank.deviceId);
+    remaining = claim.bundle.remainingOneTimePreKeys as number;
+  }
+
+  const exhausted = await erin.api.signalAdapter.claimPrekeyBundle(frank.username, frank.deviceId);
+  assert.equal(exhausted.bundle.preKey, null, "exhausted pool should degrade to a bundle without a one-time prekey");
+
+  // X3DH still succeeds on signed prekey alone.
+  await deliver(erin, frank, "no otpk, still encrypted");
+  const inbox = await receiveAll(frank, 0);
+  assert.deepEqual(inbox.texts, ["no otpk, still encrypted"]);
+});
