@@ -91,6 +91,44 @@ async function rememberContact(username: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Desktop notifications
+// ---------------------------------------------------------------------------
+
+function notificationsAvailable(): boolean {
+  return "Notification" in window;
+}
+
+// Notify unless the user is actively looking at this very conversation.
+// Plaintext previews never leave the device — Notification renders locally.
+function maybeNotify(senderUsername: string, text: string): void {
+  if (!notificationsAvailable() || Notification.permission !== "granted") {
+    return;
+  }
+
+  const viewingThisChat = !document.hidden && document.hasFocus() && activePeer?.username === senderUsername;
+
+  if (viewingThisChat) {
+    return;
+  }
+
+  const notification = new Notification(senderUsername, {
+    body: text.length > 120 ? `${text.slice(0, 120)}…` : text,
+    tag: `vencord-${senderUsername}`,
+    icon: "/icons/icon-192.png",
+  });
+
+  notification.onclick = () => {
+    window.focus();
+    activePeer = contacts.find((user) => user.username === senderUsername) ?? {
+      id: senderUsername,
+      username: senderUsername,
+      displayName: senderUsername,
+    };
+    void renderMain();
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Inbound sync
 // ---------------------------------------------------------------------------
 
@@ -111,6 +149,7 @@ async function syncInbound(): Promise<void> {
       try {
         const plaintext = await signal.decryptFrom(message.senderDeviceId, message.messageType, message.body);
         await appendHistory(message.senderUsername, { direction: "in", text: plaintext, at: message.createdAt });
+        maybeNotify(message.senderUsername, plaintext);
       } catch (error) {
         if (SignalService.isIdentityChangeError(error)) {
           // The sender's identity key changed. Do NOT ack this message — hold
@@ -399,15 +438,23 @@ async function renderMain(): Promise<void> {
     renderAuth();
   });
 
+  const headerChildren: Array<Node> = [
+    el("div", { class: "me" }, el("span", {}, user.displayName, el("small", {}, `@${user.username}`)), logoutButton),
+    search,
+  ];
+
+  if (notificationsAvailable() && Notification.permission === "default") {
+    const enableNotifications = el("button", { class: "ghost" }, "🔔 Enable notifications");
+    enableNotifications.addEventListener("click", () => {
+      void Notification.requestPermission().then(() => renderMain());
+    });
+    headerChildren.push(enableNotifications);
+  }
+
   const sidebar = el(
     "div",
     { class: "sidebar" },
-    el(
-      "header",
-      {},
-      el("div", { class: "me" }, el("span", {}, user.displayName, el("small", {}, `@${user.username}`)), logoutButton),
-      search
-    ),
+    el("header", {}, ...headerChildren),
     contactList,
     el("div", { class: "statusline", id: "statusline" })
   );

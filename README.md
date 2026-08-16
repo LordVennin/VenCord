@@ -67,6 +67,12 @@ Identity verification: open a chat and hit **Verify** — both sides should read
 app blocks that conversation's inbound messages and refuses sends until you explicitly
 accept the new identity; held messages are retried after acceptance.
 
+Install as an app: the site ships a PWA manifest, so Chrome/Edge offer **Install** in the
+address bar — testers get a windowed app with its own icon and storage profile. Click
+**🔔 Enable notifications** in the sidebar to get desktop notifications for messages that
+arrive while you're not looking at that chat (previews are rendered locally and never
+leave the device).
+
 ## Tests
 
 ```bash
