@@ -65,10 +65,14 @@ npm run typecheck   # tsc across both workspaces
   pool degrades to a bundle without one (X3DH still works, with weaker forward secrecy for
   the first message).
 - **Messages.** Senders encrypt per recipient device and post ciphertext to `/messages`.
-  Each recipient device polls `GET /devices/:id/messages?afterSeq=N` — `seq` is a strictly
+  Each recipient device fetches `GET /devices/:id/messages?afterSeq=N` — `seq` is a strictly
   monotonic integer, so the cursor cannot skip or duplicate — decrypts, then acks with
   `DELETE …?upToSeq=N`, which deletes the ciphertext server-side. Plaintext history exists
   only in the recipient's IndexedDB.
+- **Real-time.** `GET /devices/:id/events` is a server-sent-events stream that pings a
+  device when its mailbox gains messages; no message content travels over it. The client
+  syncs on every ping and on every (re)connect, with a slow fallback poll as a safety net —
+  so a dropped stream delays delivery but can never lose anything.
 - **Sessions.** Entirely libsignal's problem. There is no server-side session state, no
   session-ref matching, no quarantine, no recovery machinery.
 
@@ -78,6 +82,5 @@ npm run typecheck   # tsc across both workspaces
 - No signed-prekey rotation schedule yet (one-time prekeys do replenish on login).
 - Sending to your *own* other devices (multi-device self-sync) is not implemented; each
   device keeps its own history.
-- Polling, not websockets/SSE.
 - An undecryptable inbound message is recorded as a gap and skipped — by design; message
   keys are single-use and there is nothing to "recover".

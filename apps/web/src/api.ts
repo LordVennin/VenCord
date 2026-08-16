@@ -146,6 +146,22 @@ export class ApiClient {
     });
   }
 
+  // Opens the SSE mailbox-notification stream. Uses fetch (not EventSource)
+  // so the bearer token can travel in a header; the caller reads the body
+  // stream and treats any event as "sync now".
+  async openEventStream(deviceId: string, signal: AbortSignal): Promise<Response> {
+    const response = await fetch(`/api/devices/${encodeURIComponent(deviceId)}/events`, {
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+      signal,
+    });
+
+    if (!response.ok || !response.body) {
+      throw new ApiError(response.status, "STREAM_FAILED", `Event stream failed with status ${response.status}`);
+    }
+
+    return response;
+  }
+
   fetchMessages(deviceId: string, afterSeq: number): Promise<{ messages: InboundWireMessage[] }> {
     return this.request("GET", `/devices/${encodeURIComponent(deviceId)}/messages?afterSeq=${afterSeq}`);
   }

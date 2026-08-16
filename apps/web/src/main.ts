@@ -9,7 +9,11 @@ type HistoryEntry = {
   failed?: boolean;
 };
 
-const POLL_INTERVAL_MS = 3000;
+// SSE is the primary delivery signal; the poll is a slow safety net for
+// anything a dropped stream might have missed.
+const FALLBACK_POLL_INTERVAL_MS = 30_000;
+const STREAM_RECONNECT_MIN_MS = 1000;
+const STREAM_RECONNECT_MAX_MS = 30_000;
 const INSTALLATION_ID_KEY = "vencord.installation.id";
 
 const api = new ApiClient();
@@ -23,6 +27,9 @@ let contacts: ApiUser[] = [];
 let pollTimer: number | null = null;
 let polling = false;
 let lastSyncOk: boolean | null = null;
+let streamAbort: AbortController | null = null;
+let streamLive = false;
+let streamReconnectDelay = STREAM_RECONNECT_MIN_MS;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -132,7 +139,7 @@ async function syncInbound(): Promise<void> {
     updateStatusline();
 
     if (error instanceof ApiError && error.status === 401) {
-      stopPolling();
+      stopSync();
       api.logout();
       renderAuth("Session expired — please sign in again.");
     }
@@ -141,19 +148,79 @@ async function syncInbound(): Promise<void> {
   }
 }
 
-function startPolling(): void {
-  stopPolling();
+function startSync(): void {
+  stopSync();
   pollTimer = window.setInterval(() => {
     void syncInbound();
-  }, POLL_INTERVAL_MS);
+  }, FALLBACK_POLL_INTERVAL_MS);
+  startEventStream();
   void syncInbound();
 }
 
-function stopPolling(): void {
+function stopSync(): void {
   if (pollTimer !== null) {
     window.clearInterval(pollTimer);
     pollTimer = null;
   }
+
+  streamAbort?.abort();
+  streamAbort = null;
+  streamLive = false;
+}
+
+// Long-lived SSE read loop with exponential-backoff reconnect. Every event —
+// including the initial "connected" — triggers a mailbox sync, so anything
+// that arrived while the stream was down is picked up on reconnect.
+function startEventStream(): void {
+  if (!myDevice) {
+    return;
+  }
+
+  const abort = new AbortController();
+  streamAbort = abort;
+  const deviceId = myDevice.id;
+
+  void (async () => {
+    while (!abort.signal.aborted) {
+      try {
+        const response = await api.openEventStream(deviceId, abort.signal);
+        streamLive = true;
+        streamReconnectDelay = STREAM_RECONNECT_MIN_MS;
+        updateStatusline();
+
+        const reader = response.body!.getReader();
+        const decoder = new TextDecoder();
+
+        while (true) {
+          const { done, value } = await reader.read();
+
+          if (done) {
+            break;
+          }
+
+          if (decoder.decode(value, { stream: true }).includes("data:")) {
+            void syncInbound();
+          }
+        }
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) {
+          stopSync();
+          api.logout();
+          renderAuth("Session expired — please sign in again.");
+          return;
+        }
+      }
+
+      if (abort.signal.aborted) {
+        return;
+      }
+
+      streamLive = false;
+      updateStatusline();
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, streamReconnectDelay));
+      streamReconnectDelay = Math.min(streamReconnectDelay * 2, STREAM_RECONNECT_MAX_MS);
+    }
+  })();
 }
 
 // ---------------------------------------------------------------------------
@@ -187,7 +254,7 @@ async function sendToActivePeer(text: string): Promise<void> {
 // ---------------------------------------------------------------------------
 
 function renderAuth(initialError = ""): void {
-  stopPolling();
+  stopSync();
 
   const errorLine = el("div", { class: "error" }, initialError);
   const username = el("input", { placeholder: "username", autocomplete: "username" });
@@ -241,6 +308,7 @@ function updateStatusline(): void {
   if (line) {
     line.replaceChildren(
       el("span", {}, myDevice ? `device ${myDevice.deviceName} · ` : ""),
+      streamLive ? el("span", { class: "ok" }, "live · ") : el("span", { class: "bad" }, "reconnecting · "),
       lastSyncOk === null
         ? el("span", {}, "sync pending")
         : lastSyncOk
@@ -304,7 +372,7 @@ async function renderMain(): Promise<void> {
 
   const logoutButton = el("button", { class: "ghost" }, "Log out");
   logoutButton.addEventListener("click", () => {
-    stopPolling();
+    stopSync();
     api.logout();
     renderAuth();
   });
@@ -414,7 +482,7 @@ async function bootstrapSession(): Promise<void> {
   await signal.ensurePublishedBundle(myDevice.id, me?.hasBundle ?? false, me?.oneTimePreKeyCount ?? 0);
 
   await renderMain();
-  startPolling();
+  startSync();
 }
 
 void (async () => {

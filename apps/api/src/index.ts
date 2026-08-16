@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 
 import { createSessionToken, requireAuth, type AuthenticatedSession } from "./auth.ts";
 import { createDatabase } from "./db.ts";
+import { DeviceEventBus } from "./events.ts";
 import { hashPassword, verifyPassword } from "./password.ts";
 import { DeviceInputValidationError, DeviceRepository } from "./models/device.ts";
 import {
@@ -32,6 +33,7 @@ const users = new UserRepository(db);
 const devices = new DeviceRepository(db);
 const prekeys = new PrekeyRepository(db);
 const mailbox = new MailboxRepository(db);
+const eventBus = new DeviceEventBus();
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -362,7 +364,36 @@ route("POST", "/messages", async ({ req, res }) => {
   );
 
   devices.touchLastSeen(senderDevice.id);
+
+  for (const recipientDeviceId of new Set(messages.map((message) => message.recipientDeviceId))) {
+    eventBus.notify(recipientDeviceId, "mailbox");
+  }
+
   sendJson(res, 201, { accepted });
+});
+
+// Server-sent events: pings a device when its mailbox gains messages. The
+// client reacts by running its normal fetch → decrypt → ack sync; no message
+// data travels over this stream.
+route("GET", "/devices/:deviceId/events", ({ req, res, params }) => {
+  const session = requireAuth(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const device = requireOwnedDevice(session, params.deviceId);
+
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  res.write("retry: 3000\n\n");
+  res.write(`data: ${JSON.stringify({ event: "connected" })}\n\n`);
+  eventBus.subscribe(device.id, res);
+  devices.touchLastSeen(device.id);
 });
 
 route("GET", "/devices/:deviceId/messages", ({ req, res, params, url }) => {

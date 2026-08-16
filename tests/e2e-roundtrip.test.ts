@@ -77,6 +77,7 @@ function clientFor(tokenRef: { token: string }) {
 type Actor = {
   username: string;
   deviceId: string;
+  token: string;
   signal: SignalService;
   api: ReturnType<typeof clientFor>;
 };
@@ -96,7 +97,7 @@ async function createActor(username: string): Promise<Actor> {
   const signal = new SignalService(store, api.signalAdapter as any);
   await signal.ensurePublishedBundle(deviceId, false, 0);
 
-  return { username, deviceId, signal, api };
+  return { username, deviceId, token: tokenRef.token, signal, api };
 }
 
 async function deliver(from: Actor, to: Actor, text: string): Promise<void> {
@@ -178,6 +179,61 @@ test("one-time prekeys are consumed and never handed out twice", async () => {
   assert.ok(second.bundle.preKey, "second claim should include a one-time prekey");
   assert.notEqual(first.bundle.preKey.keyId, second.bundle.preKey.keyId, "one-time prekeys must be single-use");
   assert.equal(second.bundle.remainingOneTimePreKeys, first.bundle.remainingOneTimePreKeys - 1);
+});
+
+test("SSE stream pings the recipient when mail arrives", async () => {
+  const grace = await createActor("grace");
+  const henry = await createActor("henry");
+
+  const abort = new AbortController();
+
+  try {
+    const stream = await fetch(`${API_BASE}/devices/${henry.deviceId}/events`, {
+      headers: { Authorization: `Bearer ${henry.token}` },
+      signal: abort.signal,
+    });
+    assert.equal(stream.status, 200);
+    assert.equal(stream.headers.get("content-type"), "text/event-stream");
+
+    const reader = stream.body!.getReader();
+    const decoder = new TextDecoder();
+
+    const readUntil = async (predicate: (chunk: string) => boolean, timeoutMs: number): Promise<string> => {
+      let seen = "";
+      const deadline = Date.now() + timeoutMs;
+
+      while (Date.now() < deadline) {
+        const result = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, rejectPromise) =>
+            setTimeout(() => rejectPromise(new Error("timed out waiting for SSE data")), deadline - Date.now())
+          ),
+        ]);
+
+        if (result.done) {
+          break;
+        }
+
+        seen += decoder.decode(result.value, { stream: true });
+
+        if (predicate(seen)) {
+          return seen;
+        }
+      }
+
+      throw new Error(`SSE stream never matched; saw: ${seen}`);
+    };
+
+    await readUntil((chunk) => chunk.includes('"connected"'), 5000);
+
+    await deliver(grace, henry, "ping via sse");
+    await readUntil((chunk) => chunk.includes('"mailbox"'), 5000);
+
+    const inbox = await receiveAll(henry, 0);
+    assert.deepEqual(inbox.texts, ["ping via sse"]);
+  } finally {
+    abort.abort();
+  }
 });
 
 test("a session bootstrapped without a one-time prekey still works", async () => {
