@@ -386,10 +386,13 @@ route("GET", "/devices/:deviceId/events", ({ req, res, params }) => {
 
   res.writeHead(200, {
     "Content-Type": "text/event-stream",
-    "Cache-Control": "no-cache",
+    "Cache-Control": "no-cache, no-transform",
     Connection: "keep-alive",
     "X-Accel-Buffering": "no",
   });
+  // 2KB comment padding defeats intermediaries that buffer the first chunk
+  // of a streaming response before flushing it to the client.
+  res.write(`: ${" ".repeat(2048)}\n\n`);
   res.write("retry: 3000\n\n");
   res.write(`data: ${JSON.stringify({ event: "connected" })}\n\n`);
   eventBus.subscribe(device.id, res);

@@ -1,6 +1,8 @@
 import type { ServerResponse } from "node:http";
 
-const HEARTBEAT_INTERVAL_MS = 25_000;
+// Aggressive enough that a client-side stall watchdog (45s) only fires when
+// the connection is genuinely dead, and that proxies never see an idle stream.
+const HEARTBEAT_INTERVAL_MS = 15_000;
 
 // In-process SSE registry: device id → open event-stream responses. The
 // stream carries no message content — only "check your mailbox" pings — so

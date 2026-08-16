@@ -9,11 +9,16 @@ type HistoryEntry = {
   failed?: boolean;
 };
 
-// SSE is the primary delivery signal; the poll is a slow safety net for
-// anything a dropped stream might have missed.
-const FALLBACK_POLL_INTERVAL_MS = 30_000;
+// SSE is the primary delivery signal; the poll is a safety net that speeds
+// up whenever the stream is down (flaky tunnels, proxies), so delivery
+// degrades to "slightly delayed" rather than "stuck".
+const POLL_TICK_MS = 10_000;
+const HEALTHY_POLL_EVERY_TICKS = 3;
 const STREAM_RECONNECT_MIN_MS = 1000;
 const STREAM_RECONNECT_MAX_MS = 30_000;
+// Server heartbeats every 15s; three missed beats (or a connect attempt whose
+// headers never arrive) means the connection is dead — abort and redial.
+const STREAM_STALL_TIMEOUT_MS = 45_000;
 const INSTALLATION_ID_KEY = "vencord.installation.id";
 
 const api = new ApiClient();
@@ -201,9 +206,14 @@ async function syncInbound(): Promise<void> {
 
 function startSync(): void {
   stopSync();
+  let tick = 0;
   pollTimer = window.setInterval(() => {
-    void syncInbound();
-  }, FALLBACK_POLL_INTERVAL_MS);
+    tick += 1;
+
+    if (!streamLive || tick % HEALTHY_POLL_EVERY_TICKS === 0) {
+      void syncInbound();
+    }
+  }, POLL_TICK_MS);
   startEventStream();
   void syncInbound();
 }
@@ -233,11 +243,25 @@ function startEventStream(): void {
 
   void (async () => {
     while (!abort.signal.aborted) {
+      // Per-attempt controller so a stall watchdog can kill a single dial or
+      // silent connection without ending the whole reconnect loop. Fires when
+      // no bytes (heartbeats included) arrive for STREAM_STALL_TIMEOUT_MS —
+      // this also bounds a connect whose response headers never show up.
+      const attempt = new AbortController();
+      const onOuterAbort = () => attempt.abort();
+      abort.signal.addEventListener("abort", onOuterAbort);
+      let stallTimer = window.setTimeout(() => attempt.abort(), STREAM_STALL_TIMEOUT_MS);
+      const resetStallTimer = () => {
+        window.clearTimeout(stallTimer);
+        stallTimer = window.setTimeout(() => attempt.abort(), STREAM_STALL_TIMEOUT_MS);
+      };
+
       try {
-        const response = await api.openEventStream(deviceId, abort.signal);
+        const response = await api.openEventStream(deviceId, attempt.signal);
         streamLive = true;
         streamReconnectDelay = STREAM_RECONNECT_MIN_MS;
         updateStatusline();
+        resetStallTimer();
 
         const reader = response.body!.getReader();
         const decoder = new TextDecoder();
@@ -248,6 +272,8 @@ function startEventStream(): void {
           if (done) {
             break;
           }
+
+          resetStallTimer();
 
           if (decoder.decode(value, { stream: true }).includes("data:")) {
             void syncInbound();
@@ -260,6 +286,9 @@ function startEventStream(): void {
           renderAuth("Session expired — please sign in again.");
           return;
         }
+      } finally {
+        window.clearTimeout(stallTimer);
+        abort.signal.removeEventListener("abort", onOuterAbort);
       }
 
       if (abort.signal.aborted) {

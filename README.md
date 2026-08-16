@@ -89,6 +89,12 @@ WEB_ALLOWED_HOSTS=.trycloudflare.com npm run dev:web
 cloudflared tunnel --url http://localhost:3000
 ```
 
+If cloudflared's log shows QUIC dial timeouts or the app's statusline keeps flipping to
+"reconnecting", force the tunnel onto TCP: `cloudflared tunnel --protocol http2 --url
+http://localhost:3000`. The app tolerates an unstable stream either way — it watchdogs and
+redials stalled connections and falls back to 10-second polling while the stream is down —
+but a healthy tunnel gets you instant delivery.
+
 For a stable URL, use a named tunnel with a domain on Cloudflare and set
 `WEB_ALLOWED_HOSTS=chat.yourdomain.com` instead. `WEB_ALLOWED_HOSTS` is comma-separated;
 a leading dot allows a whole suffix. Remember a tunnel is the public internet:
