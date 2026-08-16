@@ -95,6 +95,7 @@ async function createActor(username: string): Promise<Actor> {
 
   const store = new SignalProtocolStore(new MapBackend());
   const signal = new SignalService(store, api.signalAdapter as any);
+  await signal.rememberLocalDeviceId(deviceId);
   await signal.ensurePublishedBundle(deviceId, false, 0);
 
   return { username, deviceId, token: tokenRef.token, signal, api };
@@ -234,6 +235,59 @@ test("SSE stream pings the recipient when mail arrives", async () => {
   } finally {
     abort.abort();
   }
+});
+
+test("safety numbers match on both sides after a session is established", async () => {
+  const ivy = await createActor("ivy");
+  const jack = await createActor("jack");
+
+  await deliver(ivy, jack, "hi jack");
+  await receiveAll(jack, 0);
+  await deliver(jack, ivy, "hi ivy");
+  await receiveAll(ivy, 0);
+
+  const ivySees = await ivy.signal.getSafetyNumber(jack.deviceId);
+  const jackSees = await jack.signal.getSafetyNumber(ivy.deviceId);
+
+  assert.ok(ivySees, "ivy should have a safety number for jack");
+  assert.match(ivySees!, /^\d{60}$/, "safety number should be 60 digits");
+  assert.equal(ivySees, jackSees, "both sides must compute the identical safety number");
+});
+
+test("an identity change is rejected until explicitly accepted, then messages flow again", async () => {
+  const kate = await createActor("kate");
+  const leo = await createActor("leo");
+
+  await deliver(leo, kate, "original identity");
+  await receiveAll(kate, 0);
+  const originalSafetyNumber = await kate.signal.getSafetyNumber(leo.deviceId);
+
+  // Leo "reinstalls": a fresh Signal store generates a new identity key and
+  // re-publishes the bundle for the same account/device.
+  const leoReborn = new SignalService(new SignalProtocolStore(new MapBackend()), leo.api.signalAdapter as any);
+  await leoReborn.rememberLocalDeviceId(leo.deviceId);
+  await leoReborn.ensurePublishedBundle(leo.deviceId, false, 0);
+  const rebornEncrypted = await leoReborn.encryptTo(kate.username, kate.deviceId, "post-reset message");
+  await leo.api.request("POST", "/messages", { senderDeviceId: leo.deviceId, messages: [rebornEncrypted] });
+
+  // Kate must refuse to decrypt under the changed identity.
+  const kateSeq = (await kate.api.request("GET", `/devices/${kate.deviceId}/messages?afterSeq=0`)) as {
+    messages: Array<{ seq: number; senderDeviceId: string; messageType: number; body: string }>;
+  };
+  const held = kateSeq.messages[kateSeq.messages.length - 1];
+  await assert.rejects(
+    () => kate.signal.decryptFrom(held.senderDeviceId, held.messageType, held.body),
+    (error: unknown) => SignalService.isIdentityChangeError(error),
+    "decryption must fail with an identity-change error"
+  );
+
+  // After explicit acceptance the held message decrypts, and the safety
+  // number has visibly changed.
+  await kate.signal.acceptNewIdentity(leo.deviceId);
+  const plaintext = await kate.signal.decryptFrom(held.senderDeviceId, held.messageType, held.body);
+  assert.equal(plaintext, "post-reset message");
+  const newSafetyNumber = await kate.signal.getSafetyNumber(leo.deviceId);
+  assert.notEqual(newSafetyNumber, originalSafetyNumber, "safety number must change with the identity");
 });
 
 test("a session bootstrapped without a one-time prekey still works", async () => {

@@ -30,6 +30,9 @@ let lastSyncOk: boolean | null = null;
 let streamAbort: AbortController | null = null;
 let streamLive = false;
 let streamReconnectDelay = STREAM_RECONNECT_MIN_MS;
+// peer username → device whose identity key no longer matches the pinned one.
+const identityAlerts = new Map<string, string>();
+let showSafetyNumbers = false;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -105,15 +108,22 @@ async function syncInbound(): Promise<void> {
     let maxSeq = afterSeq;
 
     for (const message of messages) {
-      maxSeq = Math.max(maxSeq, message.seq);
-
       try {
         const plaintext = await signal.decryptFrom(message.senderDeviceId, message.messageType, message.body);
         await appendHistory(message.senderUsername, { direction: "in", text: plaintext, at: message.createdAt });
       } catch (error) {
-        // An undecryptable message is unrecoverable by design (its message key
-        // is gone once the chain advances) — record the gap and move on rather
-        // than poisoning the whole queue.
+        if (SignalService.isIdentityChangeError(error)) {
+          // The sender's identity key changed. Do NOT ack this message — hold
+          // it (and everything after it) on the server until the user
+          // explicitly accepts the new identity, then retry decryption.
+          identityAlerts.set(message.senderUsername, message.senderDeviceId);
+          await renderMain();
+          break;
+        }
+
+        // Any other undecryptable message is unrecoverable by design (its
+        // message key is gone once the chain advances) — record the gap and
+        // move on rather than poisoning the whole queue.
         console.error(`Failed to decrypt message seq=${message.seq} from ${message.senderUsername}:`, error);
         await appendHistory(message.senderUsername, {
           direction: "in",
@@ -122,6 +132,8 @@ async function syncInbound(): Promise<void> {
           failed: true,
         });
       }
+
+      maxSeq = Math.max(maxSeq, message.seq);
     }
 
     if (maxSeq > afterSeq) {
@@ -242,7 +254,17 @@ async function sendToActivePeer(text: string): Promise<void> {
   const encrypted = [];
 
   for (const target of targets) {
-    encrypted.push(await signal.encryptTo(activePeer.username, target.id, text));
+    try {
+      encrypted.push(await signal.encryptTo(activePeer.username, target.id, text));
+    } catch (error) {
+      if (SignalService.isIdentityChangeError(error)) {
+        identityAlerts.set(activePeer.username, target.id);
+        await renderMain();
+        throw new Error(`${activePeer.username}'s identity key changed — review the warning above before sending.`);
+      }
+
+      throw error;
+    }
   }
 
   await api.sendMessages(myDevice.id, encrypted);
@@ -441,12 +463,79 @@ async function renderMain(): Promise<void> {
       }
     });
 
-    chat.append(
-      el("header", {}, activePeer.displayName, el("small", {}, `@${activePeer.username} · end-to-end encrypted`)),
-      messageList,
-      el("div", { class: "composer" }, input, sendButton),
-      errorLine
+    const verifyButton = el("button", { class: "ghost" }, showSafetyNumbers ? "Hide verification" : "Verify");
+    verifyButton.addEventListener("click", () => {
+      showSafetyNumbers = !showSafetyNumbers;
+      void renderMain();
+    });
+
+    const header = el(
+      "header",
+      { class: "chat-header" },
+      el("span", {}, activePeer.displayName, el("small", {}, `@${activePeer.username} · end-to-end encrypted`)),
+      verifyButton
     );
+
+    const extras: HTMLElement[] = [];
+    const alertDeviceId = identityAlerts.get(activePeer.username);
+
+    if (alertDeviceId) {
+      const acceptButton = el("button", {}, "Accept new identity");
+      acceptButton.addEventListener("click", () => {
+        void (async () => {
+          await signal?.acceptNewIdentity(alertDeviceId);
+          identityAlerts.delete(activePeer!.username);
+          await renderMain();
+          await syncInbound();
+        })();
+      });
+      extras.push(
+        el(
+          "div",
+          { class: "identity-alert" },
+          el(
+            "div",
+            {},
+            el("strong", {}, `${activePeer.username}'s identity key has changed. `),
+            "This happens when they reinstall or reset — or if someone is intercepting the conversation. " +
+              "Verify the new safety number with them over a trusted channel before accepting. " +
+              "Held messages will be retried after you accept."
+          ),
+          acceptButton
+        )
+      );
+    }
+
+    if (showSafetyNumbers) {
+      const panel = el("div", { class: "safety-panel" }, "Computing safety numbers…");
+      extras.push(panel);
+
+      void (async () => {
+        const { devices } = await api.listUserDevices(activePeer!.username);
+        const rows: HTMLElement[] = [];
+
+        for (const device of devices) {
+          const number = await signal?.getSafetyNumber(device.id);
+          rows.push(
+            el(
+              "div",
+              { class: "safety-row" },
+              el("div", { class: "meta" }, device.deviceName),
+              number
+                ? el("code", {}, number.match(/.{1,5}/g)!.join(" "))
+                : el("span", { class: "meta" }, "no session yet — exchange a message first")
+            )
+          );
+        }
+
+        panel.replaceChildren(
+          el("div", { class: "meta" }, "Compare these numbers with what the other person sees. They must match exactly."),
+          ...rows
+        );
+      })();
+    }
+
+    chat.append(header, ...extras, messageList, el("div", { class: "composer" }, input, sendButton), errorLine);
 
     queueMicrotask(() => {
       messageList.scrollTop = messageList.scrollHeight;
@@ -477,6 +566,7 @@ async function bootstrapSession(): Promise<void> {
   const registered = await api.registerDevice(`${navigator.platform || "Browser"} device`, installationId);
   myDevice = registered.device;
 
+  await signal.rememberLocalDeviceId(myDevice.id);
   const mine = await api.listMyDevices();
   const me = mine.devices.find((device) => device.id === myDevice?.id);
   await signal.ensurePublishedBundle(myDevice.id, me?.hasBundle ?? false, me?.oneTimePreKeyCount ?? 0);

@@ -46,6 +46,27 @@ Environment (all optional in dev):
 | `JWT_SECRET`    | `dev-insecure-secret`        | Set a real one outside dev       |
 | `DATABASE_PATH` | `apps/api/data/api.sqlite`   | Resolved relative to the api app, not cwd |
 
+## Remote testing (friends over a mesh VPN / LAN)
+
+Browsers only expose WebCrypto — which libsignal requires — on **secure origins**.
+`localhost` qualifies; `http://100.x.x.x:3000` does not. For remote testers, run the web
+server with HTTPS and bind both servers to all interfaces:
+
+```bash
+API_HOST=0.0.0.0 npm run dev:api
+WEB_HOST=0.0.0.0 WEB_HTTPS=true npm run dev:web
+```
+
+Testers then open `https://<your-mesh-ip>:3000` and accept the self-signed-certificate
+warning once. Set a real `JWT_SECRET` when anyone but you can reach the API, and remember
+the API port only needs to be reachable from the web server's machine (the Vite proxy is
+the sole API client), so you can leave 3001 firewalled from everyone else.
+
+Identity verification: open a chat and hit **Verify** — both sides should read the same
+60-digit safety number (compare over a call or in person). If a contact's key changes, the
+app blocks that conversation's inbound messages and refuses sends until you explicitly
+accept the new identity; held messages are retried after acceptance.
+
 ## Tests
 
 ```bash
@@ -78,7 +99,8 @@ npm run typecheck   # tsc across both workspaces
 
 ## Current limitations (deliberate MVP cuts)
 
-- Identity trust is TOFU (trust-on-first-use) with no safety-number verification UI yet.
+- Identity trust is TOFU (trust-on-first-use); safety numbers let you verify out-of-band,
+  and identity-key changes hard-block the conversation until explicitly accepted.
 - No signed-prekey rotation schedule yet (one-time prekeys do replenish on login).
 - Sending to your *own* other devices (multi-device self-sync) is not implemented; each
   device keeps its own history.

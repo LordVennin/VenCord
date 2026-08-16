@@ -172,6 +172,55 @@ input:focus {
   margin-left: 8px;
 }
 
+.chat-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.identity-alert {
+  margin: 12px 16px 0;
+  padding: 12px;
+  border: 1px solid var(--danger);
+  border-radius: 8px;
+  background: rgba(242, 63, 67, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.identity-alert button {
+  align-self: flex-start;
+  background: var(--danger);
+}
+
+.safety-panel {
+  margin: 12px 16px 0;
+  padding: 12px;
+  border: 1px solid #1a1b1e;
+  border-radius: 8px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.safety-row code {
+  display: block;
+  margin-top: 4px;
+  font-size: 14px;
+  letter-spacing: 0.06em;
+  overflow-wrap: anywhere;
+}
+
+.safety-panel .meta,
+.safety-row .meta {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
 .messages {
   flex: 1;
   overflow-y: auto;

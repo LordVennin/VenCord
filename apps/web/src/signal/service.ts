@@ -14,6 +14,55 @@ import type { SignalProtocolStore } from "./store.ts";
 const SIGNAL_DEVICE_SLOT = 1;
 const ONE_TIME_PREKEY_BATCH = 50;
 const ONE_TIME_PREKEY_LOW_WATER = 20;
+// Same iteration count as the Signal reference clients, so numbers are
+// comparably expensive to brute-force.
+const FINGERPRINT_ITERATIONS = 5200;
+const FINGERPRINT_VERSION = 0;
+
+// Safety-number construction matching libsignal's FingerprintGenerator, but
+// on native WebCrypto: the library's own implementation hard-codes its
+// bundled msrcrypto polyfill, whose async digest stalls in browser bundles.
+// Construction: iterate SHA-512 over (version ‖ key ‖ identifier) chained
+// with the key, take five-byte chunks mod 100000 → 30 digits per party,
+// sort both parties' halves and concatenate → a symmetric 60-digit number.
+async function fingerprintHalf(identifier: string, identityKey: ArrayBuffer, iterations: number): Promise<string> {
+  const versionBytes = new Uint8Array(new Uint16Array([FINGERPRINT_VERSION]).buffer);
+  const keyBytes = new Uint8Array(identityKey);
+  const identifierBytes = new TextEncoder().encode(identifier);
+
+  const concat = (a: Uint8Array, b: Uint8Array, c?: Uint8Array): Uint8Array<ArrayBuffer> => {
+    const merged = new Uint8Array(a.length + b.length + (c?.length ?? 0));
+    merged.set(a, 0);
+    merged.set(b, a.length);
+
+    if (c) {
+      merged.set(c, a.length + b.length);
+    }
+
+    return merged;
+  };
+
+  let digest = concat(versionBytes, keyBytes, identifierBytes);
+
+  for (let i = 0; i < iterations; i += 1) {
+    digest = new Uint8Array(await crypto.subtle.digest("SHA-512", concat(digest, keyBytes)));
+  }
+
+  let half = "";
+
+  for (let offset = 0; offset < 30; offset += 5) {
+    const chunk =
+      (digest[offset] * 2 ** 32 +
+        digest[offset + 1] * 2 ** 24 +
+        digest[offset + 2] * 2 ** 16 +
+        digest[offset + 3] * 2 ** 8 +
+        digest[offset + 4]) %
+      100000;
+    half += String(chunk).padStart(5, "0");
+  }
+
+  return half;
+}
 
 export type EncryptedOutbound = { recipientDeviceId: string; messageType: number; body: string };
 
@@ -137,6 +186,49 @@ export class SignalService {
       messageType: message.type,
       body: binaryStringToBase64(message.body),
     };
+  }
+
+  // The library throws "Identity key changed" / "Unknown identity key" when a
+  // peer's long-term key no longer matches the pinned one. That either means
+  // the peer legitimately reset their device — or someone is in the middle.
+  static isIdentityChangeError(error: unknown): boolean {
+    return error instanceof Error && /identity key/i.test(error.message);
+  }
+
+  // 60-digit safety number for this device ↔ remote device, symmetric by
+  // construction: both sides see the same number, so comparing it over a
+  // trusted channel (in person, a call) rules out a man-in-the-middle.
+  // Returns null until a session has pinned the remote identity.
+  async getSafetyNumber(remoteDeviceUuid: string): Promise<string | null> {
+    const identityKeyPair = await this.store.getIdentityKeyPair();
+    const remoteIdentity = await this.store.getRemoteIdentity(remoteDeviceUuid);
+
+    if (!identityKeyPair || !remoteIdentity) {
+      return null;
+    }
+
+    const localDeviceId = await this.store.getValue<string>("localDeviceId");
+
+    if (!localDeviceId) {
+      return null;
+    }
+
+    const [localHalf, remoteHalf] = await Promise.all([
+      fingerprintHalf(localDeviceId, identityKeyPair.pubKey, FINGERPRINT_ITERATIONS),
+      fingerprintHalf(remoteDeviceUuid, remoteIdentity, FINGERPRINT_ITERATIONS),
+    ]);
+
+    return [localHalf, remoteHalf].sort().join("");
+  }
+
+  async rememberLocalDeviceId(deviceId: string): Promise<void> {
+    await this.store.setValue("localDeviceId", deviceId);
+  }
+
+  // Explicit user acceptance of a peer's new identity: unpin and drop the
+  // session; the next message in either direction re-establishes both.
+  async acceptNewIdentity(remoteDeviceUuid: string): Promise<void> {
+    await this.store.resetPeerTrust(remoteDeviceUuid, toAddress(remoteDeviceUuid).toString());
   }
 
   async decryptFrom(senderDeviceUuid: string, messageType: number, bodyBase64: string): Promise<string> {

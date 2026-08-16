@@ -127,8 +127,19 @@ export class SignalProtocolStore implements StorageType {
   async saveIdentity(encodedAddress: string, publicKey: ArrayBuffer): Promise<boolean> {
     const name = addressName(encodedAddress);
     const existing = (await this.backend.get(`identity:${name}`)) as ArrayBuffer | undefined;
+
+    if (existing !== undefined && !buffersEqual(existing, publicKey)) {
+      // Enforcement lives here rather than in isTrustedIdentity alone: the
+      // library's inbound prekey-message path (SessionBuilder.processV3)
+      // calls isTrustedIdentity without awaiting it, so its check never
+      // fires. saveIdentity IS awaited on that path — refusing to overwrite
+      // a pinned key here is what actually stops an unapproved identity
+      // change. resetPeerTrust() is the explicit user-approved unpin.
+      throw new Error("Identity key changed");
+    }
+
     await this.backend.put(`identity:${name}`, publicKey);
-    return existing !== undefined && !buffersEqual(existing, publicKey);
+    return false;
   }
 
   async loadPreKey(keyId: string | number): Promise<KeyPairType | undefined> {
@@ -161,6 +172,18 @@ export class SignalProtocolStore implements StorageType {
 
   async storeSession(encodedAddress: string, record: SessionRecordType): Promise<void> {
     await this.backend.put(`session:${encodedAddress}`, record);
+  }
+
+  async getRemoteIdentity(name: string): Promise<ArrayBuffer | undefined> {
+    return (await this.backend.get(`identity:${name}`)) as ArrayBuffer | undefined;
+  }
+
+  // Drops the pinned identity and session for a remote device so the next
+  // exchange re-establishes trust. Only ever called from an explicit user
+  // action after an identity-change warning.
+  async resetPeerTrust(name: string, encodedAddress: string): Promise<void> {
+    await this.backend.delete(`identity:${name}`);
+    await this.backend.delete(`session:${encodedAddress}`);
   }
 
   // App-level bookkeeping shares the same backend (counters, cursors, etc.).
