@@ -73,6 +73,28 @@ address bar — testers get a windowed app with its own icon and storage profile
 arrive while you're not looking at that chat (previews are rendered locally and never
 leave the device).
 
+### Cloudflare Tunnel (public HTTPS URL, no VPN needed)
+
+A tunnel gives testers a real HTTPS URL with a trusted certificate — no mesh VPN, no
+self-signed-cert warning, clean PWA install. Tunnel **only the web port**; the API stays
+local behind the Vite proxy. Do **not** set `WEB_HTTPS=true` here — Cloudflare terminates
+TLS at its edge and the tunnel encrypts the rest.
+
+```bash
+# terminal 1 + 2: run the app (web can stay bound to localhost)
+npm run dev:api
+WEB_ALLOWED_HOSTS=.trycloudflare.com npm run dev:web
+
+# terminal 3: quick tunnel (no account; prints a random *.trycloudflare.com URL)
+cloudflared tunnel --url http://localhost:3000
+```
+
+For a stable URL, use a named tunnel with a domain on Cloudflare and set
+`WEB_ALLOWED_HOSTS=chat.yourdomain.com` instead. `WEB_ALLOWED_HOSTS` is comma-separated;
+a leading dot allows a whole suffix. Remember a tunnel is the public internet:
+set a real `JWT_SECRET`, and consider Cloudflare Access if you want to gate who can even
+reach the app (registration is otherwise open to anyone with the URL).
+
 ## Tests
 
 ```bash
