@@ -377,6 +377,23 @@ test("an identity change is rejected until explicitly accepted, then messages fl
   assert.notEqual(newSafetyNumber, originalSafetyNumber, "safety number must change with the identity");
 });
 
+test("stale device accumulation is capped per user", async () => {
+  const sam = await createActor("sam");
+
+  // Simulate repeated fresh-storage visits: each registers a new device.
+  for (let i = 0; i < 12; i += 1) {
+    await sam.api.request("POST", "/devices", { deviceName: `ghost-${i}`, installationId: `ghost-install-${i}` });
+  }
+
+  const listing = await sam.api.request("GET", "/users/sam/devices");
+  assert.ok(
+    (listing.devices as unknown[]).length <= 8,
+    `active devices must be capped, got ${(listing.devices as unknown[]).length}`
+  );
+  // The most recently registered device must survive the pruning.
+  assert.ok((listing.devices as Array<{ deviceName: string }>).some((device) => device.deviceName === "ghost-11"));
+});
+
 test("a session bootstrapped without a one-time prekey still works", async () => {
   const erin = await createActor("erin");
   const frank = await createActor("frank");

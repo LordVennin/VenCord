@@ -4,6 +4,7 @@ import {
   decryptAttachment,
   encryptAttachment,
   formatFileSize,
+  readImageDimensions,
   type AttachmentPointer,
 } from "./attachments.ts";
 import { decodePayload, encodePayload, type MessagePayload } from "./payload.ts";
@@ -148,12 +149,41 @@ function maybeNotify(senderUsername: string, text: string): void {
 // Inbound sync
 // ---------------------------------------------------------------------------
 
+// Cross-tab coordination: Signal session state in IndexedDB is shared by all
+// tabs of this origin, and ratchet message keys are single-use — two tabs
+// decrypting the same envelope means the second one can only fail. A Web Lock
+// makes exactly one tab sync at a time; the winner broadcasts so other tabs
+// re-render from the shared history instead of double-decrypting.
+const syncChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("vencord-sync") : null;
+
+syncChannel?.addEventListener("message", () => {
+  if (api.isAuthenticated && myDevice) {
+    void renderMain();
+  }
+});
+
 async function syncInbound(options: { waitMs?: number; signal?: AbortSignal } = {}): Promise<void> {
   if (!signal || !myDevice || polling) {
     return;
   }
 
   polling = true;
+
+  try {
+    if (typeof navigator !== "undefined" && navigator.locks?.request) {
+      await navigator.locks.request("vencord-inbound-sync", () => syncInboundLocked(options));
+    } else {
+      await syncInboundLocked(options);
+    }
+  } finally {
+    polling = false;
+  }
+}
+
+async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSignal } = {}): Promise<void> {
+  if (!signal || !myDevice) {
+    return;
+  }
 
   try {
     const afterSeq = (await store?.getValue<number>("lastAckedSeq")) ?? 0;
@@ -204,9 +234,21 @@ async function syncInbound(options: { waitMs?: number; signal?: AbortSignal } = 
     }
 
     if (maxSeq > afterSeq) {
-      await api.ackMessages(myDevice.id, maxSeq);
+      // Persist the local cursor BEFORE acking: if the ack is lost (server
+      // restart, network blip), the next fetch skips these seqs instead of
+      // reprocessing envelopes whose single-use message keys are spent —
+      // that reprocessing is what produced spurious "could not be decrypted"
+      // bubbles. Redelivered-but-skipped rows are cleaned by the next ack.
       await store?.setValue("lastAckedSeq", maxSeq);
+      syncChannel?.postMessage("history-updated");
       await renderMain();
+
+      try {
+        await api.ackMessages(myDevice.id, maxSeq);
+      } catch {
+        // Best-effort: rows stay on the server but are never refetched
+        // (afterSeq skips them); a later successful ack deletes them.
+      }
     }
 
     if (lastSyncOk !== true) {
@@ -222,8 +264,6 @@ async function syncInbound(options: { waitMs?: number; signal?: AbortSignal } = 
       api.logout();
       renderAuth("Session expired — please sign in again.");
     }
-  } finally {
-    polling = false;
   }
 }
 
@@ -411,6 +451,7 @@ async function sendFileToActivePeer(file: File): Promise<void> {
 
   const encrypted = await encryptAttachment(await file.arrayBuffer());
   const uploaded = await api.uploadBlob(encrypted.ciphertext);
+  const dimensions = file.type.startsWith("image/") ? await readImageDimensions(file) : null;
   const pointer: AttachmentPointer = {
     blobId: uploaded.blobId,
     key: encrypted.key,
@@ -420,6 +461,7 @@ async function sendFileToActivePeer(file: File): Promise<void> {
     mimeType: file.type || "application/octet-stream",
     size: file.size,
     expiresAt: uploaded.expiresAt,
+    ...(dimensions ?? {}),
   };
 
   // Cache our own plaintext locally so the preview works without a refetch.
@@ -447,6 +489,24 @@ async function getAttachmentBytes(pointer: AttachmentPointer): Promise<ArrayBuff
   const plaintextBytes = await decryptAttachment(ciphertext, pointer.key, pointer.iv, pointer.hash);
   await cacheAttachmentBytes(pointer.blobId, plaintextBytes);
   return plaintextBytes;
+}
+
+// Decrypted preview object URLs, kept for the session so re-renders can set
+// an img src synchronously instead of re-reading and re-decoding — the async
+// path is what caused layout (and scroll) jumps on every render.
+const previewUrlCache = new Map<string, string>();
+
+async function getPreviewUrl(pointer: AttachmentPointer): Promise<string> {
+  const cached = previewUrlCache.get(pointer.blobId);
+
+  if (cached) {
+    return cached;
+  }
+
+  const bytes = await getAttachmentBytes(pointer);
+  const url = URL.createObjectURL(new Blob([bytes], { type: pointer.mimeType }));
+  previewUrlCache.set(pointer.blobId, url);
+  return url;
 }
 
 // ---------------------------------------------------------------------------
@@ -675,25 +735,46 @@ async function renderMain(): Promise<void> {
       bubble.append(info);
 
       if (pointer.mimeType.startsWith("image/")) {
-        const preview = el("img", { class: "attachment-preview", alt: pointer.name });
-        // Images load after the scroll position is restored and grow the
-        // list; if the user is pinned near the bottom, keep them there.
-        preview.addEventListener("load", () => {
-          const list = preview.closest(".messages");
-
-          if (list && list.scrollHeight - list.scrollTop - list.clientHeight < 240) {
-            list.scrollTop = list.scrollHeight;
-          }
+        // Known dimensions reserve the exact layout box before the image
+        // loads, so previews never reflow the list; older pointers without
+        // dimensions get a fixed placeholder box for the same reason.
+        const preview = el("img", {
+          class: "attachment-preview",
+          alt: pointer.name,
+          ...(pointer.width && pointer.height
+            ? { width: String(pointer.width), height: String(pointer.height), style: `aspect-ratio: ${pointer.width} / ${pointer.height}` }
+            : { style: "height: 180px; width: 240px; object-fit: cover" }),
         });
-        bubble.append(preview);
-        void getAttachmentBytes(pointer)
-          .then((bytes) => {
-            preview.src = URL.createObjectURL(new Blob([bytes], { type: pointer.mimeType }));
-          })
-          .catch(() => {
-            preview.remove();
-            status.textContent = "Preview unavailable (attachment expired on the server).";
+        // Only dimension-less legacy images can shift layout on load; keep
+        // the user pinned if they were already glued to the bottom. Images
+        // with known dimensions reserve their box exactly — no handler, so
+        // a reader scrolled up is never yanked.
+        if (!(pointer.width && pointer.height)) {
+          preview.addEventListener("load", () => {
+            const list = preview.closest(".messages");
+
+            if (list && list.scrollHeight - list.scrollTop - list.clientHeight < 80) {
+              list.scrollTop = list.scrollHeight;
+            }
           });
+        }
+
+        bubble.append(preview);
+
+        const cachedUrl = previewUrlCache.get(pointer.blobId);
+
+        if (cachedUrl) {
+          preview.src = cachedUrl;
+        } else {
+          void getPreviewUrl(pointer)
+            .then((url) => {
+              preview.src = url;
+            })
+            .catch(() => {
+              preview.remove();
+              status.textContent = "Preview unavailable (attachment expired on the server).";
+            });
+        }
       }
 
       bubble.append(el("div", { class: "attachment-actions" }, downloadButton), status);

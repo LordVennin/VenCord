@@ -17,7 +17,23 @@ export type AttachmentPointer = {
   mimeType: string;
   size: number;
   expiresAt?: string;
+  // Image dimensions, captured at send time so the receiving UI can reserve
+  // exact layout space before the image loads — without this, async preview
+  // loads reflow the conversation and destroy the scroll position.
+  width?: number;
+  height?: number;
 };
+
+export async function readImageDimensions(file: Blob): Promise<{ width: number; height: number } | null> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const dimensions = { width: bitmap.width, height: bitmap.height };
+    bitmap.close();
+    return dimensions;
+  } catch {
+    return null;
+  }
+}
 
 export type EncryptedAttachment = {
   ciphertext: ArrayBuffer;
