@@ -518,6 +518,32 @@ function updateStatusline(): void {
   }
 }
 
+// renderMain fully rebuilds the DOM, so transient UI state (scroll position,
+// composer text, focus) is captured from the outgoing DOM and restored onto
+// the new one — otherwise every inbound message would yank the user around.
+let lastRenderedPeerUsername: string | null = null;
+
+function captureUiState() {
+  const list = document.querySelector<HTMLDivElement>(".messages");
+  const composer = document.querySelector<HTMLInputElement>('.composer input:not([type="file"])');
+  const search = document.querySelector<HTMLInputElement>('input[placeholder="Find user by name…"]');
+
+  return {
+    scroll: list
+      ? { top: list.scrollTop, atBottom: list.scrollTop + list.clientHeight >= list.scrollHeight - 80 }
+      : null,
+    composer: composer
+      ? {
+          value: composer.value,
+          focused: document.activeElement === composer,
+          selectionStart: composer.selectionStart,
+          selectionEnd: composer.selectionEnd,
+        }
+      : null,
+    search: search ? { value: search.value, focused: document.activeElement === search } : null,
+  };
+}
+
 async function renderMain(): Promise<void> {
   const user = api.currentUser;
 
@@ -525,6 +551,7 @@ async function renderMain(): Promise<void> {
     return;
   }
 
+  const uiState = captureUiState();
   const knownContacts = (await store?.getValue<ApiUser[]>("contacts")) ?? [];
   const search = el("input", { placeholder: "Find user by name…" });
   const contactList = el("div", { class: "contact-list" });
@@ -649,6 +676,15 @@ async function renderMain(): Promise<void> {
 
       if (pointer.mimeType.startsWith("image/")) {
         const preview = el("img", { class: "attachment-preview", alt: pointer.name });
+        // Images load after the scroll position is restored and grow the
+        // list; if the user is pinned near the bottom, keep them there.
+        preview.addEventListener("load", () => {
+          const list = preview.closest(".messages");
+
+          if (list && list.scrollHeight - list.scrollTop - list.clientHeight < 240) {
+            list.scrollTop = list.scrollHeight;
+          }
+        });
         bubble.append(preview);
         void getAttachmentBytes(pointer)
           .then((bytes) => {
@@ -799,13 +835,56 @@ async function renderMain(): Promise<void> {
 
     chat.append(header, ...extras, messageList, el("div", { class: "composer" }, attachButton, fileInput, input, sendButton), errorLine);
 
+    const peerChanged = lastRenderedPeerUsername !== activePeer.username;
+    lastRenderedPeerUsername = activePeer.username;
+
+    // Runs after app.replaceChildren below (microtask fires once this task,
+    // including the append, has completed).
     queueMicrotask(() => {
-      messageList.scrollTop = messageList.scrollHeight;
+      const stickToBottom = peerChanged || !uiState.scroll || uiState.scroll.atBottom;
+      messageList.scrollTop = stickToBottom ? messageList.scrollHeight : uiState.scroll!.top;
+
+      if (peerChanged) {
+        input.focus();
+      } else if (uiState.composer) {
+        input.value = uiState.composer.value;
+
+        if (uiState.composer.focused) {
+          input.focus();
+
+          try {
+            input.setSelectionRange(
+              uiState.composer.selectionStart ?? input.value.length,
+              uiState.composer.selectionEnd ?? input.value.length
+            );
+          } catch {
+            // selection restore is best-effort
+          }
+        }
+      }
     });
   }
 
   app.replaceChildren(sidebar, chat);
   updateStatusline();
+
+  if (uiState.search?.value || uiState.search?.focused) {
+    queueMicrotask(() => {
+      const search = document.querySelector<HTMLInputElement>('input[placeholder="Find user by name…"]');
+
+      if (search && uiState.search) {
+        search.value = uiState.search.value;
+
+        if (uiState.search.focused) {
+          search.focus();
+        }
+
+        if (uiState.search.value) {
+          search.dispatchEvent(new Event("input"));
+        }
+      }
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
