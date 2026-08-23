@@ -47,6 +47,11 @@ setInterval(() => blobs.sweepExpired(), 60 * 60 * 1000).unref();
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_LONG_POLL_WAIT_MS = 25_000;
+// Devices that vanish (cleared browser storage, abandoned installs) would
+// otherwise pile up forever, bloating every sender's fan-out and the Verify
+// panel. Idle devices are retired on the owner's next device registration.
+const DEVICE_IDLE_REVOKE_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_ACTIVE_DEVICES_PER_USER = 8;
 
 // Production single-process mode: when the built web app exists (or
 // WEB_DIST_DIR points at one), this server also serves it, so a deployment
@@ -174,6 +179,31 @@ function requireOwnedDevice(session: AuthenticatedSession, deviceId: string) {
   }
 
   return device;
+}
+
+// Revokes a user's idle devices and enforces the per-user active-device cap
+// (oldest-seen first), purging each retired device's bundle, prekey pool,
+// and undelivered mail. Never touches the device being kept.
+function pruneStaleDevices(userId: string, keepDeviceId: string): void {
+  const active = devices.listActiveByUserId(userId);
+  const idleCutoff = Date.now() - DEVICE_IDLE_REVOKE_MS;
+  const toRevoke = active.filter((device) => device.id !== keepDeviceId && device.lastSeenAt.getTime() < idleCutoff);
+  const remaining = active.filter((device) => !toRevoke.includes(device));
+
+  if (remaining.length > MAX_ACTIVE_DEVICES_PER_USER) {
+    toRevoke.push(
+      ...remaining
+        .filter((device) => device.id !== keepDeviceId)
+        .sort((a, b) => a.lastSeenAt.getTime() - b.lastSeenAt.getTime())
+        .slice(0, remaining.length - MAX_ACTIVE_DEVICES_PER_USER)
+    );
+  }
+
+  for (const device of toRevoke) {
+    devices.revokeByIdAndUserId(device.id, userId);
+    prekeys.deleteAllForDevice(device.id);
+    mailbox.deleteAllForDevice(device.id);
+  }
 }
 
 function serializeDevice(device: { id: string; deviceName: string; createdAt: Date; lastSeenAt: Date }) {
@@ -328,6 +358,7 @@ route("POST", "/devices", async ({ req, res }) => {
     deviceName: typeof body.deviceName === "string" && body.deviceName.trim() ? body.deviceName : "Unnamed device",
   });
 
+  pruneStaleDevices(session.userId, device.id);
   sendJson(res, created ? 201 : 200, { device: serializeDevice(device) });
 });
 

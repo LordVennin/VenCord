@@ -187,6 +187,11 @@ export class PrekeyRepository {
     }
   }
 
+  deleteAllForDevice(deviceId: string): void {
+    this.db.prepare("DELETE FROM one_time_prekeys WHERE device_id = ?").run(deviceId);
+    this.db.prepare("DELETE FROM device_signal_bundles WHERE device_id = ?").run(deviceId);
+  }
+
   hasBundle(deviceId: string): boolean {
     return (
       this.db.prepare("SELECT device_id FROM device_signal_bundles WHERE device_id = ?").get(deviceId) !== undefined

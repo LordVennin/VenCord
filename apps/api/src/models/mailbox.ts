@@ -148,6 +148,11 @@ export class MailboxRepository {
     }));
   }
 
+  deleteAllForDevice(recipientDeviceId: string): number {
+    const result = this.db.prepare("DELETE FROM mailbox_messages WHERE recipient_device_id = ?").run(recipientDeviceId);
+    return Number(result.changes);
+  }
+
   deleteUpTo(recipientDeviceId: string, upToSeq: number): number {
     const result = this.db
       .prepare("DELETE FROM mailbox_messages WHERE recipient_device_id = ? AND seq <= ?")
