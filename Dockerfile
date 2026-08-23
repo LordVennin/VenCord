@@ -16,7 +16,7 @@ ENV NODE_ENV=production \
 COPY --from=build /app/apps/api/src ./apps/api/src
 COPY --from=build /app/apps/api/package.json ./apps/api/
 COPY --from=build /app/apps/web/dist ./apps/web/dist
-# Mount a persistent volume at /data or the database resets on redeploy.
-VOLUME /data
+# Mount a persistent volume (e.g. a Railway Volume) at /data or the
+# database resets on every redeploy.
 EXPOSE 3001
 CMD ["node", "--experimental-strip-types", "apps/api/src/index.ts"]
