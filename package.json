@@ -8,6 +8,7 @@
   "scripts": {
     "dev:api": "npm run start --workspace api",
     "dev:web": "npm run dev --workspace web",
+    "prod": "npm run build --workspace web && npm run start --workspace api",
     "test": "npm test --workspaces --if-present",
     "test:e2e": "node --experimental-strip-types --test tests/e2e-roundtrip.test.ts",
     "typecheck": "npm run typecheck --workspaces --if-present"

@@ -101,6 +101,29 @@ a leading dot allows a whole suffix. Remember a tunnel is the public internet:
 set a real `JWT_SECRET`, and consider Cloudflare Access if you want to gate who can even
 reach the app (registration is otherwise open to anyone with the URL).
 
+## Deploying (hosted server)
+
+Production is a **single process**: build the web app once and the API serves it, with the
+client calling same-origin `/api/*` — no Vite, no proxy, no tunnel required.
+
+```bash
+npm run prod        # builds apps/web/dist, then starts the API serving it on :3001
+```
+
+Or use the included `Dockerfile` (multi-stage: builds the web app, runs the API):
+
+- **Railway / Fly.io** (easiest): point them at the repo — both auto-detect the Dockerfile.
+  Attach a **persistent volume mounted at `/data`** (the SQLite database lives there;
+  without a volume every redeploy wipes accounts and keys) and set `JWT_SECRET` to a long
+  random value. The platform gives you HTTPS on its domain automatically.
+- **Any VPS** (Hetzner, DigitalOcean, …): `docker build -t vencord . && docker run -d
+  -p 127.0.0.1:3001:3001 -v vencord-data:/data -e JWT_SECRET=… vencord`, then put Caddy or
+  nginx in front for HTTPS, or a named Cloudflare tunnel.
+
+Requirements for any host: Node ≥ 22.5 (for `node:sqlite`) if running without Docker, a
+persistent disk, and no idle spin-down (sleeping hosts kill the event stream and cold-start
+every conversation). Serverless platforms don't fit this app.
+
 ## Tests
 
 ```bash

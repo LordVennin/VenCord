@@ -1,0 +1,22 @@
+FROM node:22-alpine AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+COPY apps/api/package.json apps/api/
+COPY apps/web/package.json apps/web/
+RUN npm ci
+COPY . .
+RUN npm run build --workspace web
+
+FROM node:22-alpine
+WORKDIR /app
+ENV NODE_ENV=production \
+    API_HOST=0.0.0.0 \
+    PORT=3001 \
+    DATABASE_PATH=/data/api.sqlite
+COPY --from=build /app/apps/api/src ./apps/api/src
+COPY --from=build /app/apps/api/package.json ./apps/api/
+COPY --from=build /app/apps/web/dist ./apps/web/dist
+# Mount a persistent volume at /data or the database resets on redeploy.
+VOLUME /data
+EXPOSE 3001
+CMD ["node", "--experimental-strip-types", "apps/api/src/index.ts"]

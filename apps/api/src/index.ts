@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { extname, join, resolve as resolvePath } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { createSessionToken, requireAuth, type AuthenticatedSession } from "./auth.ts";
 import { createDatabase } from "./db.ts";
@@ -37,6 +40,56 @@ const eventBus = new DeviceEventBus();
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_LONG_POLL_WAIT_MS = 25_000;
+
+// Production single-process mode: when the built web app exists (or
+// WEB_DIST_DIR points at one), this server also serves it, so a deployment
+// is one process on one port with the client calling same-origin /api/*.
+const webDistDir = resolvePath(
+  process.env.WEB_DIST_DIR ?? fileURLToPath(new URL("../../web/dist", import.meta.url))
+);
+const serveWebApp = existsSync(join(webDistDir, "index.html"));
+
+const STATIC_MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".json": "application/json",
+  ".webmanifest": "application/manifest+json",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+function serveStaticFile(req: IncomingMessage, res: ServerResponse, pathname: string): boolean {
+  if (!serveWebApp || (req.method !== "GET" && req.method !== "HEAD")) {
+    return false;
+  }
+
+  const requested = resolvePath(join(webDistDir, pathname === "/" ? "index.html" : decodeURIComponent(pathname)));
+
+  // SPA fallback: unknown paths (and anything escaping the dist dir) get
+  // index.html so client-side state survives reloads on any URL.
+  const filePath =
+    requested.startsWith(webDistDir) && existsSync(requested) && statSync(requested).isFile()
+      ? requested
+      : join(webDistDir, "index.html");
+
+  const isHashedAsset = filePath.includes(`${join(webDistDir, "assets")}`);
+  res.writeHead(200, {
+    "Content-Type": STATIC_MIME_TYPES[extname(filePath)] ?? "application/octet-stream",
+    "Cache-Control": isHashedAsset ? "public, max-age=31536000, immutable" : "no-cache",
+  });
+
+  if (req.method === "HEAD") {
+    res.end();
+    return true;
+  }
+
+  createReadStream(filePath).pipe(res);
+  return true;
+}
 
 class HttpError extends Error {
   readonly status: number;
@@ -487,12 +540,17 @@ const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 
+    // API routes answer both bare (/health — dev proxy strips /api) and
+    // prefixed (/api/health — browsers in single-process production mode).
+    const isApiPrefixed = url.pathname === "/api" || url.pathname.startsWith("/api/");
+    const routePath = isApiPrefixed ? url.pathname.slice("/api".length) || "/" : url.pathname;
+
     for (const candidate of routes) {
       if (candidate.method !== req.method) {
         continue;
       }
 
-      const match = url.pathname.match(candidate.pattern);
+      const match = routePath.match(candidate.pattern);
 
       if (!match) {
         continue;
@@ -504,6 +562,10 @@ const server = createServer(async (req, res) => {
       });
 
       await candidate.handler({ req, res, params, url });
+      return;
+    }
+
+    if (!isApiPrefixed && serveStaticFile(req, res, url.pathname)) {
       return;
     }
 
@@ -521,4 +583,5 @@ const server = createServer(async (req, res) => {
 
 server.listen(port, host, () => {
   console.log(`API listening on http://${host}:${port}`);
+  console.log(serveWebApp ? `Serving web app from ${webDistDir}` : "Web app dist not found — API-only mode (use the Vite dev server for the UI).");
 });
