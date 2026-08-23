@@ -97,5 +97,22 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_mailbox_recipient ON mailbox_messages (recipient_device_id, seq);
   `);
 
+  // Encrypted attachment blobs: metadata here, ciphertext files on disk next
+  // to the database (so both live on the same persistent volume).
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS blobs (
+      id TEXT PRIMARY KEY,
+      owner_user_id TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      FOREIGN KEY (owner_user_id) REFERENCES users (id)
+    );
+  `);
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_blobs_owner ON blobs (owner_user_id);
+  `);
+
   return db;
 }

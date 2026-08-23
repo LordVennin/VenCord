@@ -1,4 +1,12 @@
 import { ApiClient, ApiError, type ApiDevice, type ApiUser } from "./api.ts";
+import {
+  MAX_ATTACHMENT_BYTES,
+  decryptAttachment,
+  encryptAttachment,
+  formatFileSize,
+  type AttachmentPointer,
+} from "./attachments.ts";
+import { decodePayload, encodePayload, type MessagePayload } from "./payload.ts";
 import { SignalService } from "./signal/service.ts";
 import { IndexedDbBackend, SignalProtocolStore } from "./signal/store.ts";
 
@@ -7,6 +15,7 @@ type HistoryEntry = {
   text: string;
   at: string;
   failed?: boolean;
+  attachment?: AttachmentPointer;
 };
 
 // SSE is the primary delivery signal. When the stream is down (flaky
@@ -155,8 +164,20 @@ async function syncInbound(options: { waitMs?: number; signal?: AbortSignal } = 
     for (const message of messages) {
       try {
         const plaintext = await signal.decryptFrom(message.senderDeviceId, message.messageType, message.body);
-        await appendHistory(message.senderUsername, { direction: "in", text: plaintext, at: message.createdAt });
-        maybeNotify(message.senderUsername, plaintext);
+        const payload = decodePayload(plaintext);
+
+        if (payload.kind === "attachment") {
+          await appendHistory(message.senderUsername, {
+            direction: "in",
+            text: payload.caption ?? payload.attachment.name,
+            attachment: payload.attachment,
+            at: message.createdAt,
+          });
+          maybeNotify(message.senderUsername, `📎 ${payload.attachment.name}`);
+        } else {
+          await appendHistory(message.senderUsername, { direction: "in", text: payload.text, at: message.createdAt });
+          maybeNotify(message.senderUsername, payload.text);
+        }
       } catch (error) {
         if (SignalService.isIdentityChangeError(error)) {
           // The sender's identity key changed. Do NOT ack this message — hold
@@ -342,7 +363,7 @@ function startEventStream(): void {
 // Sending
 // ---------------------------------------------------------------------------
 
-async function sendToActivePeer(text: string): Promise<void> {
+async function sendPayloadToActivePeer(payload: MessagePayload, historyEntry: Omit<HistoryEntry, "direction" | "at">): Promise<void> {
   if (!signal || !myDevice || !activePeer) {
     return;
   }
@@ -354,11 +375,12 @@ async function sendToActivePeer(text: string): Promise<void> {
     throw new Error(`${activePeer.username} has no devices with published keys yet.`);
   }
 
+  const plaintext = encodePayload(payload);
   const encrypted = [];
 
   for (const target of targets) {
     try {
-      encrypted.push(await signal.encryptTo(activePeer.username, target.id, text));
+      encrypted.push(await signal.encryptTo(activePeer.username, target.id, plaintext));
     } catch (error) {
       if (SignalService.isIdentityChangeError(error)) {
         identityAlerts.set(activePeer.username, target.id);
@@ -371,7 +393,60 @@ async function sendToActivePeer(text: string): Promise<void> {
   }
 
   await api.sendMessages(myDevice.id, encrypted);
-  await appendHistory(activePeer.username, { direction: "out", text, at: new Date().toISOString() });
+  await appendHistory(activePeer.username, { direction: "out", at: new Date().toISOString(), ...historyEntry });
+}
+
+async function sendTextToActivePeer(text: string): Promise<void> {
+  await sendPayloadToActivePeer({ v: 1, kind: "text", text }, { text });
+}
+
+async function sendFileToActivePeer(file: File): Promise<void> {
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    throw new Error(`Files are limited to ${formatFileSize(MAX_ATTACHMENT_BYTES)} for now (${file.name} is ${formatFileSize(file.size)}).`);
+  }
+
+  if (file.size === 0) {
+    throw new Error(`${file.name} is empty.`);
+  }
+
+  const encrypted = await encryptAttachment(await file.arrayBuffer());
+  const uploaded = await api.uploadBlob(encrypted.ciphertext);
+  const pointer: AttachmentPointer = {
+    blobId: uploaded.blobId,
+    key: encrypted.key,
+    iv: encrypted.iv,
+    hash: encrypted.hash,
+    name: file.name,
+    mimeType: file.type || "application/octet-stream",
+    size: file.size,
+    expiresAt: uploaded.expiresAt,
+  };
+
+  // Cache our own plaintext locally so the preview works without a refetch.
+  await cacheAttachmentBytes(pointer.blobId, await file.arrayBuffer());
+  await sendPayloadToActivePeer({ v: 1, kind: "attachment", attachment: pointer }, { text: file.name, attachment: pointer });
+}
+
+// ---------------------------------------------------------------------------
+// Attachment fetch/decrypt with a local plaintext cache: once downloaded, a
+// file stays available in IndexedDB even after the server-side blob expires.
+// ---------------------------------------------------------------------------
+
+async function cacheAttachmentBytes(blobId: string, bytes: ArrayBuffer): Promise<void> {
+  await store?.setValue(`blobcache:${blobId}`, bytes);
+}
+
+async function getAttachmentBytes(pointer: AttachmentPointer): Promise<ArrayBuffer> {
+  const cached = await store?.getValue<ArrayBuffer>(`blobcache:${pointer.blobId}`);
+
+  if (cached) {
+    return cached;
+  }
+
+  const ciphertext = await api.downloadBlob(pointer.blobId);
+  const plaintextBytes = await decryptAttachment(ciphertext, pointer.key, pointer.iv, pointer.hash);
+  await cacheAttachmentBytes(pointer.blobId, plaintextBytes);
+  return plaintextBytes;
 }
 
 // ---------------------------------------------------------------------------
@@ -529,22 +604,73 @@ async function renderMain(): Promise<void> {
     chat.append(el("div", { class: "empty" }, "Search for a user to start an encrypted conversation."));
   } else {
     const history = await loadHistory(activePeer.username);
-    const messageList = el(
-      "div",
-      { class: "messages" },
-      ...history.map((entry) =>
-        el(
-          "div",
-          { class: `msg${entry.direction === "out" ? " mine" : ""}${entry.failed ? " failed" : ""}` },
-          el("div", { class: "meta" }, `${entry.direction === "out" ? "you" : activePeer!.username} · ${new Date(entry.at).toLocaleTimeString()}`),
-          entry.text
-        )
-      )
-    );
+
+    const renderEntry = (entry: HistoryEntry): HTMLElement => {
+      const bubble = el(
+        "div",
+        { class: `msg${entry.direction === "out" ? " mine" : ""}${entry.failed ? " failed" : ""}` },
+        el("div", { class: "meta" }, `${entry.direction === "out" ? "you" : activePeer!.username} · ${new Date(entry.at).toLocaleTimeString()}`)
+      );
+
+      if (!entry.attachment) {
+        bubble.append(entry.text);
+        return bubble;
+      }
+
+      const pointer = entry.attachment;
+      const info = el("div", { class: "attachment-info" }, `📎 ${pointer.name}`, el("small", {}, ` ${formatFileSize(pointer.size)}`));
+      const downloadButton = el("button", { class: "ghost attachment-download" }, "Download");
+      const status = el("div", { class: "meta attachment-status" });
+
+      downloadButton.addEventListener("click", () => {
+        void (async () => {
+          status.textContent = "";
+
+          try {
+            const bytes = await getAttachmentBytes(pointer);
+            const url = URL.createObjectURL(new Blob([bytes], { type: pointer.mimeType }));
+            const anchor = el("a", { href: url, download: pointer.name });
+            document.body.append(anchor);
+            anchor.click();
+            anchor.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 60_000);
+          } catch (error) {
+            status.textContent =
+              error instanceof ApiError && error.code === "BLOB_NOT_FOUND"
+                ? "Expired on the server — ask the sender to re-send it."
+                : error instanceof Error
+                  ? error.message
+                  : "Download failed.";
+          }
+        })();
+      });
+
+      bubble.append(info);
+
+      if (pointer.mimeType.startsWith("image/")) {
+        const preview = el("img", { class: "attachment-preview", alt: pointer.name });
+        bubble.append(preview);
+        void getAttachmentBytes(pointer)
+          .then((bytes) => {
+            preview.src = URL.createObjectURL(new Blob([bytes], { type: pointer.mimeType }));
+          })
+          .catch(() => {
+            preview.remove();
+            status.textContent = "Preview unavailable (attachment expired on the server).";
+          });
+      }
+
+      bubble.append(el("div", { class: "attachment-actions" }, downloadButton), status);
+      return bubble;
+    };
+
+    const messageList = el("div", { class: "messages" }, ...history.map(renderEntry));
 
     const input = el("input", { placeholder: `Message @${activePeer.username}` });
     const sendButton = el("button", {}, "Send");
     const errorLine = el("div", { class: "error" });
+    const fileInput = el("input", { type: "file", style: "display: none" });
+    const attachButton = el("button", { class: "ghost", title: "Send an encrypted file (10 MB max)" }, "📎");
 
     const submit = async () => {
       const text = input.value.trim();
@@ -557,7 +683,7 @@ async function renderMain(): Promise<void> {
       errorLine.textContent = "";
 
       try {
-        await sendToActivePeer(text);
+        await sendTextToActivePeer(text);
         input.value = "";
         await renderMain();
       } catch (error) {
@@ -572,6 +698,31 @@ async function renderMain(): Promise<void> {
       if (event.key === "Enter") {
         void submit();
       }
+    });
+
+    attachButton.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", () => {
+      const file = fileInput.files?.[0];
+      fileInput.value = "";
+
+      if (!file) {
+        return;
+      }
+
+      attachButton.setAttribute("disabled", "true");
+      attachButton.textContent = "⏳";
+      errorLine.textContent = "";
+
+      void (async () => {
+        try {
+          await sendFileToActivePeer(file);
+          await renderMain();
+        } catch (error) {
+          errorLine.textContent = error instanceof Error ? error.message : "Attachment failed.";
+          attachButton.removeAttribute("disabled");
+          attachButton.textContent = "📎";
+        }
+      })();
     });
 
     const verifyButton = el("button", { class: "ghost" }, showSafetyNumbers ? "Hide verification" : "Verify");
@@ -646,7 +797,7 @@ async function renderMain(): Promise<void> {
       })();
     }
 
-    chat.append(header, ...extras, messageList, el("div", { class: "composer" }, input, sendButton), errorLine);
+    chat.append(header, ...extras, messageList, el("div", { class: "composer" }, attachButton, fileInput, input, sendButton), errorLine);
 
     queueMicrotask(() => {
       messageList.scrollTop = messageList.scrollHeight;

@@ -151,6 +151,12 @@ npm run typecheck   # tsc across both workspaces
   device when its mailbox gains messages; no message content travels over it. The client
   syncs on every ping and on every (re)connect, with a slow fallback poll as a safety net —
   so a dropped stream delays delivery but can never lose anything.
+- **Attachments.** Files are encrypted client-side with a one-off AES-256-GCM key; the
+  ciphertext goes to the `/blobs` store (opaque to the server) and the key + a ciphertext
+  hash travel inside the ratchet-encrypted message, so recipients verify integrity before
+  decrypting. Limits: 10 MB per file, 100 MB live storage per user, blobs expire after
+  14 days (recipients keep downloaded copies in their local cache, so expiry only affects
+  re-downloads). Images render inline; everything else gets a download button.
 - **Sessions.** Entirely libsignal's problem. There is no server-side session state, no
   session-ref matching, no quarantine, no recovery machinery.
 
@@ -161,5 +167,7 @@ npm run typecheck   # tsc across both workspaces
 - No signed-prekey rotation schedule yet (one-time prekeys do replenish on login).
 - Sending to your *own* other devices (multi-device self-sync) is not implemented; each
   device keeps its own history.
+- Attachments are capped at 10 MB (single-shot in-memory encryption). Large files (game
+  builds, mods) need chunked streaming crypto and object storage (e.g. R2) — planned.
 - An undecryptable inbound message is recorded as a gap and skipped — by design; message
   keys are single-use and there is nothing to "recover".

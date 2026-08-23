@@ -266,6 +266,42 @@ input:focus {
   padding: 12px 16px 16px;
 }
 
+.attachment-info {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.attachment-info small {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.msg.mine .attachment-info small {
+  color: #cdd2fb;
+}
+
+.attachment-preview {
+  display: block;
+  max-width: 100%;
+  max-height: 260px;
+  border-radius: 6px;
+  margin-top: 6px;
+}
+
+.attachment-actions {
+  margin-top: 6px;
+}
+
+.attachment-download {
+  padding: 4px 10px;
+  font-size: 13px;
+  border: 1px solid var(--text-muted);
+}
+
+.attachment-status {
+  margin-top: 4px;
+}
+
 .empty {
   margin: auto;
   color: var(--text-muted);

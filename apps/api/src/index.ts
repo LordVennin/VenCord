@@ -27,6 +27,9 @@ import {
   validateOneTimePreKeysInput,
   validateSignalBundleInput,
 } from "./models/prekeys.ts";
+import { BlobQuotaError, BlobRepository, MAX_BLOB_BYTES } from "./models/blobs.ts";
+import { resolveDatabasePath } from "./db.ts";
+import { dirname } from "node:path";
 
 const port = Number(process.env.API_PORT ?? process.env.PORT ?? 3001);
 const host = process.env.API_HOST ?? "127.0.0.1";
@@ -37,6 +40,10 @@ const devices = new DeviceRepository(db);
 const prekeys = new PrekeyRepository(db);
 const mailbox = new MailboxRepository(db);
 const eventBus = new DeviceEventBus();
+const blobs = new BlobRepository(db, process.env.BLOB_DIR ?? join(dirname(resolveDatabasePath()), "blobs"));
+
+blobs.sweepExpired();
+setInterval(() => blobs.sweepExpired(), 60 * 60 * 1000).unref();
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_LONG_POLL_WAIT_MS = 25_000;
@@ -133,6 +140,26 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   } catch {
     throw new HttpError(400, "INVALID_JSON", "Request body must be valid JSON.");
   }
+}
+
+// Streams a raw (non-JSON) body with the size cap enforced mid-stream, so an
+// oversized upload is rejected without buffering the whole thing.
+async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  for await (const chunk of req) {
+    const buffer = chunk as Buffer;
+    totalBytes += buffer.length;
+
+    if (totalBytes > maxBytes) {
+      throw new HttpError(413, "BLOB_TOO_LARGE", `Attachments are limited to ${Math.round(maxBytes / 1024 / 1024)} MB.`);
+    }
+
+    chunks.push(buffer);
+  }
+
+  return Buffer.concat(chunks);
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -511,6 +538,48 @@ route("DELETE", "/devices/:deviceId/messages", ({ req, res, params, url }) => {
 });
 
 // ---------------------------------------------------------------------------
+// Attachment blobs (opaque ciphertext; keys travel inside Signal messages)
+// ---------------------------------------------------------------------------
+
+route("POST", "/blobs", async ({ req, res }) => {
+  const session = requireAuth(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const bytes = await readRawBody(req, MAX_BLOB_BYTES);
+
+  if (bytes.length === 0) {
+    throw new HttpError(400, "EMPTY_BLOB", "Attachment body is empty.");
+  }
+
+  const stored = blobs.create(session.userId, bytes);
+  sendJson(res, 201, { blobId: stored.id, size: stored.size, expiresAt: stored.expiresAt });
+});
+
+route("GET", "/blobs/:blobId", ({ req, res, params }) => {
+  const session = requireAuth(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const bytes = blobs.read(params.blobId);
+
+  if (!bytes) {
+    throw new HttpError(404, "BLOB_NOT_FOUND", "Attachment not found or expired.");
+  }
+
+  res.writeHead(200, {
+    "Content-Type": "application/octet-stream",
+    "Content-Length": bytes.length,
+    "Cache-Control": "private, max-age=86400",
+  });
+  res.end(bytes);
+});
+
+// ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
 
@@ -530,6 +599,10 @@ function toHttpError(error: unknown): HttpError {
 
   if (error instanceof DuplicateUsernameError) {
     return new HttpError(409, "USERNAME_TAKEN", error.message);
+  }
+
+  if (error instanceof BlobQuotaError) {
+    return new HttpError(413, "BLOB_QUOTA_EXCEEDED", error.message);
   }
 
   console.error("Unhandled request error:", error);

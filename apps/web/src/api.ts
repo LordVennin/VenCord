@@ -163,6 +163,41 @@ export class ApiClient {
     return response;
   }
 
+  async uploadBlob(ciphertext: ArrayBuffer): Promise<{ blobId: string; size: number; expiresAt: string }> {
+    const response = await fetch("/api/blobs", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+      body: ciphertext,
+    });
+
+    const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+
+    if (!response.ok) {
+      throw new ApiError(
+        response.status,
+        typeof payload.code === "string" ? payload.code : "UNKNOWN",
+        typeof payload.message === "string" ? payload.message : `Upload failed with status ${response.status}`
+      );
+    }
+
+    return payload as { blobId: string; size: number; expiresAt: string };
+  }
+
+  async downloadBlob(blobId: string): Promise<ArrayBuffer> {
+    const response = await fetch(`/api/blobs/${encodeURIComponent(blobId)}`, {
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+    });
+
+    if (!response.ok) {
+      throw new ApiError(response.status, response.status === 404 ? "BLOB_NOT_FOUND" : "UNKNOWN", "Attachment unavailable.");
+    }
+
+    return response.arrayBuffer();
+  }
+
   // waitMs > 0 long-polls: the server holds the response until mail arrives
   // or the wait elapses, so callers get instant delivery without a stream.
   fetchMessages(

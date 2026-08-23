@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
 
+import { decryptAttachment, encryptAttachment } from "../apps/web/src/attachments.ts";
 import { SignalService } from "../apps/web/src/signal/service.ts";
 import { MapBackend, SignalProtocolStore } from "../apps/web/src/signal/store.ts";
 
@@ -264,6 +265,63 @@ test("long-poll holds until mail arrives, then answers immediately", async () =>
     result.messages[0].body
   );
   assert.equal(plaintext, "instant via long-poll");
+});
+
+test("attachments roundtrip encrypted, verify integrity, and enforce the size cap", async () => {
+  const olivia = await createActor("olivia");
+  const pete = await createActor("pete");
+
+  // A recognizable binary payload (not valid UTF-8, exercises raw bytes).
+  const original = new Uint8Array(256 * 1024);
+  for (let i = 0; i < original.length; i += 1) {
+    original[i] = (i * 31 + 7) % 256;
+  }
+
+  const encrypted = await encryptAttachment(original.buffer);
+  const uploadResponse = await fetch(`${API_BASE}/blobs`, {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream", Authorization: `Bearer ${olivia.token}` },
+    body: encrypted.ciphertext,
+  });
+  assert.equal(uploadResponse.status, 201);
+  const uploaded = (await uploadResponse.json()) as { blobId: string; expiresAt: string };
+
+  // The pointer travels through the ratchet like any message.
+  const pointerPayload = JSON.stringify({
+    v: 1,
+    kind: "attachment",
+    attachment: { blobId: uploaded.blobId, key: encrypted.key, iv: encrypted.iv, hash: encrypted.hash, name: "mod.bin", mimeType: "application/octet-stream", size: original.length },
+  });
+  await deliver(olivia, pete, pointerPayload);
+  const inbox = await receiveAll(pete, 0);
+  const received = JSON.parse(inbox.texts[0]);
+  assert.equal(received.kind, "attachment");
+
+  // Pete downloads and decrypts; bytes must match exactly.
+  const downloadResponse = await fetch(`${API_BASE}/blobs/${received.attachment.blobId}`, {
+    headers: { Authorization: `Bearer ${pete.token}` },
+  });
+  assert.equal(downloadResponse.status, 200);
+  const ciphertext = await downloadResponse.arrayBuffer();
+  const decrypted = await decryptAttachment(ciphertext, received.attachment.key, received.attachment.iv, received.attachment.hash);
+  assert.deepEqual(new Uint8Array(decrypted), original);
+
+  // A tampered ciphertext must fail the integrity check, not decrypt.
+  const tampered = new Uint8Array(ciphertext.slice(0));
+  tampered[100] ^= 0xff;
+  await assert.rejects(
+    () => decryptAttachment(tampered.buffer, received.attachment.key, received.attachment.iv, received.attachment.hash),
+    /integrity/i
+  );
+
+  // Over the 10 MB cap → rejected with 413.
+  const oversized = new Uint8Array(10 * 1024 * 1024 + 1);
+  const rejected = await fetch(`${API_BASE}/blobs`, {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream", Authorization: `Bearer ${olivia.token}` },
+    body: oversized,
+  });
+  assert.equal(rejected.status, 413);
 });
 
 test("safety numbers match on both sides after a session is established", async () => {
