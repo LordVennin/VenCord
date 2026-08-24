@@ -80,6 +80,7 @@ type Actor = {
   deviceId: string;
   token: string;
   signal: SignalService;
+  store: SignalProtocolStore;
   api: ReturnType<typeof clientFor>;
 };
 
@@ -99,7 +100,7 @@ async function createActor(username: string): Promise<Actor> {
   await signal.rememberLocalDeviceId(deviceId);
   await signal.ensurePublishedBundle(deviceId, false, 0);
 
-  return { username, deviceId, token: tokenRef.token, signal, api };
+  return { username, deviceId, token: tokenRef.token, signal, store, api };
 }
 
 async function deliver(from: Actor, to: Actor, text: string): Promise<void> {
@@ -377,6 +378,58 @@ test("an identity change is rejected until explicitly accepted, then messages fl
   assert.notEqual(newSafetyNumber, originalSafetyNumber, "safety number must change with the identity");
 });
 
+test("a desynced ratchet self-heals via automatic session reset", async () => {
+  const uma = await createActor("uma");
+  const vik = await createActor("vik");
+
+  await deliver(vik, uma, "first");
+  const umaInbox1 = await receiveAll(uma, 0);
+  await deliver(uma, vik, "second");
+  const vikInbox1 = await receiveAll(vik, 0);
+
+  // Simulate a mobile browser killed before persisting ratchet state:
+  // snapshot vik's session, let the conversation advance, then roll back.
+  const address = `${uma.deviceId}.1`;
+  const snapshot = await vik.store.loadSession(address);
+  assert.ok(snapshot, "session snapshot should exist");
+  await deliver(vik, uma, "third");
+  const umaInbox2 = await receiveAll(uma, umaInbox1.maxSeq);
+  assert.deepEqual(umaInbox2.texts, ["third"]);
+  await vik.store.storeSession(address, snapshot!);
+
+  // vik now sends from the rewound ratchet — uma must fail to decrypt.
+  const rolledBack = await vik.signal.encryptTo("uma", uma.deviceId, "post-rollback");
+  await vik.api.request("POST", "/messages", { senderDeviceId: vik.deviceId, messages: [rolledBack] });
+  const umaMail = (await uma.api.request(
+    "GET",
+    `/devices/${uma.deviceId}/messages?afterSeq=${umaInbox2.maxSeq}`
+  )) as { messages: Array<{ seq: number; senderDeviceId: string; messageType: number; body: string }> };
+  const broken = umaMail.messages[umaMail.messages.length - 1];
+  await assert.rejects(
+    () => uma.signal.decryptFrom(broken.senderDeviceId, broken.messageType, broken.body),
+    "rewound ratchet must not decrypt"
+  );
+
+  // Recovery: uma resets the session and sends a control ping — a fresh
+  // prekey bootstrap that vik's client promotes.
+  await uma.signal.resetSession(vik.deviceId);
+  const ping = await uma.signal.encryptTo("vik", vik.deviceId, JSON.stringify({ v: 1, kind: "control", action: "session-reset" }));
+  assert.equal(ping.messageType, 3, "recovery ping must be a prekey bootstrap");
+  await uma.api.request("POST", "/messages", { senderDeviceId: uma.deviceId, messages: [ping] });
+  const vikInbox2 = await receiveAll(vik, vikInbox1.maxSeq);
+  assert.ok(vikInbox2.texts.some((text) => text.includes("session-reset")));
+
+  // The conversation is healed: vik's next message decrypts normally.
+  await deliver(vik, uma, "after-heal");
+  const umaMail2 = (await uma.api.request(
+    "GET",
+    `/devices/${uma.deviceId}/messages?afterSeq=${broken.seq}`
+  )) as { messages: Array<{ senderDeviceId: string; messageType: number; body: string }> };
+  const healed = umaMail2.messages[umaMail2.messages.length - 1];
+  const plaintext = await uma.signal.decryptFrom(healed.senderDeviceId, healed.messageType, healed.body);
+  assert.equal(plaintext, "after-heal");
+});
+
 test("user search matches substrings, not just prefixes", async () => {
   const tara = await createActor("tara_the_tester");
   const umberto = await createActor("umberto");
@@ -393,6 +446,18 @@ test("user search matches substrings, not just prefixes", async () => {
     (byMiddle.users as Array<{ username: string }>).some((user) => user.username === "umberto"),
     "substring of another user should match"
   );
+});
+
+test("re-registering with the same installation reuses the device", async () => {
+  const wes = await createActor("wes");
+
+  const first = await wes.api.request("POST", "/devices", { deviceName: "laptop", installationId: "wes-install-fixed" });
+  const second = await wes.api.request("POST", "/devices", { deviceName: "laptop", installationId: "wes-install-fixed" });
+  assert.equal(first.device.id, second.device.id, "same installation must resolve to the same device");
+
+  // createActor already registered one device; the two calls above add one.
+  const listing = await wes.api.request("GET", "/users/wes/devices");
+  assert.equal((listing.devices as unknown[]).length, 2, "no duplicate devices per installation");
 });
 
 test("stale device accumulation is capped per user", async () => {

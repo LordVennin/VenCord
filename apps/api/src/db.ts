@@ -49,6 +49,28 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_devices_user ON devices (user_id);
   `);
 
+  // One active device per (user, installation): createOrReturnActive's
+  // INSERT OR IGNORE depends on this uniqueness to reuse devices — without
+  // it every login minted a fresh device, splitting one client across many
+  // device identities. Existing duplicates are revoked (keeping the most
+  // recently seen) before the partial unique index is created.
+  db.exec(`
+    UPDATE devices SET revoked_at = '${new Date().toISOString()}'
+    WHERE revoked_at IS NULL AND installation_id IS NOT NULL AND id NOT IN (
+      SELECT id FROM (
+        SELECT id, MAX(last_seen_at) FROM devices
+        WHERE revoked_at IS NULL AND installation_id IS NOT NULL
+        GROUP BY user_id, installation_id
+      )
+    );
+  `);
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_user_installation
+    ON devices (user_id, installation_id)
+    WHERE revoked_at IS NULL;
+  `);
+
   // Signal prekey bundles: the server only stores public material, opaque to it.
   db.exec(`
     CREATE TABLE IF NOT EXISTS device_signal_bundles (
