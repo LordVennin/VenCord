@@ -176,8 +176,10 @@ export class UserRepository {
     const limit = Math.max(1, Math.min(50, Math.trunc(options.limit) || 10));
     const cursor = options.cursor ? normalizeUsername(options.cursor) : null;
     const excludeUserId = options.excludeUserId?.trim() || null;
-    const usernamePrefixPattern = `${normalizedQuery}%`;
-    const displayPrefixPattern = `${normalizedQuery}%`;
+    // Substring match (not prefix): people search for any memorable fragment
+    // of a name, and at this scale a LIKE scan is negligible.
+    const usernamePrefixPattern = `%${normalizedQuery}%`;
+    const displayPrefixPattern = `%${normalizedQuery}%`;
     const rows = this.db
       .prepare(
         `SELECT id, username, display_name

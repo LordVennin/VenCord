@@ -377,6 +377,24 @@ test("an identity change is rejected until explicitly accepted, then messages fl
   assert.notEqual(newSafetyNumber, originalSafetyNumber, "safety number must change with the identity");
 });
 
+test("user search matches substrings, not just prefixes", async () => {
+  const tara = await createActor("tara_the_tester");
+  const umberto = await createActor("umberto");
+
+  // Search excludes the searcher, so each searches for the other.
+  const bySubstring = await umberto.api.request("GET", "/users/search?q=the_test");
+  assert.ok(
+    (bySubstring.users as Array<{ username: string }>).some((user) => user.username === "tara_the_tester"),
+    "mid-username fragment should match"
+  );
+
+  const byMiddle = await tara.api.request("GET", "/users/search?q=bert");
+  assert.ok(
+    (byMiddle.users as Array<{ username: string }>).some((user) => user.username === "umberto"),
+    "substring of another user should match"
+  );
+});
+
 test("stale device accumulation is capped per user", async () => {
   const sam = await createActor("sam");
 
