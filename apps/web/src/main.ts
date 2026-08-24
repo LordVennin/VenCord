@@ -825,12 +825,31 @@ async function renderMain(): Promise<void> {
         // Known dimensions reserve the exact layout box before the image
         // loads, so previews never reflow the list; older pointers without
         // dimensions get a fixed placeholder box for the same reason.
+        // Known dimensions: compute the capped display size up front and set
+        // it in pixels, so the box is identical before and after the async
+        // decrypt+load — scaled down, never cropped or distorted. Unknown
+        // dimensions: a fixed placeholder that relaxes once loaded. Click
+        // opens the full-size image.
+        const displayScale =
+          pointer.width && pointer.height ? Math.min(1, 420 / pointer.width, 320 / pointer.height) : null;
         const preview = el("img", {
           class: "attachment-preview",
           alt: pointer.name,
-          ...(pointer.width && pointer.height
-            ? { width: String(pointer.width), height: String(pointer.height), style: `aspect-ratio: ${pointer.width} / ${pointer.height}` }
-            : { style: "height: 180px; width: 240px; object-fit: cover" }),
+          title: "Click to view full size",
+          style:
+            displayScale !== null && pointer.width && pointer.height
+              ? `width: ${Math.max(1, Math.round(pointer.width * displayScale))}px; height: ${Math.max(1, Math.round(pointer.height * displayScale))}px`
+              : "height: 180px; width: 240px",
+        });
+
+        if (!(pointer.width && pointer.height)) {
+          preview.addEventListener("load", () => preview.removeAttribute("style"), { once: true });
+        }
+
+        preview.addEventListener("click", () => {
+          if (preview.src) {
+            window.open(preview.src, "_blank");
+          }
         });
         // Only dimension-less legacy images can shift layout on load; keep
         // the user pinned if they were already glued to the bottom. Images
