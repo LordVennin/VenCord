@@ -65,12 +65,28 @@ export class IndexedDbBackend implements KeyValueBackend {
     return this.awaitRequest((await this.transaction("readonly")).get(key));
   }
 
+  // Writes resolve on transaction COMMIT, not request success: a request's
+  // onsuccess fires before the data is visible to other connections, so
+  // resolving there lets another tab read stale session state even when the
+  // calls are serialized by a Web Lock (which forks the ratchet → Bad MAC).
+  private async committedWrite(operate: (store: IDBObjectStore) => void): Promise<void> {
+    const db = await this.dbPromise;
+
+    return new Promise((resolvePromise, rejectPromise) => {
+      const transaction = db.transaction(IDB_STORE, "readwrite");
+      operate(transaction.objectStore(IDB_STORE));
+      transaction.oncomplete = () => resolvePromise();
+      transaction.onerror = () => rejectPromise(transaction.error ?? new Error("IndexedDB transaction failed."));
+      transaction.onabort = () => rejectPromise(transaction.error ?? new Error("IndexedDB transaction aborted."));
+    });
+  }
+
   async put(key: string, value: unknown): Promise<void> {
-    await this.awaitRequest((await this.transaction("readwrite")).put(value, key));
+    await this.committedWrite((store) => store.put(value, key));
   }
 
   async delete(key: string): Promise<void> {
-    await this.awaitRequest((await this.transaction("readwrite")).delete(key));
+    await this.committedWrite((store) => store.delete(key));
   }
 }
 
@@ -183,6 +199,13 @@ export class SignalProtocolStore implements StorageType {
   // action after an identity-change warning.
   async resetPeerTrust(name: string, encodedAddress: string): Promise<void> {
     await this.backend.delete(`identity:${name}`);
+    await this.backend.delete(`session:${encodedAddress}`);
+  }
+
+  // Drops only the session (identity pin stays), for automatic recovery from
+  // a desynced ratchet — the replacement session must still prove the same
+  // identity key or saveIdentity rejects it.
+  async removeSession(encodedAddress: string): Promise<void> {
     await this.backend.delete(`session:${encodedAddress}`);
   }
 

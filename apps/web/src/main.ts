@@ -196,7 +196,10 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
         const plaintext = await signal.decryptFrom(message.senderDeviceId, message.messageType, message.body);
         const payload = decodePayload(plaintext);
 
-        if (payload.kind === "attachment") {
+        if (payload.kind === "control") {
+          // Session bookkeeping only (e.g. session-reset ping) — decrypting
+          // it already did the work of promoting the fresh session.
+        } else if (payload.kind === "attachment") {
           await appendHistory(message.senderUsername, {
             direction: "in",
             text: payload.caption ?? payload.attachment.name,
@@ -219,8 +222,10 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
         }
 
         // Any other undecryptable message is unrecoverable by design (its
-        // message key is gone once the chain advances) — record the gap and
-        // move on rather than poisoning the whole queue.
+        // message key is gone once the chain advances) — record the gap,
+        // then heal the session so the NEXT message works: a desynced
+        // ratchet (mobile browser killed mid-persist on the peer's side)
+        // otherwise fails forever.
         console.error(`Failed to decrypt message seq=${message.seq} from ${message.senderUsername}:`, error);
         await appendHistory(message.senderUsername, {
           direction: "in",
@@ -228,6 +233,7 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
           at: message.createdAt,
           failed: true,
         });
+        void attemptSessionRecovery(message.senderUsername, message.senderDeviceId);
       }
 
       maxSeq = Math.max(maxSeq, message.seq);
@@ -403,16 +409,16 @@ function startEventStream(): void {
 // Sending
 // ---------------------------------------------------------------------------
 
-async function sendPayloadToActivePeer(payload: MessagePayload, historyEntry: Omit<HistoryEntry, "direction" | "at">): Promise<void> {
-  if (!signal || !myDevice || !activePeer) {
+async function sendPayloadTo(peer: ApiUser, payload: MessagePayload, historyEntry: Omit<HistoryEntry, "direction" | "at">): Promise<void> {
+  if (!signal || !myDevice) {
     return;
   }
 
-  const { devices } = await api.listUserDevices(activePeer.username);
+  const { devices } = await api.listUserDevices(peer.username);
   const targets = devices.filter((device) => device.hasBundle);
 
   if (targets.length === 0) {
-    throw new Error(`${activePeer.username} has no devices with published keys yet.`);
+    throw new Error(`${peer.username} has no devices with published keys yet.`);
   }
 
   const plaintext = encodePayload(payload);
@@ -420,12 +426,12 @@ async function sendPayloadToActivePeer(payload: MessagePayload, historyEntry: Om
 
   for (const target of targets) {
     try {
-      encrypted.push(await signal.encryptTo(activePeer.username, target.id, plaintext));
+      encrypted.push(await signal.encryptTo(peer.username, target.id, plaintext));
     } catch (error) {
       if (SignalService.isIdentityChangeError(error)) {
-        identityAlerts.set(activePeer.username, target.id);
+        identityAlerts.set(peer.username, target.id);
         await renderMain();
-        throw new Error(`${activePeer.username}'s identity key changed — review the warning above before sending.`);
+        throw new Error(`${peer.username}'s identity key changed — review the warning above before sending.`);
       }
 
       throw error;
@@ -433,14 +439,95 @@ async function sendPayloadToActivePeer(payload: MessagePayload, historyEntry: Om
   }
 
   await api.sendMessages(myDevice.id, encrypted);
-  await appendHistory(activePeer.username, { direction: "out", at: new Date().toISOString(), ...historyEntry });
+  await appendHistory(peer.username, { direction: "out", at: new Date().toISOString(), ...historyEntry });
 }
 
-async function sendTextToActivePeer(text: string): Promise<void> {
-  await sendPayloadToActivePeer({ v: 1, kind: "text", text }, { text });
+// Automatic session reset (what Signal does): when an established session
+// yields an undecryptable message, discard our copy of the session and send
+// the peer's device a freshly bootstrapped control ping. Their client
+// promotes the new session and the conversation self-heals in one round
+// trip. Identity pinning is untouched — a replacement session presenting a
+// different identity key is rejected and surfaces the identity warning.
+const sessionRecoveryAt = new Map<string, number>();
+const SESSION_RECOVERY_COOLDOWN_MS = 2 * 60 * 1000;
+
+async function attemptSessionRecovery(peerUsername: string, senderDeviceId: string): Promise<void> {
+  if (!signal || !myDevice) {
+    return;
+  }
+
+  const lastAttempt = sessionRecoveryAt.get(senderDeviceId) ?? 0;
+
+  if (Date.now() - lastAttempt < SESSION_RECOVERY_COOLDOWN_MS) {
+    return;
+  }
+
+  sessionRecoveryAt.set(senderDeviceId, Date.now());
+
+  try {
+    await signal.resetSession(senderDeviceId);
+    const encrypted = await signal.encryptTo(
+      peerUsername,
+      senderDeviceId,
+      encodePayload({ v: 1, kind: "control", action: "session-reset" })
+    );
+    await api.sendMessages(myDevice.id, [encrypted]);
+    console.info(`Re-established session with ${peerUsername}'s device after a decrypt failure.`);
+  } catch (error) {
+    console.error("Session recovery failed:", error);
+  }
+}
+
+// Outbound text queue: Enter captures the text and clears the box instantly;
+// this drain loop sends strictly in order. Rapid submissions can neither race
+// each other nor double-read the composer.
+const outboundQueue: Array<{ peer: ApiUser; text: string }> = [];
+let drainingOutbound = false;
+
+function enqueueTextSend(peer: ApiUser, text: string): void {
+  outboundQueue.push({ peer, text });
+  void drainOutbound();
+}
+
+async function drainOutbound(): Promise<void> {
+  if (drainingOutbound) {
+    return;
+  }
+
+  drainingOutbound = true;
+
+  try {
+    while (outboundQueue.length > 0) {
+      const item = outboundQueue[0];
+
+      try {
+        await sendPayloadTo(item.peer, { v: 1, kind: "text", text: item.text }, { text: item.text });
+        outboundQueue.shift();
+        await renderMain();
+      } catch (error) {
+        // Leave the failed item queued for the next attempt and surface the
+        // error on whatever composer is currently rendered.
+        const errorLine = document.querySelector<HTMLDivElement>(".chat .error");
+
+        if (errorLine) {
+          errorLine.textContent = error instanceof Error ? error.message : "Send failed.";
+        }
+
+        break;
+      }
+    }
+  } finally {
+    drainingOutbound = false;
+  }
 }
 
 async function sendFileToActivePeer(file: File): Promise<void> {
+  const peer = activePeer;
+
+  if (!peer) {
+    return;
+  }
+
   if (file.size > MAX_ATTACHMENT_BYTES) {
     throw new Error(`Files are limited to ${formatFileSize(MAX_ATTACHMENT_BYTES)} for now (${file.name} is ${formatFileSize(file.size)}).`);
   }
@@ -466,7 +553,7 @@ async function sendFileToActivePeer(file: File): Promise<void> {
 
   // Cache our own plaintext locally so the preview works without a refetch.
   await cacheAttachmentBytes(pointer.blobId, await file.arrayBuffer());
-  await sendPayloadToActivePeer({ v: 1, kind: "attachment", attachment: pointer }, { text: file.name, attachment: pointer });
+  await sendPayloadTo(peer, { v: 1, kind: "attachment", attachment: pointer }, { text: file.name, attachment: pointer });
 }
 
 // ---------------------------------------------------------------------------
@@ -789,28 +876,21 @@ async function renderMain(): Promise<void> {
     const fileInput = el("input", { type: "file", style: "display: none" });
     const attachButton = el("button", { class: "ghost", title: "Send an encrypted file (10 MB max)" }, "📎");
 
-    const submit = async () => {
+    // Enter/click enqueues and clears immediately; the drain loop delivers
+    // in order, so rapid sends can never race or double-read the composer.
+    const submit = () => {
       const text = input.value.trim();
 
-      if (!text) {
+      if (!text || !activePeer) {
         return;
       }
 
-      sendButton.setAttribute("disabled", "true");
+      input.value = "";
       errorLine.textContent = "";
-
-      try {
-        await sendTextToActivePeer(text);
-        input.value = "";
-        await renderMain();
-      } catch (error) {
-        errorLine.textContent = error instanceof Error ? error.message : "Send failed.";
-      } finally {
-        sendButton.removeAttribute("disabled");
-      }
+      enqueueTextSend(activePeer, text);
     };
 
-    sendButton.addEventListener("click", () => void submit());
+    sendButton.addEventListener("click", () => submit());
     input.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
         void submit();

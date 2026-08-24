@@ -162,30 +162,45 @@ export class SignalService {
     return new SessionCipher(this.store, toAddress(remoteDeviceUuid)).hasOpenSession();
   }
 
+  // Session records in IndexedDB are shared by every tab of this origin, and
+  // each encrypt/decrypt is a read-modify-write of ratchet state. libsignal's
+  // internal SessionLock only serializes within one tab; this Web Lock
+  // serializes across tabs, so two tabs sending concurrently can't reuse a
+  // ratchet counter (which produces undecryptable messages for the peer).
+  private async withSessionLock<T>(task: () => Promise<T>): Promise<T> {
+    if (typeof navigator !== "undefined" && navigator.locks?.request) {
+      return navigator.locks.request("vencord-signal-sessions", task) as Promise<T>;
+    }
+
+    return task();
+  }
+
   // Encrypts one plaintext for one remote device, bootstrapping a session
   // from a claimed prekey bundle when none exists yet. All X3DH and Double
   // Ratchet work happens inside libsignal.
   async encryptTo(recipientUsername: string, remoteDeviceUuid: string, plaintext: string): Promise<EncryptedOutbound> {
-    const address = toAddress(remoteDeviceUuid);
-    const cipher = new SessionCipher(this.store, address);
+    return this.withSessionLock(async () => {
+      const address = toAddress(remoteDeviceUuid);
+      const cipher = new SessionCipher(this.store, address);
 
-    if (!(await cipher.hasOpenSession())) {
-      const claimed = await this.api.claimPrekeyBundle(recipientUsername, remoteDeviceUuid);
-      const builder = new SessionBuilder(this.store, address);
-      await builder.processPreKey(SignalService.toDeviceType(claimed.bundle));
-    }
+      if (!(await cipher.hasOpenSession())) {
+        const claimed = await this.api.claimPrekeyBundle(recipientUsername, remoteDeviceUuid);
+        const builder = new SessionBuilder(this.store, address);
+        await builder.processPreKey(SignalService.toDeviceType(claimed.bundle));
+      }
 
-    const message = await cipher.encrypt(new TextEncoder().encode(plaintext).buffer as ArrayBuffer);
+      const message = await cipher.encrypt(new TextEncoder().encode(plaintext).buffer as ArrayBuffer);
 
-    if (!message.body) {
-      throw new Error("Encryption produced an empty message body.");
-    }
+      if (!message.body) {
+        throw new Error("Encryption produced an empty message body.");
+      }
 
-    return {
-      recipientDeviceId: remoteDeviceUuid,
-      messageType: message.type,
-      body: binaryStringToBase64(message.body),
-    };
+      return {
+        recipientDeviceId: remoteDeviceUuid,
+        messageType: message.type,
+        body: binaryStringToBase64(message.body),
+      };
+    });
   }
 
   // The library throws "Identity key changed" / "Unknown identity key" when a
@@ -231,14 +246,23 @@ export class SignalService {
     await this.store.resetPeerTrust(remoteDeviceUuid, toAddress(remoteDeviceUuid).toString());
   }
 
-  async decryptFrom(senderDeviceUuid: string, messageType: number, bodyBase64: string): Promise<string> {
-    const cipher = new SessionCipher(this.store, toAddress(senderDeviceUuid));
-    const body = base64ToBinaryString(bodyBase64);
-    const plaintext =
-      messageType === 3
-        ? await cipher.decryptPreKeyWhisperMessage(body, "binary")
-        : await cipher.decryptWhisperMessage(body, "binary");
+  // Session-only reset for ratchet desync recovery (e.g. a mobile browser
+  // killed mid-persist rolled the peer's state back). The identity pin is
+  // untouched, so the rebuilt session must present the same identity key.
+  async resetSession(remoteDeviceUuid: string): Promise<void> {
+    await this.withSessionLock(() => this.store.removeSession(toAddress(remoteDeviceUuid).toString()));
+  }
 
-    return new TextDecoder().decode(plaintext);
+  async decryptFrom(senderDeviceUuid: string, messageType: number, bodyBase64: string): Promise<string> {
+    return this.withSessionLock(async () => {
+      const cipher = new SessionCipher(this.store, toAddress(senderDeviceUuid));
+      const body = base64ToBinaryString(bodyBase64);
+      const plaintext =
+        messageType === 3
+          ? await cipher.decryptPreKeyWhisperMessage(body, "binary")
+          : await cipher.decryptWhisperMessage(body, "binary");
+
+      return new TextDecoder().decode(plaintext);
+    });
   }
 }
