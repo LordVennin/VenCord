@@ -136,6 +136,11 @@ function maybeNotify(senderUsername: string, text: string): void {
 
   notification.onclick = () => {
     window.focus();
+
+    if (activePeer?.username !== senderUsername) {
+      clearStagedAttachments();
+    }
+
     activePeer = contacts.find((user) => user.username === senderUsername) ?? {
       id: senderUsername,
       username: senderUsername,
@@ -478,14 +483,16 @@ async function attemptSessionRecovery(peerUsername: string, senderDeviceId: stri
   }
 }
 
-// Outbound text queue: Enter captures the text and clears the box instantly;
-// this drain loop sends strictly in order. Rapid submissions can neither race
-// each other nor double-read the composer.
-const outboundQueue: Array<{ peer: ApiUser; text: string }> = [];
+// Outbound queue: submitting captures text/files and clears the composer
+// instantly; this drain loop sends strictly in order. Rapid submissions can
+// neither race each other nor double-read the composer.
+type OutboundItem = { peer: ApiUser; kind: "text"; text: string } | { peer: ApiUser; kind: "file"; file: File };
+
+const outboundQueue: OutboundItem[] = [];
 let drainingOutbound = false;
 
-function enqueueTextSend(peer: ApiUser, text: string): void {
-  outboundQueue.push({ peer, text });
+function enqueueSend(item: OutboundItem): void {
+  outboundQueue.push(item);
   void drainOutbound();
 }
 
@@ -501,7 +508,12 @@ async function drainOutbound(): Promise<void> {
       const item = outboundQueue[0];
 
       try {
-        await sendPayloadTo(item.peer, { v: 1, kind: "text", text: item.text }, { text: item.text });
+        if (item.kind === "text") {
+          await sendPayloadTo(item.peer, { v: 1, kind: "text", text: item.text }, { text: item.text });
+        } else {
+          await sendFileTo(item.peer, item.file);
+        }
+
         outboundQueue.shift();
         await renderMain();
       } catch (error) {
@@ -521,13 +533,50 @@ async function drainOutbound(): Promise<void> {
   }
 }
 
-async function sendFileToActivePeer(file: File): Promise<void> {
-  const peer = activePeer;
+// ---------------------------------------------------------------------------
+// Staged attachments: the 📎 picker and clipboard paste add files here, shown
+// as removable chips above the composer; nothing uploads until Send/Enter.
+// ---------------------------------------------------------------------------
 
-  if (!peer) {
-    return;
+type StagedAttachment = { id: string; file: File; thumbUrl: string | null };
+
+let stagedAttachments: StagedAttachment[] = [];
+
+function stageFiles(files: Iterable<File>): string | null {
+  let error: string | null = null;
+
+  for (const file of files) {
+    if (file.size === 0) {
+      error = `${file.name || "That file"} is empty.`;
+      continue;
+    }
+
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      error = `Files are limited to ${formatFileSize(MAX_ATTACHMENT_BYTES)} (${file.name || "pasted image"} is ${formatFileSize(file.size)}).`;
+      continue;
+    }
+
+    stagedAttachments.push({
+      id: crypto.randomUUID(),
+      file,
+      thumbUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
+    });
   }
 
+  return error;
+}
+
+function clearStagedAttachments(): void {
+  for (const staged of stagedAttachments) {
+    if (staged.thumbUrl) {
+      URL.revokeObjectURL(staged.thumbUrl);
+    }
+  }
+
+  stagedAttachments = [];
+}
+
+async function sendFileTo(peer: ApiUser, file: File): Promise<void> {
   if (file.size > MAX_ATTACHMENT_BYTES) {
     throw new Error(`Files are limited to ${formatFileSize(MAX_ATTACHMENT_BYTES)} for now (${file.name} is ${formatFileSize(file.size)}).`);
   }
@@ -712,6 +761,10 @@ async function renderMain(): Promise<void> {
           `${contact.displayName} (@${contact.username})`
         );
         item.addEventListener("click", () => {
+          if (activePeer?.username !== contact.username) {
+            clearStagedAttachments();
+          }
+
           activePeer = contact;
           void rememberContact(contact.username).then(() => renderMain());
         });
@@ -892,21 +945,35 @@ async function renderMain(): Promise<void> {
     const input = el("input", { placeholder: `Message @${activePeer.username}` });
     const sendButton = el("button", {}, "Send");
     const errorLine = el("div", { class: "error" });
-    const fileInput = el("input", { type: "file", style: "display: none" });
-    const attachButton = el("button", { class: "ghost", title: "Send an encrypted file (10 MB max)" }, "📎");
+    const fileInput = el("input", { type: "file", multiple: "", style: "display: none" });
+    const attachButton = el("button", { class: "ghost", title: "Attach encrypted files (10 MB each) — sent when you press Send" }, "📎");
 
-    // Enter/click enqueues and clears immediately; the drain loop delivers
-    // in order, so rapid sends can never race or double-read the composer.
+    // Enter/click enqueues staged files then the text, clearing the composer
+    // immediately; the drain loop delivers in order.
     const submit = () => {
+      const peer = activePeer;
       const text = input.value.trim();
 
-      if (!text || !activePeer) {
+      if (!peer || (!text && stagedAttachments.length === 0)) {
         return;
       }
 
       input.value = "";
       errorLine.textContent = "";
-      enqueueTextSend(activePeer, text);
+      const files = stagedAttachments.map((staged) => staged.file);
+      clearStagedAttachments();
+
+      for (const file of files) {
+        enqueueSend({ peer, kind: "file", file });
+      }
+
+      if (text) {
+        enqueueSend({ peer, kind: "text", text });
+      }
+
+      // Clear the tray surgically — a full re-render here would swap the
+      // composer input out from under fast consecutive keystrokes.
+      document.querySelector(".attachment-tray")?.remove();
     };
 
     sendButton.addEventListener("click", () => submit());
@@ -916,29 +983,44 @@ async function renderMain(): Promise<void> {
       }
     });
 
-    attachButton.addEventListener("click", () => fileInput.click());
-    fileInput.addEventListener("change", () => {
-      const file = fileInput.files?.[0];
-      fileInput.value = "";
+    // Paste images (or any files) straight from the clipboard into the tray.
+    input.addEventListener("paste", (event) => {
+      const clipboard = (event as ClipboardEvent).clipboardData;
 
-      if (!file) {
+      if (!clipboard) {
         return;
       }
 
-      attachButton.setAttribute("disabled", "true");
-      attachButton.textContent = "⏳";
-      errorLine.textContent = "";
+      const files: File[] = [];
 
-      void (async () => {
-        try {
-          await sendFileToActivePeer(file);
-          await renderMain();
-        } catch (error) {
-          errorLine.textContent = error instanceof Error ? error.message : "Attachment failed.";
-          attachButton.removeAttribute("disabled");
-          attachButton.textContent = "📎";
+      for (const item of clipboard.items) {
+        if (item.kind === "file") {
+          const file = item.getAsFile();
+
+          if (file) {
+            files.push(file);
+          }
         }
-      })();
+      }
+
+      if (files.length > 0) {
+        event.preventDefault();
+        errorLine.textContent = stageFiles(files) ?? "";
+        void renderMain();
+      }
+    });
+
+    attachButton.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", () => {
+      const files = [...(fileInput.files ?? [])];
+      fileInput.value = "";
+
+      if (files.length === 0) {
+        return;
+      }
+
+      errorLine.textContent = stageFiles(files) ?? "";
+      void renderMain();
     });
 
     const verifyButton = el("button", { class: "ghost" }, showSafetyNumbers ? "Hide verification" : "Verify");
@@ -1013,7 +1095,34 @@ async function renderMain(): Promise<void> {
       })();
     }
 
-    chat.append(header, ...extras, messageList, el("div", { class: "composer" }, attachButton, fileInput, input, sendButton), errorLine);
+    const trayChips = stagedAttachments.map((staged) => {
+      const removeButton = el("button", { class: "ghost chip-remove", title: "Remove" }, "✕");
+      removeButton.addEventListener("click", () => {
+        if (staged.thumbUrl) {
+          URL.revokeObjectURL(staged.thumbUrl);
+        }
+
+        stagedAttachments = stagedAttachments.filter((entry) => entry.id !== staged.id);
+        void renderMain();
+      });
+
+      return el(
+        "div",
+        { class: "attachment-chip" },
+        staged.thumbUrl ? el("img", { src: staged.thumbUrl, alt: staged.file.name }) : el("span", { class: "chip-icon" }, "📄"),
+        el("span", { class: "chip-name" }, staged.file.name || "pasted image", el("small", {}, ` ${formatFileSize(staged.file.size)}`)),
+        removeButton
+      );
+    });
+
+    chat.append(
+      header,
+      ...extras,
+      messageList,
+      ...(trayChips.length > 0 ? [el("div", { class: "attachment-tray" }, ...trayChips)] : []),
+      el("div", { class: "composer" }, attachButton, fileInput, input, sendButton),
+      errorLine
+    );
 
     const peerChanged = lastRenderedPeerUsername !== activePeer.username;
     lastRenderedPeerUsername = activePeer.username;

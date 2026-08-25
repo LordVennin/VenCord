@@ -266,6 +266,51 @@ input:focus {
   padding: 12px 16px 16px;
 }
 
+.attachment-tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 16px 0;
+}
+
+.attachment-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--panel);
+  border: 1px solid #1a1b1e;
+  border-radius: 6px;
+  padding: 6px 8px;
+  max-width: 260px;
+}
+
+.attachment-chip img {
+  width: 40px;
+  height: 40px;
+  object-fit: cover;
+  border-radius: 4px;
+}
+
+.attachment-chip .chip-icon {
+  font-size: 22px;
+}
+
+.attachment-chip .chip-name {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-chip .chip-name small {
+  color: var(--text-muted);
+}
+
+.attachment-chip .chip-remove {
+  padding: 2px 6px;
+  font-size: 12px;
+}
+
 .attachment-info {
   font-weight: 600;
   overflow-wrap: anywhere;
