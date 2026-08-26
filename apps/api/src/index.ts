@@ -171,6 +171,60 @@ function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
 }
 
+// Admins are configured server-side (comma-separated usernames), never
+// through the API. An optional invite code gates registration so bans can't
+// be dodged by re-registering.
+const adminUsernames = new Set(
+  (process.env.ADMIN_USERNAMES ?? "")
+    .split(",")
+    .map((name) => normalizeUsername(name.trim()))
+    .filter(Boolean)
+);
+const inviteCode = (process.env.INVITE_CODE ?? "").trim();
+
+function isAdmin(session: AuthenticatedSession): boolean {
+  return adminUsernames.has(session.username);
+}
+
+// Auth plus ban enforcement: a banned account is rejected on every
+// authenticated call, not just at login.
+function requireActiveSession(req: IncomingMessage, res: ServerResponse): AuthenticatedSession | null {
+  const session = requireAuth(req, res);
+
+  if (!session) {
+    return null;
+  }
+
+  const user = users.getById(session.userId);
+
+  if (!user) {
+    sendJson(res, 401, { code: "UNAUTHORIZED", message: "Account no longer exists." });
+    return null;
+  }
+
+  if (user.bannedAt) {
+    sendJson(res, 403, { code: "BANNED", message: "This account has been banned." });
+    return null;
+  }
+
+  return session;
+}
+
+function requireAdminSession(req: IncomingMessage, res: ServerResponse): AuthenticatedSession | null {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return null;
+  }
+
+  if (!isAdmin(session)) {
+    sendJson(res, 403, { code: "FORBIDDEN", message: "Admin access required." });
+    return null;
+  }
+
+  return session;
+}
+
 function requireOwnedDevice(session: AuthenticatedSession, deviceId: string) {
   const device = devices.findActiveByIdAndUserId(deviceId, session.userId);
 
@@ -266,6 +320,10 @@ route("POST", "/auth/register", async ({ req, res }) => {
   const body = asRecord(await readJsonBody(req));
   const password = typeof body.password === "string" ? body.password : "";
 
+  if (inviteCode && (typeof body.inviteCode !== "string" || body.inviteCode.trim() !== inviteCode)) {
+    throw new HttpError(403, "INVITE_REQUIRED", "Registration requires a valid invite code.");
+  }
+
   if (password.length < 8 || password.length > 256) {
     throw new HttpError(400, "INVALID_PASSWORD", "password must be between 8 and 256 characters.");
   }
@@ -290,6 +348,10 @@ route("POST", "/auth/login", async ({ req, res }) => {
     throw new HttpError(401, "INVALID_CREDENTIALS", "Invalid username or password.");
   }
 
+  if (user.bannedAt) {
+    throw new HttpError(403, "BANNED", "This account has been banned.");
+  }
+
   const token = createSessionToken(user);
   sendJson(res, 200, {
     token: token.accessToken,
@@ -303,19 +365,80 @@ route("POST", "/auth/login", async ({ req, res }) => {
 // ---------------------------------------------------------------------------
 
 route("GET", "/users/search", ({ req, res, url }) => {
-  const session = requireAuth(req, res);
+  const session = requireActiveSession(req, res);
 
   if (!session) {
     return;
   }
 
+  // Exact-username lookup only: the user base must not be enumerable.
   const query = url.searchParams.get("q")?.trim() ?? "";
-  const result = users.search({ query, limit: 20, excludeUserId: session.userId });
-  sendJson(res, 200, { users: result.users });
+  const match = query ? users.findPublicByExactUsername(query, session.userId) : undefined;
+  sendJson(res, 200, { users: match ? [match] : [] });
+});
+
+// ---------------------------------------------------------------------------
+// Admin (usernames from ADMIN_USERNAMES; never grantable via the API)
+// ---------------------------------------------------------------------------
+
+route("GET", "/admin/users", ({ req, res }) => {
+  const session = requireAdminSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  sendJson(res, 200, {
+    users: users.listAll().map((user) => ({
+      username: user.username,
+      displayName: user.displayName,
+      createdAt: user.createdAt.toISOString(),
+      banned: Boolean(user.bannedAt),
+      admin: adminUsernames.has(user.username),
+    })),
+  });
+});
+
+route("POST", "/admin/users/:username/ban", ({ req, res, params }) => {
+  const session = requireAdminSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const username = normalizeUsername(decodeURIComponent(params.username));
+
+  if (adminUsernames.has(username)) {
+    throw new HttpError(400, "CANNOT_BAN_ADMIN", "Admins cannot be banned; remove them from ADMIN_USERNAMES first.");
+  }
+
+  const user = users.setBanned(username, true);
+
+  if (!user) {
+    throw new HttpError(404, "USER_NOT_FOUND", "User not found.");
+  }
+
+  sendJson(res, 200, { username: user.username, banned: true });
+});
+
+route("POST", "/admin/users/:username/unban", ({ req, res, params }) => {
+  const session = requireAdminSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const user = users.setBanned(normalizeUsername(decodeURIComponent(params.username)), false);
+
+  if (!user) {
+    throw new HttpError(404, "USER_NOT_FOUND", "User not found.");
+  }
+
+  sendJson(res, 200, { username: user.username, banned: false });
 });
 
 route("GET", "/users/:username/devices", ({ req, res, params }) => {
-  const session = requireAuth(req, res);
+  const session = requireActiveSession(req, res);
 
   if (!session) {
     return;
@@ -343,7 +466,7 @@ route("GET", "/users/:username/devices", ({ req, res, params }) => {
 // ---------------------------------------------------------------------------
 
 route("POST", "/devices", async ({ req, res }) => {
-  const session = requireAuth(req, res);
+  const session = requireActiveSession(req, res);
 
   if (!session) {
     return;
@@ -363,7 +486,7 @@ route("POST", "/devices", async ({ req, res }) => {
 });
 
 route("GET", "/devices/mine", ({ req, res }) => {
-  const session = requireAuth(req, res);
+  const session = requireActiveSession(req, res);
 
   if (!session) {
     return;
@@ -383,7 +506,7 @@ route("GET", "/devices/mine", ({ req, res }) => {
 // ---------------------------------------------------------------------------
 
 route("PUT", "/devices/:deviceId/keys", async ({ req, res, params }) => {
-  const session = requireAuth(req, res);
+  const session = requireActiveSession(req, res);
 
   if (!session) {
     return;
@@ -397,7 +520,7 @@ route("PUT", "/devices/:deviceId/keys", async ({ req, res, params }) => {
 });
 
 route("POST", "/devices/:deviceId/keys/one-time", async ({ req, res, params }) => {
-  const session = requireAuth(req, res);
+  const session = requireActiveSession(req, res);
 
   if (!session) {
     return;
@@ -416,7 +539,7 @@ route("POST", "/devices/:deviceId/keys/one-time", async ({ req, res, params }) =
 });
 
 route("GET", "/users/:username/devices/:deviceId/prekey-bundle", ({ req, res, params }) => {
-  const session = requireAuth(req, res);
+  const session = requireActiveSession(req, res);
 
   if (!session) {
     return;
@@ -448,7 +571,7 @@ route("GET", "/users/:username/devices/:deviceId/prekey-bundle", ({ req, res, pa
 // ---------------------------------------------------------------------------
 
 route("POST", "/messages", async ({ req, res }) => {
-  const session = requireAuth(req, res);
+  const session = requireActiveSession(req, res);
 
   if (!session) {
     return;
@@ -488,7 +611,7 @@ route("POST", "/messages", async ({ req, res }) => {
 // client reacts by running its normal fetch → decrypt → ack sync; no message
 // data travels over this stream.
 route("GET", "/devices/:deviceId/events", ({ req, res, params }) => {
-  const session = requireAuth(req, res);
+  const session = requireActiveSession(req, res);
 
   if (!session) {
     return;
@@ -512,7 +635,7 @@ route("GET", "/devices/:deviceId/events", ({ req, res, params }) => {
 });
 
 route("GET", "/devices/:deviceId/messages", async ({ req, res, params, url }) => {
-  const session = requireAuth(req, res);
+  const session = requireActiveSession(req, res);
 
   if (!session) {
     return;
@@ -552,7 +675,7 @@ route("GET", "/devices/:deviceId/messages", async ({ req, res, params, url }) =>
 });
 
 route("DELETE", "/devices/:deviceId/messages", ({ req, res, params, url }) => {
-  const session = requireAuth(req, res);
+  const session = requireActiveSession(req, res);
 
   if (!session) {
     return;
@@ -573,7 +696,7 @@ route("DELETE", "/devices/:deviceId/messages", ({ req, res, params, url }) => {
 // ---------------------------------------------------------------------------
 
 route("POST", "/blobs", async ({ req, res }) => {
-  const session = requireAuth(req, res);
+  const session = requireActiveSession(req, res);
 
   if (!session) {
     return;
@@ -590,7 +713,7 @@ route("POST", "/blobs", async ({ req, res }) => {
 });
 
 route("GET", "/blobs/:blobId", ({ req, res, params }) => {
-  const session = requireAuth(req, res);
+  const session = requireActiveSession(req, res);
 
   if (!session) {
     return;

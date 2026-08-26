@@ -132,6 +132,7 @@ before(async () => {
         API_PORT: String(API_PORT),
         DATABASE_PATH: join(dataDir, "api.sqlite"),
         JWT_SECRET: "e2e-test-secret",
+        ADMIN_USERNAMES: "root_admin",
       },
       stdio: ["ignore", "inherit", "inherit"],
     }
@@ -430,22 +431,118 @@ test("a desynced ratchet self-heals via automatic session reset", async () => {
   assert.equal(plaintext, "after-heal");
 });
 
-test("user search matches substrings, not just prefixes", async () => {
+test("user lookup requires the exact username — no enumeration by fragment", async () => {
   const tara = await createActor("tara_the_tester");
   const umberto = await createActor("umberto");
 
-  // Search excludes the searcher, so each searches for the other.
-  const bySubstring = await umberto.api.request("GET", "/users/search?q=the_test");
-  assert.ok(
-    (bySubstring.users as Array<{ username: string }>).some((user) => user.username === "tara_the_tester"),
-    "mid-username fragment should match"
+  // Fragments and prefixes return nothing: the user base is not enumerable.
+  for (const fragment of ["the_test", "tara", "tara_the_teste", "%"]) {
+    const result = await umberto.api.request("GET", `/users/search?q=${encodeURIComponent(fragment)}`);
+    assert.deepEqual(result.users, [], `fragment '${fragment}' must not match anyone`);
+  }
+
+  // The exact username (case-insensitive) resolves.
+  const exact = await umberto.api.request("GET", "/users/search?q=TARA_THE_TESTER");
+  assert.deepEqual(
+    (exact.users as Array<{ username: string }>).map((user) => user.username),
+    ["tara_the_tester"]
   );
 
-  const byMiddle = await tara.api.request("GET", "/users/search?q=bert");
-  assert.ok(
-    (byMiddle.users as Array<{ username: string }>).some((user) => user.username === "umberto"),
-    "substring of another user should match"
+  // The searcher is excluded from their own results.
+  const self = await tara.api.request("GET", "/users/search?q=tara_the_tester");
+  assert.deepEqual(self.users, []);
+});
+
+test("admins can ban and unban users; bans lock the account out", async () => {
+  const admin = await createActor("root_admin");
+  const victim = await createActor("banme");
+  const bystander = await createActor("bystander");
+
+  // Non-admins get nothing from the admin surface.
+  await assert.rejects(() => bystander.api.request("GET", "/admin/users"), /403/);
+  await assert.rejects(() => bystander.api.request("POST", "/admin/users/banme/ban"), /403/);
+
+  const listing = await admin.api.request("GET", "/admin/users");
+  const adminRow = (listing.users as Array<{ username: string; admin: boolean }>).find(
+    (user) => user.username === "root_admin"
   );
+  assert.ok(adminRow?.admin, "admin listing should flag the admin account");
+
+  // Admins cannot be banned, even by themselves.
+  await assert.rejects(() => admin.api.request("POST", "/admin/users/root_admin/ban"), /CANNOT_BAN_ADMIN/);
+
+  const banned = await admin.api.request("POST", "/admin/users/banme/ban");
+  assert.equal(banned.banned, true);
+
+  // A banned account can neither log in nor use its existing token.
+  await assert.rejects(
+    () => victim.api.request("POST", "/auth/login", { username: "banme", password: "correct-horse-battery" }),
+    /BANNED/
+  );
+  await assert.rejects(() => victim.api.request("GET", "/devices/mine"), /BANNED/);
+  await assert.rejects(
+    () => victim.api.request("POST", "/messages", { senderDeviceId: victim.deviceId, messages: [] }),
+    /BANNED/
+  );
+
+  // Unban restores access for the existing token.
+  const unbanned = await admin.api.request("POST", "/admin/users/banme/unban");
+  assert.equal(unbanned.banned, false);
+  const mine = await victim.api.request("GET", "/devices/mine");
+  assert.ok((mine.devices as unknown[]).length >= 1);
+});
+
+test("INVITE_CODE gates registration when configured", async () => {
+  const invitePort = API_PORT + 1;
+  const inviteDataDir = mkdtempSync(join(tmpdir(), "vencord-e2e-invite-"));
+  const inviteProcess = spawn(
+    process.execPath,
+    ["--experimental-strip-types", join(import.meta.dirname, "..", "apps", "api", "src", "index.ts")],
+    {
+      env: {
+        ...process.env,
+        API_PORT: String(invitePort),
+        DATABASE_PATH: join(inviteDataDir, "api.sqlite"),
+        JWT_SECRET: "e2e-invite-secret",
+        INVITE_CODE: "sesame",
+      },
+      stdio: ["ignore", "inherit", "inherit"],
+    }
+  );
+
+  try {
+    const inviteBase = `http://127.0.0.1:${invitePort}`;
+    const started = Date.now();
+
+    while (Date.now() - started < 15000) {
+      try {
+        if ((await fetch(`${inviteBase}/health`)).ok) break;
+      } catch {
+        // not up yet
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    }
+
+    const attempt = (body: Json) =>
+      fetch(`${inviteBase}/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "gated", displayName: "gated", password: "correct-horse-battery", ...body }),
+      });
+
+    const noCode = await attempt({});
+    assert.equal(noCode.status, 403);
+    assert.equal(((await noCode.json()) as Json).code, "INVITE_REQUIRED");
+
+    const wrongCode = await attempt({ inviteCode: "open sesame" });
+    assert.equal(wrongCode.status, 403);
+
+    const rightCode = await attempt({ inviteCode: "sesame" });
+    assert.equal(rightCode.status, 201);
+  } finally {
+    inviteProcess.kill("SIGTERM");
+    rmSync(inviteDataDir, { recursive: true, force: true });
+  }
 });
 
 test("re-registering with the same installation reuses the device", async () => {

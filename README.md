@@ -45,6 +45,21 @@ Environment (all optional in dev):
 | `API_ORIGIN`    | `http://127.0.0.1:3001`      | Proxy target for `/api`          |
 | `JWT_SECRET`    | `dev-insecure-secret`        | Set a real one outside dev       |
 | `DATABASE_PATH` | `apps/api/data/api.sqlite`   | Resolved relative to the api app, not cwd |
+| `ADMIN_USERNAMES` | *(none)*                   | Comma-separated usernames who get the admin panel (list users, ban/unban) |
+| `INVITE_CODE`   | *(none)*                     | When set, registration requires this code |
+
+## Moderation & access control
+
+- **Admins** are defined only by `ADMIN_USERNAMES` (e.g. `ADMIN_USERNAMES=yourname`);
+  there is no way to grant admin through the API or UI. Admins get a 🛡 Admin panel in
+  the sidebar to list users and ban/unban them. A banned account is rejected at login
+  *and* on every API call with its existing token, and admins themselves can't be banned.
+- **User lookup is exact-match only**: the "Add contact" box resolves a username only if
+  typed exactly (case-insensitive), so the user base can't be enumerated by searching
+  fragments.
+- **`INVITE_CODE`** (optional) gates registration: when set, new accounts must supply the
+  code (the register form shows an invite field — it's safe to share the code with the
+  people you invite). Existing accounts are unaffected.
 
 ## Remote testing (friends over a mesh VPN / LAN)
 

@@ -50,6 +50,8 @@ let streamReconnectDelay = STREAM_RECONNECT_MIN_MS;
 // peer username → device whose identity key no longer matches the pinned one.
 const identityAlerts = new Map<string, string>();
 let showSafetyNumbers = false;
+let isAdminUser = false;
+let showAdminPanel = false;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -655,6 +657,7 @@ function renderAuth(initialError = ""): void {
   const errorLine = el("div", { class: "error" }, initialError);
   const username = el("input", { placeholder: "username", autocomplete: "username" });
   const displayName = el("input", { placeholder: "display name (register only)" });
+  const inviteCodeInput = el("input", { placeholder: "invite code (if required)" });
   const password = el("input", { placeholder: "password", type: "password", autocomplete: "current-password" });
 
   const submit = async (register: boolean) => {
@@ -662,7 +665,7 @@ function renderAuth(initialError = ""): void {
 
     try {
       if (register) {
-        await api.register(username.value.trim(), displayName.value.trim(), password.value);
+        await api.register(username.value.trim(), displayName.value.trim(), password.value, inviteCodeInput.value.trim() || undefined);
       }
 
       await api.login(username.value.trim(), password.value);
@@ -690,6 +693,7 @@ function renderAuth(initialError = ""): void {
       el("div", { class: "sub" }, "End-to-end encrypted messaging (Signal protocol)"),
       username,
       displayName,
+      inviteCodeInput,
       password,
       errorLine,
       loginButton,
@@ -722,7 +726,7 @@ let lastRenderedPeerUsername: string | null = null;
 function captureUiState() {
   const list = document.querySelector<HTMLDivElement>(".messages");
   const composer = document.querySelector<HTMLInputElement>('.composer input:not([type="file"])');
-  const search = document.querySelector<HTMLInputElement>('input[placeholder="Find user by name…"]');
+  const search = document.querySelector<HTMLInputElement>('input[placeholder="Add contact: exact username"]');
 
   return {
     scroll: list
@@ -749,7 +753,7 @@ async function renderMain(): Promise<void> {
 
   const uiState = captureUiState();
   const knownContacts = (await store?.getValue<ApiUser[]>("contacts")) ?? [];
-  const search = el("input", { placeholder: "Find user by name…" });
+  const search = el("input", { placeholder: "Add contact: exact username" });
   const contactList = el("div", { class: "contact-list" });
 
   const renderContacts = (list: ApiUser[]) => {
@@ -817,10 +821,64 @@ async function renderMain(): Promise<void> {
     headerChildren.push(enableNotifications);
   }
 
+  if (isAdminUser) {
+    const adminButton = el("button", { class: "ghost" }, showAdminPanel ? "Close admin" : "🛡 Admin");
+    adminButton.addEventListener("click", () => {
+      showAdminPanel = !showAdminPanel;
+      void renderMain();
+    });
+    headerChildren.push(adminButton);
+  }
+
+  const adminPanel = el("div", { class: "admin-panel" });
+
+  if (isAdminUser && showAdminPanel) {
+    adminPanel.append(el("div", { class: "meta" }, "Loading users…"));
+
+    void api
+      .adminListUsers()
+      .then(({ users }) => {
+        adminPanel.replaceChildren(
+          el("div", { class: "admin-title" }, "Users"),
+          ...users.map((entry) => {
+            const label = el(
+              "span",
+              { class: "admin-user" },
+              `@${entry.username}`,
+              entry.admin ? el("small", {}, " admin") : "",
+              entry.banned ? el("small", { class: "bad" }, " banned") : ""
+            );
+
+            const row = el("div", { class: "admin-row" }, label);
+
+            if (!entry.admin) {
+              const toggle = el("button", { class: "ghost" }, entry.banned ? "Unban" : "Ban");
+              toggle.addEventListener("click", () => {
+                void api
+                  .adminSetBan(entry.username, !entry.banned)
+                  .then(() => renderMain())
+                  .catch((error) => {
+                    toggle.textContent = "Failed";
+                    console.error("Ban toggle failed:", error);
+                  });
+              });
+              row.append(toggle);
+            }
+
+            return row;
+          })
+        );
+      })
+      .catch(() => {
+        adminPanel.replaceChildren(el("div", { class: "meta bad" }, "Could not load users."));
+      });
+  }
+
   const sidebar = el(
     "div",
     { class: "sidebar" },
     el("header", {}, ...headerChildren),
+    ...(isAdminUser && showAdminPanel ? [adminPanel] : []),
     contactList,
     el("div", { class: "statusline", id: "statusline" })
   );
@@ -1159,7 +1217,7 @@ async function renderMain(): Promise<void> {
 
   if (uiState.search?.value || uiState.search?.focused) {
     queueMicrotask(() => {
-      const search = document.querySelector<HTMLInputElement>('input[placeholder="Find user by name…"]');
+      const search = document.querySelector<HTMLInputElement>('input[placeholder="Add contact: exact username"]');
 
       if (search && uiState.search) {
         search.value = uiState.search.value;
@@ -1200,6 +1258,15 @@ async function bootstrapSession(): Promise<void> {
   const mine = await api.listMyDevices();
   const me = mine.devices.find((device) => device.id === myDevice?.id);
   await signal.ensurePublishedBundle(myDevice.id, me?.hasBundle ?? false, me?.oneTimePreKeyCount ?? 0);
+
+  // Admin status is discovered, not stored: the only signal is whether the
+  // admin API answers, so a non-admin never sees the panel exists.
+  try {
+    await api.adminListUsers();
+    isAdminUser = true;
+  } catch {
+    isAdminUser = false;
+  }
 
   await renderMain();
   startSync();

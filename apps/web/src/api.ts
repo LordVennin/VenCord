@@ -83,9 +83,22 @@ export class ApiClient {
     return payload as T;
   }
 
-  async register(username: string, displayName: string, password: string): Promise<ApiUser> {
-    const result = await this.request<{ user: ApiUser }>("POST", "/auth/register", { username, displayName, password });
+  async register(username: string, displayName: string, password: string, inviteCode?: string): Promise<ApiUser> {
+    const result = await this.request<{ user: ApiUser }>("POST", "/auth/register", {
+      username,
+      displayName,
+      password,
+      ...(inviteCode ? { inviteCode } : {}),
+    });
     return result.user;
+  }
+
+  adminListUsers(): Promise<{ users: Array<{ username: string; displayName: string; createdAt: string; banned: boolean; admin: boolean }> }> {
+    return this.request("GET", "/admin/users");
+  }
+
+  adminSetBan(username: string, banned: boolean): Promise<{ username: string; banned: boolean }> {
+    return this.request("POST", `/admin/users/${encodeURIComponent(username)}/${banned ? "ban" : "unban"}`);
   }
 
   async login(username: string, password: string): Promise<ApiUser> {

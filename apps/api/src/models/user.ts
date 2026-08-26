@@ -6,6 +6,7 @@ export type User = {
   displayName: string;
   passwordHash: string;
   createdAt: Date;
+  bannedAt?: Date;
 };
 
 export type NewUserInput = {
@@ -14,15 +15,6 @@ export type NewUserInput = {
   displayName: string;
   passwordHash: string;
   createdAt?: Date;
-};
-
-export type UserSearchResult = {
-  users: Array<{
-    id: string;
-    username: string;
-    displayName: string;
-  }>;
-  nextCursor: string | null;
 };
 
 export class UserInputValidationError extends Error {
@@ -56,10 +48,6 @@ const ID_MAX_LENGTH = 128;
 
 export function normalizeUsername(username: string): string {
   return username.trim().toLowerCase();
-}
-
-function normalizeSearchQuery(query: string): string {
-  return query.trim().toLowerCase();
 }
 
 function ensureLength(value: string, min: number, max: number, fieldName: string): void {
@@ -113,6 +101,7 @@ type UserRow = {
   display_name: string;
   password_hash: string;
   created_at: string;
+  banned_at?: string | null;
 };
 
 function mapUserRow(row: UserRow): User {
@@ -122,6 +111,7 @@ function mapUserRow(row: UserRow): User {
     displayName: row.display_name,
     passwordHash: row.password_hash,
     createdAt: new Date(row.created_at),
+    bannedAt: row.banned_at ? new Date(row.banned_at) : undefined,
   };
 }
 
@@ -157,6 +147,45 @@ export class UserRepository {
     }
   }
 
+  // Exact-username lookup for starting chats: no substring or prefix
+  // matching, so the user base cannot be enumerated through search.
+  findPublicByExactUsername(username: string, excludeUserId?: string | null): { id: string; username: string; displayName: string } | undefined {
+    const normalized = normalizeUsername(username);
+
+    if (!normalized) {
+      return undefined;
+    }
+
+    const row = this.db
+      .prepare("SELECT id, username, display_name FROM users WHERE username = ? LIMIT 1")
+      .get(normalized) as { id: string; username: string; display_name: string } | undefined;
+
+    if (!row || (excludeUserId && row.id === excludeUserId)) {
+      return undefined;
+    }
+
+    return { id: row.id, username: row.username, displayName: row.display_name };
+  }
+
+  setBanned(username: string, banned: boolean, now = new Date()): User | undefined {
+    const normalized = normalizeUsername(username);
+    this.db
+      .prepare("UPDATE users SET banned_at = ? WHERE username = ?")
+      .run(banned ? now.toISOString() : null, normalized);
+    return this.getByUsername(normalized);
+  }
+
+  listAll(limit = 200): Array<{ id: string; username: string; displayName: string; createdAt: Date; bannedAt?: Date }> {
+    const rows = this.db
+      .prepare("SELECT * FROM users ORDER BY created_at DESC LIMIT ?")
+      .all(Math.max(1, Math.min(1000, limit))) as UserRow[];
+
+    return rows.map((row) => {
+      const user = mapUserRow(row);
+      return { id: user.id, username: user.username, displayName: user.displayName, createdAt: user.createdAt, bannedAt: user.bannedAt };
+    });
+  }
+
   getById(id: string): User | undefined {
     const row = this.db.prepare("SELECT * FROM users WHERE id = ?").get(id.trim()) as UserRow | undefined;
     return row ? mapUserRow(row) : undefined;
@@ -171,46 +200,4 @@ export class UserRepository {
     return row ? mapUserRow(row) : undefined;
   }
 
-  search(options: { query: string; limit: number; cursor?: string | null; excludeUserId?: string | null }): UserSearchResult {
-    const normalizedQuery = normalizeSearchQuery(options.query);
-    const limit = Math.max(1, Math.min(50, Math.trunc(options.limit) || 10));
-    const cursor = options.cursor ? normalizeUsername(options.cursor) : null;
-    const excludeUserId = options.excludeUserId?.trim() || null;
-    // Substring match (not prefix): people search for any memorable fragment
-    // of a name, and at this scale a LIKE scan is negligible.
-    const usernamePrefixPattern = `%${normalizedQuery}%`;
-    const displayPrefixPattern = `%${normalizedQuery}%`;
-    const rows = this.db
-      .prepare(
-        `SELECT id, username, display_name
-         FROM users
-         WHERE (? IS NULL OR id <> ?)
-           AND (? = '' OR username LIKE ? OR LOWER(display_name) LIKE ?)
-           AND (? IS NULL OR username > ?)
-         ORDER BY username ASC
-         LIMIT ?`
-      )
-      .all(
-        excludeUserId,
-        excludeUserId,
-        normalizedQuery,
-        usernamePrefixPattern,
-        displayPrefixPattern,
-        cursor,
-        cursor,
-        limit + 1,
-      ) as Array<{ id: string; username: string; display_name: string }>;
-
-    const hasMore = rows.length > limit;
-    const pagedRows = hasMore ? rows.slice(0, limit) : rows;
-
-    return {
-      users: pagedRows.map((row) => ({
-        id: row.id,
-        username: row.username,
-        displayName: row.display_name,
-      })),
-      nextCursor: hasMore ? pagedRows[pagedRows.length - 1]?.username ?? null : null,
-    };
-  }
 }

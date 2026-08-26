@@ -45,6 +45,12 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     );
   `);
 
+  const userColumns = db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
+
+  if (!userColumns.some((column) => column.name === "banned_at")) {
+    db.exec("ALTER TABLE users ADD COLUMN banned_at TEXT;");
+  }
+
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_devices_user ON devices (user_id);
   `);
