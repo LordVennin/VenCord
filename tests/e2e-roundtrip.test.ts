@@ -133,6 +133,9 @@ before(async () => {
         DATABASE_PATH: join(dataDir, "api.sqlite"),
         JWT_SECRET: "e2e-test-secret",
         ADMIN_USERNAMES: "root_admin",
+        // The suite registers dozens of accounts from one IP; production
+        // limits are exercised against a dedicated server below instead.
+        RATE_LIMITS: "off",
       },
       stdio: ["ignore", "inherit", "inherit"],
     }
@@ -490,6 +493,166 @@ test("admins can ban and unban users; bans lock the account out", async () => {
   assert.equal(unbanned.banned, false);
   const mine = await victim.api.request("GET", "/devices/mine");
   assert.ok((mine.devices as unknown[]).length >= 1);
+});
+
+test("users can change their own password", async () => {
+  const pat = await createActor("pat");
+
+  await assert.rejects(
+    () => pat.api.request("POST", "/auth/change-password", { currentPassword: "wrong-guess", newPassword: "brand-new-password" }),
+    /WRONG_PASSWORD/
+  );
+
+  await pat.api.request("POST", "/auth/change-password", {
+    currentPassword: "correct-horse-battery",
+    newPassword: "brand-new-password",
+  });
+
+  await assert.rejects(
+    () => pat.api.request("POST", "/auth/login", { username: "pat", password: "correct-horse-battery" }),
+    /401/
+  );
+  const login = await pat.api.request("POST", "/auth/login", { username: "pat", password: "brand-new-password" });
+  assert.ok(login.token, "new password must log in");
+});
+
+test("admins can reset a forgotten password to a temporary one", async () => {
+  // root_admin was registered by the ban test earlier in this file.
+  const adminRef = { token: "" };
+  const adminApi = clientFor(adminRef);
+  const adminLogin = await adminApi.request("POST", "/auth/login", {
+    username: "root_admin",
+    password: "correct-horse-battery",
+  });
+  adminRef.token = adminLogin.token as string;
+
+  const memo = await createActor("memo");
+
+  await assert.rejects(() => memo.api.request("POST", "/admin/users/root_admin/reset-password"), /403/);
+  await assert.rejects(() => adminApi.request("POST", "/admin/users/root_admin/reset-password"), /CANNOT_RESET_ADMIN/);
+
+  const reset = await adminApi.request("POST", "/admin/users/memo/reset-password");
+  const tempPassword = reset.tempPassword as string;
+  assert.ok(tempPassword.length >= 8, "temp password must be usable");
+
+  await assert.rejects(
+    () => memo.api.request("POST", "/auth/login", { username: "memo", password: "correct-horse-battery" }),
+    /401/
+  );
+  const login = await memo.api.request("POST", "/auth/login", { username: "memo", password: tempPassword });
+  assert.ok(login.token, "temp password must log in");
+});
+
+test("signed prekey rotation republishes without breaking existing sessions", async () => {
+  const rob = await createActor("rob");
+  const sue = await createActor("sue");
+
+  await deliver(rob, sue, "before rotation");
+  const sueInbox = await receiveAll(sue, 0);
+  assert.deepEqual(sueInbox.texts, ["before rotation"]);
+
+  const before = await rob.api.signalAdapter.claimPrekeyBundle(sue.username, sue.deviceId);
+
+  // rotationMs=0 forces the weekly rotation immediately.
+  await sue.signal.ensurePublishedBundle(sue.deviceId, true, 50, 0);
+
+  const after = await rob.api.signalAdapter.claimPrekeyBundle(sue.username, sue.deviceId);
+  assert.notEqual(
+    after.bundle.signedPreKey.keyId,
+    before.bundle.signedPreKey.keyId,
+    "rotation must publish a new signed prekey"
+  );
+  assert.equal(after.bundle.identityKey, before.bundle.identityKey, "rotation must never change the identity key");
+
+  // The established ratchet is untouched by rotation.
+  await deliver(rob, sue, "after rotation");
+  const sueInbox2 = await receiveAll(sue, sueInbox.maxSeq);
+  assert.deepEqual(sueInbox2.texts, ["after rotation"]);
+
+  // And a brand-new peer bootstraps cleanly from the rotated bundle.
+  const ted = await createActor("ted");
+  await deliver(ted, sue, "fresh session post-rotation");
+  const sueInbox3 = await receiveAll(sue, sueInbox2.maxSeq);
+  assert.deepEqual(sueInbox3.texts, ["fresh session post-rotation"]);
+});
+
+test("sliding sessions and rate limits on a hardened server", async () => {
+  const hardenedPort = API_PORT + 2;
+  const hardenedDataDir = mkdtempSync(join(tmpdir(), "vencord-e2e-hardened-"));
+  const hardenedProcess = spawn(
+    process.execPath,
+    ["--experimental-strip-types", join(import.meta.dirname, "..", "apps", "api", "src", "index.ts")],
+    {
+      env: {
+        ...process.env,
+        API_PORT: String(hardenedPort),
+        DATABASE_PATH: join(hardenedDataDir, "api.sqlite"),
+        JWT_SECRET: "e2e-hardened-secret",
+        TOKEN_REFRESH_AFTER_SECONDS: "0",
+        RATE_LIMIT_LOGIN_FAILURES: "3",
+        RATE_LIMIT_REGISTRATIONS_PER_HOUR: "5",
+      },
+      stdio: ["ignore", "inherit", "inherit"],
+    }
+  );
+
+  try {
+    const base = `http://127.0.0.1:${hardenedPort}`;
+    const started = Date.now();
+
+    while (Date.now() - started < 15000) {
+      try {
+        if ((await fetch(`${base}/health`)).ok) break;
+      } catch {
+        // not up yet
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    }
+
+    const register = (username: string) =>
+      fetch(`${base}/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, displayName: username, password: "correct-horse-battery" }),
+      });
+    const login = (username: string, password: string) =>
+      fetch(`${base}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+      });
+
+    // --- Sliding refresh: with the threshold at 0, every authenticated
+    // request carries a replacement token, and the replacement works.
+    assert.equal((await register("slider")).status, 201);
+    const loginResponse = await login("slider", "correct-horse-battery");
+    const token = ((await loginResponse.json()) as Json).token as string;
+
+    const authed = await fetch(`${base}/devices/mine`, { headers: { Authorization: `Bearer ${token}` } });
+    assert.equal(authed.status, 200);
+    const refreshed = authed.headers.get("x-refreshed-token");
+    assert.ok(refreshed, "aged tokens must be refreshed in the response headers");
+    const reuse = await fetch(`${base}/devices/mine`, { headers: { Authorization: `Bearer ${refreshed}` } });
+    assert.equal(reuse.status, 200, "the refreshed token must authenticate");
+
+    // --- Login throttling: 3 failures lock the pair out, even with the
+    // right password; the untouched account is unaffected.
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal((await login("slider", "wrong-password")).status, 401);
+    }
+    const lockedOut = await login("slider", "correct-horse-battery");
+    assert.equal(lockedOut.status, 429);
+    assert.equal(((await lockedOut.json()) as Json).code, "RATE_LIMITED");
+
+    // --- Registration cap: 5/hour/IP (one used above), the 6th is rejected.
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal((await register(`filler_${i}`)).status, 201);
+    }
+    assert.equal((await register("one_too_many")).status, 429);
+  } finally {
+    hardenedProcess.kill("SIGTERM");
+    rmSync(hardenedDataDir, { recursive: true, force: true });
+  }
 });
 
 test("INVITE_CODE gates registration when configured", async () => {

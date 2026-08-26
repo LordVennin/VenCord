@@ -45,8 +45,16 @@ Environment (all optional in dev):
 | `API_ORIGIN`    | `http://127.0.0.1:3001`      | Proxy target for `/api`          |
 | `JWT_SECRET`    | `dev-insecure-secret`        | Set a real one outside dev       |
 | `DATABASE_PATH` | `apps/api/data/api.sqlite`   | Resolved relative to the api app, not cwd |
-| `ADMIN_USERNAMES` | *(none)*                   | Comma-separated usernames who get the admin panel (list users, ban/unban) |
+| `ADMIN_USERNAMES` | *(none)*                   | Comma-separated usernames who get the admin panel (list users, ban/unban, reset passwords) |
 | `INVITE_CODE`   | *(none)*                     | When set, registration requires this code |
+| `SESSION_TTL_SECONDS` | 7 days                 | Session lifetime; sessions slide, so only this much *idle* time logs you out |
+| `TOKEN_REFRESH_AFTER_SECONDS` | 1 hour         | How old a token must be before a request refreshes it |
+| `TRUST_PROXY`   | off                          | Set `1` behind a reverse proxy (Railway, Cloudflare) so rate limits see real client IPs |
+| `RATE_LIMITS`   | on                           | Set `off` to disable all rate limiting (dev/test only) |
+| `RATE_LIMIT_LOGIN_FAILURES` | 10 / 15 min      | Failed logins per (IP, username) before lockout |
+| `RATE_LIMIT_REGISTRATIONS_PER_HOUR` | 30       | Registrations per IP per hour |
+| `RATE_LIMIT_MESSAGES_PER_MINUTE` | 120         | Message sends per user per minute |
+| `RATE_LIMIT_BLOBS_PER_MINUTE` | 30             | Attachment uploads per user per minute |
 
 ## Moderation & access control
 
@@ -60,6 +68,22 @@ Environment (all optional in dev):
 - **`INVITE_CODE`** (optional) gates registration: when set, new accounts must supply the
   code (the register form shows an invite field — it's safe to share the code with the
   people you invite). Existing accounts are unaffected.
+- **Forgotten passwords**: admins can hit "Reset PW" in the admin panel to get a one-off
+  temporary password to hand to the user, who should then change it via the 🔑 Password
+  panel. Password changes never touch E2E keys (those live in the browser), so
+  conversations and safety numbers are unaffected.
+
+## Sessions & key hygiene
+
+- Sessions **slide with activity**: tokens live 7 days, and any API call on a token older
+  than an hour gets a fresh one automatically. Active users never see the login screen;
+  7 idle days log you out.
+- Each device's **signed prekey rotates weekly** (transparent to peers; identity keys and
+  safety numbers never change). One-time prekeys are single-use and topped up
+  automatically, as before.
+- **Rate limits** are on by default: login failures, registrations, message sends, and
+  attachment uploads (see the table above). Behind Railway/Cloudflare set `TRUST_PROXY=1`
+  so per-IP limits apply to real client addresses instead of the proxy's.
 
 ## Remote testing (friends over a mesh VPN / LAN)
 

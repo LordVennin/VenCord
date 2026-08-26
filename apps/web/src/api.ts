@@ -59,6 +59,17 @@ export class ApiClient {
     return this.token !== null;
   }
 
+  // Sessions slide: the server attaches a fresh token to responses when the
+  // current one is aging, so active users never hit the login screen.
+  private absorbRefreshedToken(response: Response): void {
+    const refreshed = response.headers.get("X-Refreshed-Token");
+
+    if (refreshed && refreshed !== this.token) {
+      this.token = refreshed;
+      localStorage.setItem(TOKEN_STORAGE_KEY, refreshed);
+    }
+  }
+
   private async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const response = await fetch(`/api${path}`, {
       method,
@@ -70,6 +81,7 @@ export class ApiClient {
       signal,
     });
 
+    this.absorbRefreshedToken(response);
     const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
 
     if (!response.ok) {
@@ -99,6 +111,14 @@ export class ApiClient {
 
   adminSetBan(username: string, banned: boolean): Promise<{ username: string; banned: boolean }> {
     return this.request("POST", `/admin/users/${encodeURIComponent(username)}/${banned ? "ban" : "unban"}`);
+  }
+
+  adminResetPassword(username: string): Promise<{ username: string; tempPassword: string }> {
+    return this.request("POST", `/admin/users/${encodeURIComponent(username)}/reset-password`);
+  }
+
+  changePassword(currentPassword: string, newPassword: string): Promise<{ ok: boolean }> {
+    return this.request("POST", "/auth/change-password", { currentPassword, newPassword });
   }
 
   async login(username: string, password: string): Promise<ApiUser> {
@@ -169,6 +189,8 @@ export class ApiClient {
       signal,
     });
 
+    this.absorbRefreshedToken(response);
+
     if (!response.ok || !response.body) {
       throw new ApiError(response.status, "STREAM_FAILED", `Event stream failed with status ${response.status}`);
     }
@@ -186,6 +208,7 @@ export class ApiClient {
       body: ciphertext,
     });
 
+    this.absorbRefreshedToken(response);
     const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
 
     if (!response.ok) {

@@ -14,6 +14,11 @@ import type { SignalProtocolStore } from "./store.ts";
 const SIGNAL_DEVICE_SLOT = 1;
 const ONE_TIME_PREKEY_BATCH = 50;
 const ONE_TIME_PREKEY_LOW_WATER = 20;
+// Signed prekeys rotate weekly (Signal's reference clients use days-to-weeks):
+// a leaked signed prekey then only helps an attacker for the rotation window.
+// Old signed prekeys stay in the local store, so prekey messages built from a
+// bundle claimed just before rotation still decrypt.
+const SIGNED_PREKEY_ROTATION_MS = 7 * 24 * 60 * 60 * 1000;
 // Same iteration count as the Signal reference clients, so numbers are
 // comparably expensive to brute-force.
 const FINGERPRINT_ITERATIONS = 5200;
@@ -90,10 +95,18 @@ export class SignalService {
     await this.store.initializeIdentity({ keyPair, registrationId });
   }
 
-  // Publishes a fresh bundle if the server has none for this device, or tops
-  // up one-time prekeys when the pool runs low. Key ids increase monotonically
-  // across publishes so a re-publish can never collide with claimed ids.
-  async ensurePublishedBundle(deviceId: string, serverHasBundle: boolean, serverOneTimeCount: number): Promise<void> {
+  // Publishes a fresh bundle if the server has none for this device, rotates
+  // the signed prekey when the published one is older than the rotation
+  // window, or tops up one-time prekeys when the pool runs low. Key ids
+  // increase monotonically across publishes so a re-publish can never collide
+  // with claimed ids. The identity key never changes here — rotation is
+  // invisible to peers and never touches established sessions.
+  async ensurePublishedBundle(
+    deviceId: string,
+    serverHasBundle: boolean,
+    serverOneTimeCount: number,
+    rotationMs = SIGNED_PREKEY_ROTATION_MS
+  ): Promise<void> {
     await this.ensureIdentity();
     const identityKeyPair = await this.store.getIdentityKeyPair();
     const registrationId = await this.store.getLocalRegistrationId();
@@ -102,7 +115,10 @@ export class SignalService {
       throw new Error("Local Signal identity is missing.");
     }
 
-    if (!serverHasBundle) {
+    const publishedAt = await this.store.getValue<number>("signedPreKeyPublishedAt");
+    const rotationDue = serverHasBundle && publishedAt !== undefined && Date.now() - publishedAt >= rotationMs;
+
+    if (!serverHasBundle || rotationDue) {
       const signedKeyId = ((await this.store.getValue<number>("nextSignedPreKeyId")) ?? 0) + 1;
       const signedPreKey = await KeyHelper.generateSignedPreKey(identityKeyPair, signedKeyId);
       await this.store.storeSignedPreKey(signedPreKey.keyId, signedPreKey.keyPair);
@@ -120,7 +136,13 @@ export class SignalService {
         },
         oneTimePreKeys,
       });
+      await this.store.setValue("signedPreKeyPublishedAt", Date.now());
       return;
+    }
+
+    if (publishedAt === undefined) {
+      // Devices published before rotation existed: start the clock now.
+      await this.store.setValue("signedPreKeyPublishedAt", Date.now());
     }
 
     if (serverOneTimeCount < ONE_TIME_PREKEY_LOW_WATER) {

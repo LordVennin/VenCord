@@ -385,6 +385,27 @@ input:focus {
   font-size: 12px;
 }
 
+.admin-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.admin-note {
+  font-size: 12px;
+  color: var(--text-muted);
+  user-select: all;
+  word-break: break-all;
+}
+
+.password-panel input {
+  width: 100%;
+}
+
+.password-panel button {
+  align-self: flex-start;
+}
+
 .admin-user small {
   color: var(--text-muted);
 }

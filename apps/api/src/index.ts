@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { extname, join, resolve as resolvePath } from "node:path";
@@ -186,6 +186,88 @@ function isAdmin(session: AuthenticatedSession): boolean {
   return adminUsernames.has(session.username);
 }
 
+// ---------------------------------------------------------------------------
+// Rate limiting (in-memory sliding windows; per-process, which is fine for a
+// single-instance deployment). RATE_LIMITS=off disables everything — the E2E
+// suite uses that so bulk account creation doesn't trip the register limit.
+// ---------------------------------------------------------------------------
+
+const rateLimitsDisabled = (process.env.RATE_LIMITS ?? "").trim().toLowerCase() === "off";
+// Only trust X-Forwarded-For behind a reverse proxy (TRUST_PROXY=1) —
+// otherwise clients could spoof their way past per-IP limits.
+const trustProxy = process.env.TRUST_PROXY === "1";
+
+function envLimit(name: string, fallback: number): number {
+  const configured = Number(process.env[name]);
+  return Number.isFinite(configured) && configured > 0 ? configured : fallback;
+}
+
+const LOGIN_FAILURE_LIMIT = envLimit("RATE_LIMIT_LOGIN_FAILURES", 10);
+const LOGIN_FAILURE_WINDOW_MS = 15 * 60 * 1000;
+const REGISTER_LIMIT_PER_HOUR = envLimit("RATE_LIMIT_REGISTRATIONS_PER_HOUR", 30);
+const MESSAGES_LIMIT_PER_MINUTE = envLimit("RATE_LIMIT_MESSAGES_PER_MINUTE", 120);
+const BLOBS_LIMIT_PER_MINUTE = envLimit("RATE_LIMIT_BLOBS_PER_MINUTE", 30);
+
+const rateBuckets = new Map<string, number[]>();
+
+setInterval(() => {
+  const cutoff = Date.now() - 60 * 60 * 1000;
+
+  for (const [key, bucket] of rateBuckets) {
+    if (bucket.every((timestamp) => timestamp <= cutoff)) {
+      rateBuckets.delete(key);
+    }
+  }
+}, 10 * 60 * 1000).unref();
+
+function clientIp(req: IncomingMessage): string {
+  if (trustProxy) {
+    const forwarded = req.headers["x-forwarded-for"];
+    const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(",")[0]?.trim();
+
+    if (first) {
+      return first;
+    }
+  }
+
+  return req.socket.remoteAddress ?? "unknown";
+}
+
+function countRecent(key: string, windowMs: number): number {
+  const now = Date.now();
+  const fresh = (rateBuckets.get(key) ?? []).filter((timestamp) => timestamp > now - windowMs);
+  rateBuckets.set(key, fresh);
+  return fresh.length;
+}
+
+function recordEvent(key: string): void {
+  const bucket = rateBuckets.get(key) ?? [];
+  bucket.push(Date.now());
+  rateBuckets.set(key, bucket);
+}
+
+// Counts the request against the limit, throwing 429 once the window is full.
+function takeRateLimit(key: string, limit: number, windowMs: number): void {
+  if (rateLimitsDisabled) {
+    return;
+  }
+
+  if (countRecent(key, windowMs) >= limit) {
+    const oldest = rateBuckets.get(key)?.[0] ?? Date.now();
+    const retryAfterSeconds = Math.max(1, Math.ceil((oldest + windowMs - Date.now()) / 1000));
+    throw new HttpError(429, "RATE_LIMITED", `Too many requests. Try again in ${retryAfterSeconds}s.`);
+  }
+
+  recordEvent(key);
+}
+
+// Any authenticated request on a token older than this gets a replacement in
+// the X-Refreshed-Token response header, so sessions slide with activity.
+const TOKEN_REFRESH_AFTER_SECONDS = (() => {
+  const configured = Number(process.env.TOKEN_REFRESH_AFTER_SECONDS);
+  return Number.isFinite(configured) && configured >= 0 ? configured : 60 * 60;
+})();
+
 // Auth plus ban enforcement: a banned account is rejected on every
 // authenticated call, not just at login.
 function requireActiveSession(req: IncomingMessage, res: ServerResponse): AuthenticatedSession | null {
@@ -205,6 +287,10 @@ function requireActiveSession(req: IncomingMessage, res: ServerResponse): Authen
   if (user.bannedAt) {
     sendJson(res, 403, { code: "BANNED", message: "This account has been banned." });
     return null;
+  }
+
+  if (Math.floor(Date.now() / 1000) - session.issuedAt >= TOKEN_REFRESH_AFTER_SECONDS) {
+    res.setHeader("X-Refreshed-Token", createSessionToken(user).accessToken);
   }
 
   return session;
@@ -317,6 +403,7 @@ route("GET", "/health", ({ res }) => {
 // ---------------------------------------------------------------------------
 
 route("POST", "/auth/register", async ({ req, res }) => {
+  takeRateLimit(`register:${clientIp(req)}`, REGISTER_LIMIT_PER_HOUR, 60 * 60 * 1000);
   const body = asRecord(await readJsonBody(req));
   const password = typeof body.password === "string" ? body.password : "";
 
@@ -342,11 +429,23 @@ route("POST", "/auth/login", async ({ req, res }) => {
   const body = asRecord(await readJsonBody(req));
   const username = typeof body.username === "string" ? normalizeUsername(body.username) : "";
   const password = typeof body.password === "string" ? body.password : "";
+
+  // Failure-only throttle: repeated wrong passwords lock the (ip, username)
+  // pair out for the window; a successful login clears the count.
+  const failureKey = `login:${clientIp(req)}:${username}`;
+
+  if (!rateLimitsDisabled && countRecent(failureKey, LOGIN_FAILURE_WINDOW_MS) >= LOGIN_FAILURE_LIMIT) {
+    throw new HttpError(429, "RATE_LIMITED", "Too many failed login attempts. Try again later.");
+  }
+
   const user = username ? users.getByUsername(username) : undefined;
 
   if (!user || !verifyPassword(password, user.passwordHash)) {
+    recordEvent(failureKey);
     throw new HttpError(401, "INVALID_CREDENTIALS", "Invalid username or password.");
   }
+
+  rateBuckets.delete(failureKey);
 
   if (user.bannedAt) {
     throw new HttpError(403, "BANNED", "This account has been banned.");
@@ -358,6 +457,32 @@ route("POST", "/auth/login", async ({ req, res }) => {
     expiresIn: token.expiresIn,
     user: { id: user.id, username: user.username, displayName: user.displayName },
   });
+});
+
+// Password changes only gate the account — E2E keys live in the browser and
+// are untouched, so this never affects existing conversations.
+route("POST", "/auth/change-password", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const body = asRecord(await readJsonBody(req));
+  const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : "";
+  const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
+  const user = users.getById(session.userId);
+
+  if (!user || !verifyPassword(currentPassword, user.passwordHash)) {
+    throw new HttpError(403, "WRONG_PASSWORD", "Current password is incorrect.");
+  }
+
+  if (newPassword.length < 8 || newPassword.length > 256) {
+    throw new HttpError(400, "INVALID_PASSWORD", "password must be between 8 and 256 characters.");
+  }
+
+  users.setPasswordHash(user.username, hashPassword(newPassword));
+  sendJson(res, 200, { ok: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -435,6 +560,33 @@ route("POST", "/admin/users/:username/unban", ({ req, res, params }) => {
   }
 
   sendJson(res, 200, { username: user.username, banned: false });
+});
+
+// Recovery for forgotten passwords: the admin gets a one-off temporary
+// password to hand to the user, who should change it after logging in.
+// Admin accounts are excluded so one admin can't take over another.
+route("POST", "/admin/users/:username/reset-password", ({ req, res, params }) => {
+  const session = requireAdminSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const username = normalizeUsername(decodeURIComponent(params.username));
+
+  if (adminUsernames.has(username)) {
+    throw new HttpError(400, "CANNOT_RESET_ADMIN", "Admin passwords can only be changed by their owner.");
+  }
+
+  const user = users.getByUsername(username);
+
+  if (!user) {
+    throw new HttpError(404, "USER_NOT_FOUND", "User not found.");
+  }
+
+  const tempPassword = `temp-${randomBytes(9).toString("base64url")}`;
+  users.setPasswordHash(username, hashPassword(tempPassword));
+  sendJson(res, 200, { username: user.username, tempPassword });
 });
 
 route("GET", "/users/:username/devices", ({ req, res, params }) => {
@@ -577,6 +729,7 @@ route("POST", "/messages", async ({ req, res }) => {
     return;
   }
 
+  takeRateLimit(`messages:${session.userId}`, MESSAGES_LIMIT_PER_MINUTE, 60 * 1000);
   const body = asRecord(await readJsonBody(req));
   const senderDeviceId = typeof body.senderDeviceId === "string" ? body.senderDeviceId : "";
   const senderDevice = devices.findActiveByIdAndUserId(senderDeviceId, session.userId);
@@ -702,6 +855,7 @@ route("POST", "/blobs", async ({ req, res }) => {
     return;
   }
 
+  takeRateLimit(`blobs:${session.userId}`, BLOBS_LIMIT_PER_MINUTE, 60 * 1000);
   const bytes = await readRawBody(req, MAX_BLOB_BYTES);
 
   if (bytes.length === 0) {

@@ -17,7 +17,15 @@ export type AuthenticatedSession = {
   expiresAt: number;
 };
 
-const DEFAULT_SESSION_TTL_SECONDS = 60 * 60 * 24;
+// Sessions slide: tokens live 7 days, and any authenticated request on a
+// token older than the refresh threshold gets a fresh one (X-Refreshed-Token
+// header). Active users therefore never re-login; only 7 idle days log out.
+const DEFAULT_SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
+
+function getSessionTtlSeconds(): number {
+  const configured = Number(process.env.SESSION_TTL_SECONDS);
+  return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_SESSION_TTL_SECONDS;
+}
 
 function getJwtSecret(): string {
   return process.env.JWT_SECRET ?? "dev-insecure-secret";
@@ -49,7 +57,7 @@ function safeEqualStrings(a: string, b: string): boolean {
 export function createSessionToken(
   user: { id: string; username: string; displayName: string },
   nowSeconds = Math.floor(Date.now() / 1000),
-  ttlSeconds = DEFAULT_SESSION_TTL_SECONDS
+  ttlSeconds = getSessionTtlSeconds()
 ): { accessToken: string; expiresIn: number } {
   const header = { alg: "HS256", typ: "JWT" };
   const payload: TokenPayload = {

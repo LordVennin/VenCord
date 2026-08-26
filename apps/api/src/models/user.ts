@@ -167,6 +167,12 @@ export class UserRepository {
     return { id: row.id, username: row.username, displayName: row.display_name };
   }
 
+  setPasswordHash(username: string, passwordHash: string): void {
+    this.db
+      .prepare("UPDATE users SET password_hash = ? WHERE username = ?")
+      .run(passwordHash, normalizeUsername(username));
+  }
+
   setBanned(username: string, banned: boolean, now = new Date()): User | undefined {
     const normalized = normalizeUsername(username);
     this.db

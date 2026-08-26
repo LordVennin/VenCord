@@ -52,6 +52,7 @@ const identityAlerts = new Map<string, string>();
 let showSafetyNumbers = false;
 let isAdminUser = false;
 let showAdminPanel = false;
+let showPasswordPanel = false;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -727,8 +728,10 @@ function captureUiState() {
   const list = document.querySelector<HTMLDivElement>(".messages");
   const composer = document.querySelector<HTMLInputElement>('.composer input:not([type="file"])');
   const search = document.querySelector<HTMLInputElement>('input[placeholder="Add contact: exact username"]');
+  const passwordInputs = [...document.querySelectorAll<HTMLInputElement>(".password-panel input")];
 
   return {
+    password: passwordInputs.map((input) => ({ value: input.value, focused: document.activeElement === input })),
     scroll: list
       ? { top: list.scrollTop, atBottom: list.scrollTop + list.clientHeight >= list.scrollHeight - 80 }
       : null,
@@ -821,6 +824,13 @@ async function renderMain(): Promise<void> {
     headerChildren.push(enableNotifications);
   }
 
+  const passwordButton = el("button", { class: "ghost" }, showPasswordPanel ? "Close password" : "🔑 Password");
+  passwordButton.addEventListener("click", () => {
+    showPasswordPanel = !showPasswordPanel;
+    void renderMain();
+  });
+  headerChildren.push(passwordButton);
+
   if (isAdminUser) {
     const adminButton = el("button", { class: "ghost" }, showAdminPanel ? "Close admin" : "🛡 Admin");
     adminButton.addEventListener("click", () => {
@@ -828,6 +838,30 @@ async function renderMain(): Promise<void> {
       void renderMain();
     });
     headerChildren.push(adminButton);
+  }
+
+  const passwordPanel = el("div", { class: "admin-panel password-panel" });
+
+  if (showPasswordPanel) {
+    const currentInput = el("input", { type: "password", placeholder: "current password" });
+    const newInput = el("input", { type: "password", placeholder: "new password (min 8 chars)" });
+    const status = el("div", { class: "meta password-status" });
+    const saveButton = el("button", {}, "Update password");
+
+    saveButton.addEventListener("click", () => {
+      void (async () => {
+        try {
+          await api.changePassword(currentInput.value, newInput.value);
+          currentInput.value = "";
+          newInput.value = "";
+          status.textContent = "Password updated.";
+        } catch (error) {
+          status.textContent = error instanceof Error ? error.message : "Password change failed.";
+        }
+      })();
+    });
+
+    passwordPanel.append(el("div", { class: "admin-title" }, "Change password"), currentInput, newInput, saveButton, status);
   }
 
   const adminPanel = el("div", { class: "admin-panel" });
@@ -850,8 +884,25 @@ async function renderMain(): Promise<void> {
             );
 
             const row = el("div", { class: "admin-row" }, label);
+            const entryWrap = el("div", { class: "admin-entry" }, row);
 
             if (!entry.admin) {
+              const reset = el("button", { class: "ghost" }, "Reset PW");
+              reset.addEventListener("click", () => {
+                void api
+                  .adminResetPassword(entry.username)
+                  .then(({ tempPassword }) => {
+                    // Shown once, in the panel only — hand it to the user,
+                    // who should change it after logging in.
+                    entryWrap.append(el("div", { class: "admin-note" }, `temp password: ${tempPassword}`));
+                    reset.disabled = true;
+                  })
+                  .catch((error) => {
+                    reset.textContent = "Failed";
+                    console.error("Password reset failed:", error);
+                  });
+              });
+
               const toggle = el("button", { class: "ghost" }, entry.banned ? "Unban" : "Ban");
               toggle.addEventListener("click", () => {
                 void api
@@ -862,10 +913,10 @@ async function renderMain(): Promise<void> {
                     console.error("Ban toggle failed:", error);
                   });
               });
-              row.append(toggle);
+              row.append(reset, toggle);
             }
 
-            return row;
+            return entryWrap;
           })
         );
       })
@@ -878,6 +929,7 @@ async function renderMain(): Promise<void> {
     "div",
     { class: "sidebar" },
     el("header", {}, ...headerChildren),
+    ...(showPasswordPanel ? [passwordPanel] : []),
     ...(isAdminUser && showAdminPanel ? [adminPanel] : []),
     contactList,
     el("div", { class: "statusline", id: "statusline" })
@@ -1214,6 +1266,24 @@ async function renderMain(): Promise<void> {
 
   app.replaceChildren(sidebar, chat);
   updateStatusline();
+
+  if (uiState.password.some((state) => state.value || state.focused)) {
+    queueMicrotask(() => {
+      const inputs = [...document.querySelectorAll<HTMLInputElement>(".password-panel input")];
+
+      uiState.password.forEach((state, index) => {
+        const input = inputs[index];
+
+        if (input) {
+          input.value = state.value;
+
+          if (state.focused) {
+            input.focus();
+          }
+        }
+      });
+    });
+  }
 
   if (uiState.search?.value || uiState.search?.focused) {
     queueMicrotask(() => {
