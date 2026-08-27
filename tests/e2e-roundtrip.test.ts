@@ -729,6 +729,50 @@ test("re-registering with the same installation reuses the device", async () => 
   assert.equal((listing.devices as unknown[]).length, 2, "no duplicate devices per installation");
 });
 
+test("mutes and do-not-disturb are stored per user with expiry", async () => {
+  const quinn = await createActor("quinn");
+  const other = await createActor("quinn_peer");
+
+  const empty = await quinn.api.request("GET", "/mutes");
+  assert.deepEqual(empty.conversations, []);
+  assert.equal(empty.dndUntil, null);
+
+  // Indefinite mute (no "until").
+  const muted = await quinn.api.request("PUT", "/mutes/quinn_peer", {});
+  assert.deepEqual(
+    (muted.conversations as Array<{ key: string }>).map((entry) => entry.key),
+    ["quinn_peer"]
+  );
+
+  // Mutes are per user: the other party sees none of this.
+  const theirs = await other.api.request("GET", "/mutes");
+  assert.deepEqual(theirs.conversations, []);
+
+  // An already-expired mute is swept rather than reported.
+  await quinn.api.request("PUT", "/mutes/stale_peer", { until: new Date(Date.now() - 60_000).toISOString() });
+  const afterSweep = await quinn.api.request("GET", "/mutes");
+  assert.ok(
+    !(afterSweep.conversations as Array<{ key: string }>).some((entry) => entry.key === "stale_peer"),
+    "expired mutes must not be reported as active"
+  );
+
+  await quinn.api.request("DELETE", "/mutes/quinn_peer");
+  const unmuted = await quinn.api.request("GET", "/mutes");
+  assert.deepEqual(unmuted.conversations, []);
+
+  // Do-not-disturb with a deadline, then cleared.
+  const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const dnd = await quinn.api.request("PUT", "/dnd", { until });
+  assert.equal(dnd.dndUntil, until);
+  const cleared = await quinn.api.request("DELETE", "/dnd");
+  assert.equal(cleared.dndUntil, null);
+
+  // Expired do-not-disturb reports as off.
+  await quinn.api.request("PUT", "/dnd", { until: new Date(Date.now() - 60_000).toISOString() });
+  const expired = await quinn.api.request("GET", "/mutes");
+  assert.equal(expired.dndUntil, null);
+});
+
 test("push subscriptions are stored, scoped to the device, and cleaned up", async () => {
   const percy = await createActor("percy");
 
@@ -901,6 +945,32 @@ test("a configured server pushes only to devices with no live connection", async
       streamAbort.abort();
       await reader.cancel().catch(() => {});
     }
+
+    // --- Muted conversation: offline, but silenced at the source.
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 500));
+    const beforeMute = connectionAttempts;
+    await call(receiver.token, "PUT", "/mutes/pusher", {});
+    await send("bXV0ZWQ=");
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 1500));
+    assert.equal(connectionAttempts, beforeMute, "a muted conversation must not push at all");
+
+    // --- Unmuted again: pushes resume.
+    await call(receiver.token, "DELETE", "/mutes/pusher");
+    await send("dW5tdXRlZA==");
+    const resumeDeadline = Date.now() + 10000;
+
+    while (connectionAttempts === beforeMute && Date.now() < resumeDeadline) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    }
+
+    assert.ok(connectionAttempts > beforeMute, "unmuting must restore pushes");
+
+    // --- Global do-not-disturb silences every conversation.
+    const beforeDnd = connectionAttempts;
+    await call(receiver.token, "PUT", "/dnd", {});
+    await send("ZG5k");
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 1500));
+    assert.equal(connectionAttempts, beforeDnd, "do-not-disturb must suppress pushes");
   } finally {
     pushProcess.kill("SIGTERM");
     await new Promise<void>((resolvePromise) => pushService.close(() => resolvePromise()));

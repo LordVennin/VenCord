@@ -71,8 +71,9 @@ Environment (all optional in dev):
   code (the register form shows an invite field — it's safe to share the code with the
   people you invite). Existing accounts are unaffected.
 - **Forgotten passwords**: admins can hit "Reset PW" in the admin panel to get a one-off
-  temporary password to hand to the user, who should then change it under ⚙ Settings. Password changes never touch E2E keys (those live in the browser), so
-  conversations and safety numbers are unaffected.
+  temporary password to hand to the user, who should then change it under ⚙ Settings.
+  Password changes never touch E2E keys (those live in the browser), so conversations
+  and safety numbers are unaffected.
 
 ## Mobile & notifications
 
@@ -84,6 +85,7 @@ PWA, the home-screen icon badge), and days are separated in long conversations.
 Notifications go through a service worker (`apps/web/public/sw.js`) because mobile
 browsers reject the page-level `Notification` constructor outright. The worker has
 no fetch handler, so it never caches anything and a redeploy can't be served stale.
+
 ### Web Push
 
 With `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` set, the server wakes devices
@@ -115,6 +117,20 @@ Remaining limits:
   Home Screen, then grant permission from the installed app. In a plain Safari
   tab, iOS shows nothing.
 - Push delivery is best-effort and subject to OS battery optimization.
+
+## Muting & do-not-disturb
+
+The 🔔 button in a conversation header mutes it; ⚙ Settings has a global
+do-not-disturb with 1 hour / 8 hours / until-you-turn-it-off. Both are stored
+**server-side**, which is the point: a muted conversation never sends a push, so
+the device is not woken at all. Client-side suppression would still cost the
+wake and the battery — and because Web Push is `userVisibleOnly`, a woken worker
+that shows nothing eventually gets replaced by the browser's own "site updated
+in the background" notification.
+
+Muting silences the buzz, not the message: unread counts still accrue (the badge
+just renders dimmed) and nothing is dropped. Timed mutes are swept once they
+expire, so the state a client sees is always live.
 
 ## Devices
 

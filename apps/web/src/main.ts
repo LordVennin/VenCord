@@ -1,4 +1,4 @@
-import { ApiClient, ApiError, type ApiDevice, type ApiUser } from "./api.ts";
+import { ApiClient, ApiError, type ApiDevice, type ApiUser, type MuteState } from "./api.ts";
 import {
   MAX_ATTACHMENT_BYTES,
   decryptAttachment,
@@ -62,6 +62,10 @@ let showSettings = false;
 // conversation. This tracks which one the phone is currently looking at.
 let mobileShowChat = false;
 let swRegistration: ServiceWorkerRegistration | null = null;
+// Mirrors the server's mute state. The server is the authority (it decides
+// what gets pushed); this copy only suppresses in-app notifications and
+// drives the UI.
+let muteState: MuteState = { conversations: [], dndUntil: null };
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -344,10 +348,35 @@ function base64UrlToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+function isConversationMuted(conversationKey: string): boolean {
+  const nowIso = new Date().toISOString();
+
+  if (muteState.dndUntil && muteState.dndUntil > nowIso) {
+    return true;
+  }
+
+  const entry = muteState.conversations.find((item) => item.key === conversationKey.toLowerCase());
+  return Boolean(entry && entry.until > nowIso);
+}
+
+async function refreshMuteState(): Promise<void> {
+  try {
+    muteState = await api.getMutes();
+  } catch {
+    // Non-fatal: without it the client just doesn't suppress locally, and the
+    // server still enforces mutes for pushes.
+  }
+}
+
 // Notify unless the user is actively looking at this very conversation.
 // Plaintext previews never leave the device — the notification renders locally.
 async function maybeNotify(senderUsername: string, text: string, count = 1): Promise<void> {
-  if (!notificationsAvailable() || Notification.permission !== "granted" || isViewingConversation(senderUsername)) {
+  if (
+    !notificationsAvailable() ||
+    Notification.permission !== "granted" ||
+    isViewingConversation(senderUsername) ||
+    isConversationMuted(senderUsername)
+  ) {
     return;
   }
 
@@ -1043,11 +1072,17 @@ async function renderMain(): Promise<void> {
     contactList.replaceChildren(
       ...byRecency(list).map((contact) => {
         const unread = conversationMeta[contact.username]?.unread ?? 0;
+        const contactMuted = isConversationMuted(contact.username);
         const item = el(
           "div",
           { class: `contact${activePeer?.username === contact.username ? " active" : ""}${unread > 0 ? " unread" : ""}` },
           el("span", { class: "contact-name" }, `${contact.displayName} (@${contact.username})`),
-          ...(unread > 0 ? [el("span", { class: "unread-badge" }, unread > 99 ? "99+" : String(unread))] : [])
+          ...(contactMuted ? [el("span", { class: "muted-mark", title: "Muted" }, "🔕")] : []),
+          // A muted conversation still counts unread — muting silences the
+          // buzz, not the message — but the badge is dimmed to match.
+          ...(unread > 0
+            ? [el("span", { class: `unread-badge${contactMuted ? " dim" : ""}` }, unread > 99 ? "99+" : String(unread))]
+            : [])
         );
         item.addEventListener("click", () => openConversation(contact.username));
         return item;
@@ -1243,7 +1278,55 @@ async function renderMain(): Promise<void> {
       })();
     });
 
+    // --- Do not disturb -----------------------------------------------------
+    const dndActive = Boolean(muteState.dndUntil && muteState.dndUntil > new Date().toISOString());
+    const dndStatus = el(
+      "div",
+      { class: "meta" },
+      dndActive
+        ? muteState.dndUntil!.startsWith("9999")
+          ? "All notifications are off until you turn them back on."
+          : `All notifications are off until ${new Date(muteState.dndUntil!).toLocaleString()}.`
+        : "Notifications are on."
+    );
+
+    const dndButtons = el("div", { class: "dnd-buttons" });
+    const applyDnd = (action: Promise<MuteState>) => {
+      void action
+        .then((state) => {
+          muteState = state;
+          return renderMain();
+        })
+        .catch((error) => {
+          dndStatus.textContent = error instanceof Error ? error.message : "Could not update do not disturb.";
+        });
+    };
+
+    if (dndActive) {
+      const resume = el("button", {}, "Turn notifications back on");
+      resume.addEventListener("click", () => applyDnd(api.clearDnd()));
+      dndButtons.append(resume);
+    } else {
+      for (const [label, hours] of [
+        ["1 hour", 1],
+        ["8 hours", 8],
+      ] as Array<[string, number]>) {
+        const button = el("button", { class: "ghost" }, label);
+        button.addEventListener("click", () =>
+          applyDnd(api.setDnd(new Date(Date.now() + hours * 60 * 60 * 1000).toISOString()))
+        );
+        dndButtons.append(button);
+      }
+
+      const untilOff = el("button", { class: "ghost" }, "Until I turn it back on");
+      untilOff.addEventListener("click", () => applyDnd(api.setDnd()));
+      dndButtons.append(untilOff);
+    }
+
     settingsPanel.append(
+      el("div", { class: "admin-title" }, "Do not disturb"),
+      dndStatus,
+      dndButtons,
       el("div", { class: "admin-title" }, "Devices"),
       deviceList,
       el("div", { class: "admin-title" }, "Change password"),
@@ -1538,6 +1621,26 @@ async function renderMain(): Promise<void> {
       void renderMain();
     });
 
+    const muted = isConversationMuted(activePeer.username);
+    const muteButton = el(
+      "button",
+      { class: "ghost", title: muted ? "Unmute this conversation" : "Mute this conversation" },
+      muted ? "🔕" : "🔔"
+    );
+    muteButton.addEventListener("click", () => {
+      const peerName = activePeer!.username;
+      muteButton.disabled = true;
+      void (muted ? api.unmuteConversation(peerName) : api.muteConversation(peerName))
+        .then((state) => {
+          muteState = state;
+          return renderMain();
+        })
+        .catch((error) => {
+          muteButton.disabled = false;
+          console.error("Mute toggle failed:", error);
+        });
+    });
+
     const verifyButton = el("button", { class: "ghost" }, showSafetyNumbers ? "Hide verification" : "Verify");
     verifyButton.addEventListener("click", () => {
       showSafetyNumbers = !showSafetyNumbers;
@@ -1572,7 +1675,7 @@ async function renderMain(): Promise<void> {
           )
         )
       ),
-      verifyButton
+      el("span", { class: "chat-actions" }, muteButton, verifyButton)
     );
 
     const extras: HTMLElement[] = [];
@@ -1769,6 +1872,7 @@ async function bootstrapSession(): Promise<void> {
   await signal.ensurePublishedBundle(myDevice.id, me?.hasBundle ?? false, me?.oneTimePreKeyCount ?? 0);
 
   await loadConversationMeta();
+  await refreshMuteState();
   void ensurePushSubscription();
 
   // Admin status is discovered, not stored: the only signal is whether the

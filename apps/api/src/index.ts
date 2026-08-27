@@ -29,6 +29,7 @@ import {
 } from "./models/prekeys.ts";
 import { BlobQuotaError, BlobRepository, MAX_BLOB_BYTES } from "./models/blobs.ts";
 import { PushService, PushValidationError, validatePushSubscription } from "./push.ts";
+import { MuteRepository, MuteValidationError, parseMuteUntil, validateConversationKey } from "./models/mutes.ts";
 import { resolveDatabasePath } from "./db.ts";
 import { dirname } from "node:path";
 
@@ -43,6 +44,7 @@ const mailbox = new MailboxRepository(db);
 const eventBus = new DeviceEventBus();
 const blobs = new BlobRepository(db, process.env.BLOB_DIR ?? join(dirname(resolveDatabasePath()), "blobs"));
 const push = new PushService(db);
+const mutes = new MuteRepository(db);
 
 blobs.sweepExpired();
 setInterval(() => blobs.sweepExpired(), 60 * 60 * 1000).unref();
@@ -656,6 +658,67 @@ route("GET", "/devices/mine", ({ req, res }) => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// Mutes & do-not-disturb
+// ---------------------------------------------------------------------------
+
+route("GET", "/mutes", ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  sendJson(res, 200, mutes.getState(session.userId));
+});
+
+route("PUT", "/mutes/:conversationKey", async ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const body = asRecord(await readJsonBody(req));
+  const key = validateConversationKey(decodeURIComponent(params.conversationKey));
+  mutes.mute(session.userId, key, parseMuteUntil(body.until));
+  sendJson(res, 200, mutes.getState(session.userId));
+});
+
+route("DELETE", "/mutes/:conversationKey", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  mutes.unmute(session.userId, validateConversationKey(decodeURIComponent(params.conversationKey)));
+  sendJson(res, 200, mutes.getState(session.userId));
+});
+
+route("PUT", "/dnd", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const body = asRecord(await readJsonBody(req));
+  mutes.setDnd(session.userId, parseMuteUntil(body.until));
+  sendJson(res, 200, mutes.getState(session.userId));
+});
+
+route("DELETE", "/dnd", ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  mutes.setDnd(session.userId, null);
+  sendJson(res, 200, mutes.getState(session.userId));
+});
+
 // The client needs this to call pushManager.subscribe(). Null when the server
 // has no VAPID keys configured, which the client treats as "push unavailable".
 route("GET", "/push/public-key", ({ res }) => {
@@ -815,10 +878,16 @@ route("POST", "/messages", async ({ req, res }) => {
 
   const messages = validateOutboundMessages(body);
 
+  const recipientUserIds = new Map<string, string>();
+
   for (const message of messages) {
-    if (!devices.findActiveById(message.recipientDeviceId)) {
+    const recipientDevice = devices.findActiveById(message.recipientDeviceId);
+
+    if (!recipientDevice) {
       throw new HttpError(404, "RECIPIENT_DEVICE_NOT_FOUND", `Unknown recipient device ${message.recipientDeviceId}.`);
     }
+
+    recipientUserIds.set(message.recipientDeviceId, recipientDevice.userId);
   }
 
   const accepted = mailbox.enqueue(
@@ -835,7 +904,16 @@ route("POST", "/messages", async ({ req, res }) => {
     // A connected device syncs within milliseconds and raises its own
     // notification; pushing to it as well would double-notify. Push exists
     // for devices that are backgrounded or fully closed.
-    if (!connected) {
+    if (connected) {
+      continue;
+    }
+
+    // A muted conversation (or global do-not-disturb) suppresses the push at
+    // the source, so the device is never even woken. Unread counts still
+    // accrue in-app — muting silences the buzz, not the message.
+    const recipientUserId = recipientUserIds.get(recipientDeviceId);
+
+    if (recipientUserId && !mutes.isSilenced(recipientUserId, session.username)) {
       void push.notify(recipientDeviceId, session.username);
     }
   }
@@ -984,6 +1062,7 @@ function toHttpError(error: unknown): HttpError {
     error instanceof DeviceInputValidationError ||
     error instanceof PrekeyValidationError ||
     error instanceof PushValidationError ||
+    error instanceof MuteValidationError ||
     error instanceof MailboxValidationError
   ) {
     return new HttpError(400, "VALIDATION_ERROR", error.message);

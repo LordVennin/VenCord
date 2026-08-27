@@ -51,6 +51,10 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     db.exec("ALTER TABLE users ADD COLUMN banned_at TEXT;");
   }
 
+  if (!userColumns.some((column) => column.name === "dnd_until")) {
+    db.exec("ALTER TABLE users ADD COLUMN dnd_until TEXT;");
+  }
+
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_devices_user ON devices (user_id);
   `);
@@ -140,6 +144,19 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
 
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_blobs_owner ON blobs (owner_user_id);
+  `);
+
+  // Per-conversation mutes. conversation_key is the other party's username for
+  // a DM (and will be the group id once groups exist).
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS conversation_mutes (
+      user_id TEXT NOT NULL,
+      conversation_key TEXT NOT NULL,
+      muted_until TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, conversation_key),
+      FOREIGN KEY (user_id) REFERENCES users (id)
+    );
   `);
 
   // Web Push subscriptions, one per device. Deleted with the device, and

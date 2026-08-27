@@ -1,5 +1,10 @@
 export type ApiUser = { id: string; username: string; displayName: string };
 
+export type MuteState = {
+  conversations: Array<{ key: string; until: string }>;
+  dndUntil: string | null;
+};
+
 export type ApiDevice = {
   id: string;
   deviceName: string;
@@ -165,6 +170,26 @@ export class ApiClient {
 
   deletePushSubscription(deviceId: string): Promise<{ ok: boolean }> {
     return this.request("DELETE", `/devices/${encodeURIComponent(deviceId)}/push-subscription`);
+  }
+
+  getMutes(): Promise<MuteState> {
+    return this.request("GET", "/mutes");
+  }
+
+  muteConversation(key: string, until?: string): Promise<MuteState> {
+    return this.request("PUT", `/mutes/${encodeURIComponent(key)}`, { until: until ?? null });
+  }
+
+  unmuteConversation(key: string): Promise<MuteState> {
+    return this.request("DELETE", `/mutes/${encodeURIComponent(key)}`);
+  }
+
+  setDnd(until?: string): Promise<MuteState> {
+    return this.request("PUT", "/dnd", { until: until ?? null });
+  }
+
+  clearDnd(): Promise<MuteState> {
+    return this.request("DELETE", "/dnd");
   }
 
   listUserDevices(username: string): Promise<{ user: ApiUser; devices: ApiDevice[] }> {

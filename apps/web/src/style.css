@@ -185,6 +185,35 @@ input:focus {
   text-align: center;
 }
 
+.chat-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.muted-mark {
+  flex: none;
+  font-size: 12px;
+  opacity: 0.7;
+}
+
+.unread-badge.dim {
+  background: var(--text-muted);
+  color: var(--panel);
+}
+
+.dnd-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dnd-buttons button {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
 .day-separator {
   display: flex;
   align-items: center;
