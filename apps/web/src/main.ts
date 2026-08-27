@@ -41,6 +41,9 @@ let signal: SignalService | null = null;
 let myDevice: ApiDevice | null = null;
 let activePeer: ApiUser | null = null;
 let contacts: ApiUser[] = [];
+// `contacts` is swapped out by search results; this keeps the saved contact
+// list around so notification/deep-link opens can resolve a display name.
+let conversationContacts: ApiUser[] = [];
 let pumpAbort: AbortController | null = null;
 let polling = false;
 let lastSyncOk: boolean | null = null;
@@ -53,6 +56,10 @@ let showSafetyNumbers = false;
 let isAdminUser = false;
 let showAdminPanel = false;
 let showPasswordPanel = false;
+// Narrow screens show one pane at a time: the contact list, or the open
+// conversation. This tracks which one the phone is currently looking at.
+let mobileShowChat = false;
+let swRegistration: ServiceWorkerRegistration | null = null;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -100,6 +107,120 @@ async function appendHistory(username: string, entry: HistoryEntry): Promise<voi
   await rememberContact(username);
 }
 
+// ---------------------------------------------------------------------------
+// Per-conversation unread counts and activity ordering
+// ---------------------------------------------------------------------------
+
+type ConversationMeta = { unread: number; lastActivityAt: string };
+
+let conversationMeta: Record<string, ConversationMeta> = {};
+
+async function loadConversationMeta(): Promise<void> {
+  conversationMeta = (await store?.getValue<Record<string, ConversationMeta>>("conversationMeta")) ?? {};
+}
+
+// True only when this conversation is on screen AND the window actually has
+// the user's attention — a backgrounded tab still counts as unread.
+function isViewingConversation(username: string): boolean {
+  return !document.hidden && document.hasFocus() && activePeer?.username === username && (!isNarrowScreen() || mobileShowChat);
+}
+
+async function noteConversationActivity(username: string, at: string, unread: boolean): Promise<void> {
+  const current = conversationMeta[username] ?? { unread: 0, lastActivityAt: at };
+  conversationMeta[username] = {
+    unread: unread ? current.unread + 1 : current.unread,
+    lastActivityAt: at > current.lastActivityAt ? at : current.lastActivityAt,
+  };
+  await store?.setValue("conversationMeta", conversationMeta);
+  updateUnreadIndicators();
+}
+
+async function markConversationRead(username: string): Promise<void> {
+  const current = conversationMeta[username];
+
+  if (!current || current.unread === 0) {
+    return;
+  }
+
+  conversationMeta[username] = { ...current, unread: 0 };
+  await store?.setValue("conversationMeta", conversationMeta);
+  updateUnreadIndicators();
+}
+
+function totalUnread(): number {
+  return Object.values(conversationMeta).reduce((sum, meta) => sum + meta.unread, 0);
+}
+
+// Surfaces the count where a phone user will actually see it: the tab title
+// and, for an installed PWA, the home-screen icon badge.
+function updateUnreadIndicators(): void {
+  const total = totalUnread();
+  document.title = total > 0 ? `(${total}) VenCord` : "VenCord";
+
+  const badging = navigator as Navigator & {
+    setAppBadge?: (count?: number) => Promise<void>;
+    clearAppBadge?: () => Promise<void>;
+  };
+
+  try {
+    if (total > 0) {
+      void badging.setAppBadge?.(total)?.catch(() => {});
+    } else {
+      void badging.clearAppBadge?.()?.catch(() => {});
+    }
+  } catch {
+    // Badging is unsupported on most desktop browsers — nothing to do.
+  }
+}
+
+function isNarrowScreen(): boolean {
+  return window.matchMedia("(max-width: 720px)").matches;
+}
+
+function dayLabel(iso: string): string {
+  const date = new Date(iso);
+
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+
+  const today = new Date();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+
+  if (date.toDateString() === today.toDateString()) {
+    return "Today";
+  }
+
+  if (date.toDateString() === yesterday.toDateString()) {
+    return "Yesterday";
+  }
+
+  return date.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
+}
+
+// Single entry point for "show me this conversation", used by contact clicks,
+// notification clicks, and the ?chat= deep link.
+function openConversation(username: string): void {
+  if (activePeer?.username !== username) {
+    clearStagedAttachments();
+  }
+
+  activePeer = contacts.find((user) => user.username === username) ??
+    conversationContacts.find((user) => user.username === username) ?? {
+      id: username,
+      username,
+      displayName: username,
+    };
+  mobileShowChat = true;
+
+  void (async () => {
+    await rememberContact(username);
+    await markConversationRead(username);
+    await renderMain();
+  })();
+}
+
 async function rememberContact(username: string): Promise<void> {
   const known = (await store?.getValue<ApiUser[]>("contacts")) ?? [];
 
@@ -111,46 +232,71 @@ async function rememberContact(username: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Desktop notifications
+// Notifications (desktop + mobile)
 // ---------------------------------------------------------------------------
 
 function notificationsAvailable(): boolean {
   return "Notification" in window;
 }
 
+// The service worker exists purely for notifications: mobile browsers refuse
+// the page-level Notification constructor, and only a registration can show
+// one there. Registration failure is non-fatal — desktop still has the
+// constructor path.
+async function registerServiceWorker(): Promise<void> {
+  if (!("serviceWorker" in navigator)) {
+    return;
+  }
+
+  try {
+    swRegistration = await navigator.serviceWorker.register("/sw.js");
+
+    navigator.serviceWorker.addEventListener("message", (event) => {
+      const data = event.data as { type?: string; username?: string } | null;
+
+      if (data?.type === "open-conversation" && data.username) {
+        openConversation(data.username);
+      }
+    });
+  } catch (error) {
+    console.warn("Service worker registration failed; notifications fall back to the page API.", error);
+  }
+}
+
 // Notify unless the user is actively looking at this very conversation.
-// Plaintext previews never leave the device — Notification renders locally.
-function maybeNotify(senderUsername: string, text: string): void {
-  if (!notificationsAvailable() || Notification.permission !== "granted") {
+// Plaintext previews never leave the device — the notification renders locally.
+async function maybeNotify(senderUsername: string, text: string): Promise<void> {
+  if (!notificationsAvailable() || Notification.permission !== "granted" || isViewingConversation(senderUsername)) {
     return;
   }
 
-  const viewingThisChat = !document.hidden && document.hasFocus() && activePeer?.username === senderUsername;
-
-  if (viewingThisChat) {
-    return;
-  }
-
-  const notification = new Notification(senderUsername, {
+  const options: NotificationOptions = {
     body: text.length > 120 ? `${text.slice(0, 120)}…` : text,
     tag: `vencord-${senderUsername}`,
     icon: "/icons/icon-192.png",
-  });
-
-  notification.onclick = () => {
-    window.focus();
-
-    if (activePeer?.username !== senderUsername) {
-      clearStagedAttachments();
-    }
-
-    activePeer = contacts.find((user) => user.username === senderUsername) ?? {
-      id: senderUsername,
-      username: senderUsername,
-      displayName: senderUsername,
-    };
-    void renderMain();
+    badge: "/icons/icon-192.png",
+    data: { username: senderUsername },
   };
+
+  if (swRegistration) {
+    try {
+      await swRegistration.showNotification(senderUsername, options);
+      return;
+    } catch (error) {
+      console.warn("Service worker notification failed; falling back to the page API.", error);
+    }
+  }
+
+  // Desktop fallback. Throws on Android, hence the try/catch.
+  try {
+    const notification = new Notification(senderUsername, options);
+    notification.onclick = () => {
+      window.focus();
+      openConversation(senderUsername);
+    };
+  } catch (error) {
+    console.warn("Notification could not be shown:", error);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -214,10 +360,20 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
             attachment: payload.attachment,
             at: message.createdAt,
           });
-          maybeNotify(message.senderUsername, `📎 ${payload.attachment.name}`);
+          await noteConversationActivity(
+            message.senderUsername,
+            message.createdAt,
+            !isViewingConversation(message.senderUsername)
+          );
+          void maybeNotify(message.senderUsername, `📎 ${payload.attachment.name}`);
         } else {
           await appendHistory(message.senderUsername, { direction: "in", text: payload.text, at: message.createdAt });
-          maybeNotify(message.senderUsername, payload.text);
+          await noteConversationActivity(
+            message.senderUsername,
+            message.createdAt,
+            !isViewingConversation(message.senderUsername)
+          );
+          void maybeNotify(message.senderUsername, payload.text);
         }
       } catch (error) {
         if (SignalService.isIdentityChangeError(error)) {
@@ -241,6 +397,11 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
           at: message.createdAt,
           failed: true,
         });
+        await noteConversationActivity(
+          message.senderUsername,
+          message.createdAt,
+          !isViewingConversation(message.senderUsername)
+        );
         void attemptSessionRecovery(message.senderUsername, message.senderDeviceId);
       }
 
@@ -447,7 +608,9 @@ async function sendPayloadTo(peer: ApiUser, payload: MessagePayload, historyEntr
   }
 
   await api.sendMessages(myDevice.id, encrypted);
-  await appendHistory(peer.username, { direction: "out", at: new Date().toISOString(), ...historyEntry });
+  const sentAt = new Date().toISOString();
+  await appendHistory(peer.username, { direction: "out", at: sentAt, ...historyEntry });
+  await noteConversationActivity(peer.username, sentAt, false);
 }
 
 // Automatic session reset (what Signal does): when an established session
@@ -759,22 +922,31 @@ async function renderMain(): Promise<void> {
   const search = el("input", { placeholder: "Add contact: exact username" });
   const contactList = el("div", { class: "contact-list" });
 
+  // Most recently active conversations first; never-used contacts keep their
+  // original order at the bottom.
+  const byRecency = (list: ApiUser[]): ApiUser[] =>
+    [...list].sort((a, b) => {
+      const aAt = conversationMeta[a.username]?.lastActivityAt ?? "";
+      const bAt = conversationMeta[b.username]?.lastActivityAt ?? "";
+
+      if (aAt === bAt) {
+        return 0;
+      }
+
+      return aAt > bAt ? -1 : 1;
+    });
+
   const renderContacts = (list: ApiUser[]) => {
     contactList.replaceChildren(
-      ...list.map((contact) => {
+      ...byRecency(list).map((contact) => {
+        const unread = conversationMeta[contact.username]?.unread ?? 0;
         const item = el(
           "div",
-          { class: `contact${activePeer?.username === contact.username ? " active" : ""}` },
-          `${contact.displayName} (@${contact.username})`
+          { class: `contact${activePeer?.username === contact.username ? " active" : ""}${unread > 0 ? " unread" : ""}` },
+          el("span", { class: "contact-name" }, `${contact.displayName} (@${contact.username})`),
+          ...(unread > 0 ? [el("span", { class: "unread-badge" }, unread > 99 ? "99+" : String(unread))] : [])
         );
-        item.addEventListener("click", () => {
-          if (activePeer?.username !== contact.username) {
-            clearStagedAttachments();
-          }
-
-          activePeer = contact;
-          void rememberContact(contact.username).then(() => renderMain());
-        });
+        item.addEventListener("click", () => openConversation(contact.username));
         return item;
       })
     );
@@ -782,6 +954,7 @@ async function renderMain(): Promise<void> {
 
   renderContacts(knownContacts);
   contacts = knownContacts;
+  conversationContacts = knownContacts;
 
   let searchDebounce: number | undefined;
   search.addEventListener("input", () => {
@@ -1050,7 +1223,22 @@ async function renderMain(): Promise<void> {
       return bubble;
     };
 
-    const messageList = el("div", { class: "messages" }, ...history.map(renderEntry));
+    // Date separators between days, so long conversations stay readable.
+    const withDaySeparators: Node[] = [];
+    let lastDayLabel = "";
+
+    for (const entry of history) {
+      const label = dayLabel(entry.at);
+
+      if (label !== lastDayLabel) {
+        withDaySeparators.push(el("div", { class: "day-separator" }, el("span", {}, label)));
+        lastDayLabel = label;
+      }
+
+      withDaySeparators.push(renderEntry(entry));
+    }
+
+    const messageList = el("div", { class: "messages" }, ...withDaySeparators);
 
     const input = el("input", { placeholder: `Message @${activePeer.username}` });
     const sendButton = el("button", {}, "Send");
@@ -1139,10 +1327,34 @@ async function renderMain(): Promise<void> {
       void renderMain();
     });
 
+    // Only rendered on narrow screens (CSS-hidden elsewhere): returns the
+    // phone from the conversation to the contact list.
+    const backButton = el("button", { class: "ghost back-button", title: "Back to conversations" }, "‹");
+    backButton.addEventListener("click", () => {
+      mobileShowChat = false;
+      void renderMain();
+    });
+
     const header = el(
       "header",
       { class: "chat-header" },
-      el("span", {}, activePeer.displayName, el("small", {}, `@${activePeer.username} · end-to-end encrypted`)),
+      el(
+        "span",
+        { class: "chat-title" },
+        backButton,
+        el(
+          "span",
+          { class: "chat-peer" },
+          activePeer.displayName,
+          el(
+            "small",
+            {},
+            `@${activePeer.username}`,
+            // Dropped on narrow screens, where the header has no room to spare.
+            el("span", { class: "e2e-note" }, " · end-to-end encrypted")
+          )
+        )
+      ),
       verifyButton
     );
 
@@ -1265,7 +1477,17 @@ async function renderMain(): Promise<void> {
   }
 
   app.replaceChildren(sidebar, chat);
+  // Which pane the phone shows. Wide screens ignore these classes entirely.
+  const showingChat = Boolean(activePeer) && mobileShowChat;
+  app.classList.toggle("show-chat", showingChat);
+  app.classList.toggle("show-list", !showingChat);
   updateStatusline();
+  updateUnreadIndicators();
+
+  // Having the conversation on screen and focused is what marks it read.
+  if (activePeer && isViewingConversation(activePeer.username)) {
+    void markConversationRead(activePeer.username);
+  }
 
   if (uiState.password.some((state) => state.value || state.focused)) {
     queueMicrotask(() => {
@@ -1329,6 +1551,8 @@ async function bootstrapSession(): Promise<void> {
   const me = mine.devices.find((device) => device.id === myDevice?.id);
   await signal.ensurePublishedBundle(myDevice.id, me?.hasBundle ?? false, me?.oneTimePreKeyCount ?? 0);
 
+  await loadConversationMeta();
+
   // Admin status is discovered, not stored: the only signal is whether the
   // admin API answers, so a non-admin never sees the panel exists.
   try {
@@ -1338,11 +1562,34 @@ async function bootstrapSession(): Promise<void> {
     isAdminUser = false;
   }
 
+  // Deep link from a notification click that had no tab to focus.
+  const requestedChat = new URLSearchParams(window.location.search).get("chat");
+
+  if (requestedChat) {
+    window.history.replaceState({}, "", window.location.pathname);
+    openConversation(requestedChat);
+  }
+
   await renderMain();
   startSync();
 }
 
+// Returning to the tab clears the badge for whatever is on screen.
+window.addEventListener("focus", () => {
+  if (activePeer && isViewingConversation(activePeer.username)) {
+    void markConversationRead(activePeer.username).then(() => renderMain());
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && activePeer && isViewingConversation(activePeer.username)) {
+    void markConversationRead(activePeer.username).then(() => renderMain());
+  }
+});
+
 void (async () => {
+  await registerServiceWorker();
+
   if (api.isAuthenticated) {
     try {
       await bootstrapSession();

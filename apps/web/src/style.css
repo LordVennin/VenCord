@@ -21,10 +21,14 @@ body {
   background: var(--bg);
   color: var(--text);
   height: 100vh;
+  /* dvh tracks the shrinking viewport as mobile browser chrome hides, so the
+     composer is never pushed under the address bar. */
+  height: 100dvh;
 }
 
 #app {
   height: 100vh;
+  height: 100dvh;
   display: flex;
 }
 
@@ -140,6 +144,16 @@ input:focus {
   border-radius: 4px;
   cursor: pointer;
   color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.contact-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .contact:hover {
@@ -151,6 +165,57 @@ input:focus {
   background: var(--panel-raised);
   color: var(--text);
   font-weight: 600;
+}
+
+.contact.unread {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.unread-badge {
+  flex: none;
+  background: var(--danger);
+  color: white;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 10px;
+  min-width: 18px;
+  text-align: center;
+}
+
+.day-separator {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 4px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.day-separator::before,
+.day-separator::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: #1a1b1e;
+}
+
+.chat-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* Shown only on narrow screens, where the panes swap instead of sitting
+   side by side. */
+.back-button {
+  display: none;
+  font-size: 22px;
+  line-height: 1;
+  padding: 2px 10px;
 }
 
 .chat {
@@ -431,4 +496,107 @@ input:focus {
 
 .statusline .warn {
   color: #f0b232;
+}
+
+/* ---------------------------------------------------------------------------
+   Narrow screens (phones). The desktop layout puts a fixed 260px sidebar
+   beside the conversation, which leaves a phone about 130px of chat. Here the
+   two panes become full-width views and only one is shown at a time: the
+   contact list, or the open conversation (with a back button in its header).
+   --------------------------------------------------------------------------- */
+
+@media (max-width: 720px) {
+  .sidebar {
+    width: 100%;
+    border-right: none;
+  }
+
+  .chat {
+    width: 100%;
+  }
+
+  #app.show-chat .sidebar,
+  #app.show-list .chat {
+    display: none;
+  }
+
+  .back-button {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .e2e-note {
+    display: none;
+  }
+
+  .chat-peer {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* The desktop sidebar header stacks its controls in a column, which on a
+     phone burns most of the screen before the first contact. Lay them out as
+     a wrapping row instead, with the identity and search on their own lines. */
+  .sidebar header {
+    flex-flow: row wrap;
+    align-items: center;
+  }
+
+  .sidebar .me,
+  .sidebar header > input {
+    flex: 1 0 100%;
+  }
+
+  .sidebar header > button {
+    flex: 0 0 auto;
+  }
+
+  /* iOS zooms the page when a focused input is under 16px. */
+  input {
+    font-size: 16px;
+  }
+
+  .auth-wrap {
+    width: 100%;
+    max-width: 380px;
+    margin: auto 16px;
+    padding: 24px 20px;
+  }
+
+  .chat header,
+  .composer {
+    padding: 10px 12px;
+  }
+
+  /* Roomier tap targets than a mouse needs. */
+  .contact {
+    padding: 12px 10px;
+  }
+
+  .sidebar header button,
+  .chat-header button {
+    padding: 10px 12px;
+  }
+
+  .msg {
+    max-width: 88%;
+  }
+
+  .identity-alert,
+  .safety-panel {
+    margin: 10px 12px 0;
+  }
+
+  /* Previews are capped at 420px wide on desktop; on a phone the viewport is
+     the real constraint. */
+  .attachment-preview {
+    max-width: 100%;
+    height: auto !important;
+  }
+
+  .attachment-tray {
+    max-height: 40vh;
+    overflow-y: auto;
+  }
 }

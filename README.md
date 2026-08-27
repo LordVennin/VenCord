@@ -73,6 +73,25 @@ Environment (all optional in dev):
   panel. Password changes never touch E2E keys (those live in the browser), so
   conversations and safety numbers are unaffected.
 
+## Mobile & notifications
+
+The layout collapses to a single pane below 720px: the contact list, or the open
+conversation with a back button in its header. Conversations sort by most recent
+activity, unread counts show as badges (plus the tab title and, for an installed
+PWA, the home-screen icon badge), and days are separated in long conversations.
+
+Notifications go through a service worker (`apps/web/public/sw.js`) because mobile
+browsers reject the page-level `Notification` constructor outright. The worker has
+no fetch handler, so it never caches anything and a redeploy can't be served stale.
+Two limits worth knowing:
+
+- **Notifications fire while the app is running** (foreground or recently
+  backgrounded). Delivery when the browser is fully closed needs Web Push with
+  VAPID keys and a server-side subscription store — not implemented yet.
+- **iOS only allows notifications for installed PWAs** (16.4+): Share → Add to
+  Home Screen, then grant permission from the installed app. In a plain Safari
+  tab, iOS shows nothing.
+
 ## Sessions & key hygiene
 
 - Sessions **slide with activity**: tokens live 7 days, and any API call on a token older
