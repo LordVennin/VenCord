@@ -13,8 +13,14 @@ ENV NODE_ENV=production \
     API_HOST=0.0.0.0 \
     PORT=3001 \
     DATABASE_PATH=/data/api.sqlite
+# The API has a runtime dependency (web-push), so production node_modules must
+# exist in the final image — it previously shipped with none because the server
+# was pure Node stdlib.
+COPY package.json package-lock.json ./
+COPY apps/api/package.json apps/api/
+COPY apps/web/package.json apps/web/
+RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/apps/api/src ./apps/api/src
-COPY --from=build /app/apps/api/package.json ./apps/api/
 COPY --from=build /app/apps/web/dist ./apps/web/dist
 # Mount a persistent volume (e.g. a Railway Volume) at /data or the
 # database resets on every redeploy.

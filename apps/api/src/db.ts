@@ -142,5 +142,20 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_blobs_owner ON blobs (owner_user_id);
   `);
 
+  // Web Push subscriptions, one per device. Deleted with the device, and
+  // pruned whenever the push service reports the endpoint is gone.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      device_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (device_id) REFERENCES devices (id),
+      FOREIGN KEY (user_id) REFERENCES users (id)
+    );
+  `);
+
   return db;
 }

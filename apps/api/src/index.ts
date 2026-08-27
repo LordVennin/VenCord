@@ -28,6 +28,7 @@ import {
   validateSignalBundleInput,
 } from "./models/prekeys.ts";
 import { BlobQuotaError, BlobRepository, MAX_BLOB_BYTES } from "./models/blobs.ts";
+import { PushService, PushValidationError, validatePushSubscription } from "./push.ts";
 import { resolveDatabasePath } from "./db.ts";
 import { dirname } from "node:path";
 
@@ -41,6 +42,7 @@ const prekeys = new PrekeyRepository(db);
 const mailbox = new MailboxRepository(db);
 const eventBus = new DeviceEventBus();
 const blobs = new BlobRepository(db, process.env.BLOB_DIR ?? join(dirname(resolveDatabasePath()), "blobs"));
+const push = new PushService(db);
 
 blobs.sweepExpired();
 setInterval(() => blobs.sweepExpired(), 60 * 60 * 1000).unref();
@@ -343,6 +345,7 @@ function pruneStaleDevices(userId: string, keepDeviceId: string): void {
     devices.revokeByIdAndUserId(device.id, userId);
     prekeys.deleteAllForDevice(device.id);
     mailbox.deleteAllForDevice(device.id);
+    push.delete(device.id);
   }
 }
 
@@ -653,6 +656,36 @@ route("GET", "/devices/mine", ({ req, res }) => {
   });
 });
 
+// The client needs this to call pushManager.subscribe(). Null when the server
+// has no VAPID keys configured, which the client treats as "push unavailable".
+route("GET", "/push/public-key", ({ res }) => {
+  sendJson(res, 200, { publicKey: push.publicKey });
+});
+
+route("PUT", "/devices/:deviceId/push-subscription", async ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const device = requireOwnedDevice(session, params.deviceId);
+  push.save(device.id, session.userId, validatePushSubscription(await readJsonBody(req)));
+  sendJson(res, 200, { ok: true });
+});
+
+route("DELETE", "/devices/:deviceId/push-subscription", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const device = requireOwnedDevice(session, params.deviceId);
+  push.delete(device.id);
+  sendJson(res, 200, { ok: true });
+});
+
 // Renaming exists because the auto-generated name ("Chrome on Android") can't
 // tell two identical browsers apart.
 route("PATCH", "/devices/:deviceId", async ({ req, res, params }) => {
@@ -691,6 +724,7 @@ route("DELETE", "/devices/:deviceId", ({ req, res, params }) => {
 
   prekeys.deleteAllForDevice(device.id);
   mailbox.deleteAllForDevice(device.id);
+  push.delete(device.id);
   sendJson(res, 200, { removed: device.id });
 });
 
@@ -795,7 +829,15 @@ route("POST", "/messages", async ({ req, res }) => {
   devices.touchLastSeen(senderDevice.id);
 
   for (const recipientDeviceId of new Set(messages.map((message) => message.recipientDeviceId))) {
+    const connected = eventBus.isConnected(recipientDeviceId);
     eventBus.notify(recipientDeviceId, "mailbox");
+
+    // A connected device syncs within milliseconds and raises its own
+    // notification; pushing to it as well would double-notify. Push exists
+    // for devices that are backgrounded or fully closed.
+    if (!connected) {
+      void push.notify(recipientDeviceId, session.username);
+    }
   }
 
   sendJson(res, 201, { accepted });
@@ -941,6 +983,7 @@ function toHttpError(error: unknown): HttpError {
     error instanceof UserInputValidationError ||
     error instanceof DeviceInputValidationError ||
     error instanceof PrekeyValidationError ||
+    error instanceof PushValidationError ||
     error instanceof MailboxValidationError
   ) {
     return new HttpError(400, "VALIDATION_ERROR", error.message);

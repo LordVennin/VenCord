@@ -19,6 +19,49 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
 });
 
+// Web Push wakes this worker when the app is backgrounded or closed. The
+// payload carries only the sender's username — never message content — because
+// decrypting here would fork the Signal ratchet that the page owns.
+//
+// userVisibleOnly means every push must produce a visible notification, so
+// there is no silent-wake path: if a page is open it syncs and shows the real
+// preview, otherwise we show the sender-only notification.
+self.addEventListener("push", (event) => {
+  let sender = "";
+
+  try {
+    sender = (event.data && event.data.json().sender) || "";
+  } catch {
+    // A payload-less or unparseable push still deserves a notification.
+  }
+
+  event.waitUntil(
+    (async () => {
+      const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+
+      for (const client of windows) {
+        client.postMessage({ type: "sync-now" });
+      }
+
+      const visible = windows.some((client) => client.visibilityState === "visible");
+
+      if (visible) {
+        // The page is on screen and will render the message itself; a
+        // notification here would duplicate it.
+        return;
+      }
+
+      await self.registration.showNotification(sender || "VenCord", {
+        body: sender ? "sent you a message" : "You have a new message",
+        tag: sender ? `vencord-${sender}` : "vencord-new",
+        icon: "/icons/icon-192.png",
+        badge: "/icons/icon-192.png",
+        data: { username: sender },
+      });
+    })()
+  );
+});
+
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
 

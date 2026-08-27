@@ -42,6 +42,13 @@ export class DeviceEventBus {
     });
   }
 
+  // A device with an open stream (or a parked long-poll) will pick the message
+  // up within milliseconds and raise its own notification, so it needs no push.
+  // Push is for devices that are backgrounded or closed.
+  isConnected(deviceId: string): boolean {
+    return (this.subscribers.get(deviceId)?.size ?? 0) > 0 || (this.mailWaiters.get(deviceId)?.size ?? 0) > 0;
+  }
+
   notify(deviceId: string, event: string): void {
     const set = this.subscribers.get(deviceId);
 

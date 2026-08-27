@@ -155,6 +155,18 @@ export class ApiClient {
     return this.request("DELETE", `/devices/${encodeURIComponent(deviceId)}`);
   }
 
+  pushPublicKey(): Promise<{ publicKey: string | null }> {
+    return this.request("GET", "/push/public-key");
+  }
+
+  savePushSubscription(deviceId: string, subscription: unknown): Promise<{ ok: boolean }> {
+    return this.request("PUT", `/devices/${encodeURIComponent(deviceId)}/push-subscription`, subscription);
+  }
+
+  deletePushSubscription(deviceId: string): Promise<{ ok: boolean }> {
+    return this.request("DELETE", `/devices/${encodeURIComponent(deviceId)}/push-subscription`);
+  }
+
   listUserDevices(username: string): Promise<{ user: ApiUser; devices: ApiDevice[] }> {
     return this.request("GET", `/users/${encodeURIComponent(username)}/devices`);
   }

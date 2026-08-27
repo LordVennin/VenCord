@@ -55,6 +55,8 @@ Environment (all optional in dev):
 | `RATE_LIMIT_REGISTRATIONS_PER_HOUR` | 30       | Registrations per IP per hour |
 | `RATE_LIMIT_MESSAGES_PER_MINUTE` | 120         | Message sends per user per minute |
 | `RATE_LIMIT_BLOBS_PER_MINUTE` | 30             | Attachment uploads per user per minute |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | *(none)* | Web Push keypair; push is disabled unless both are set |
+| `VAPID_SUBJECT` | `mailto:admin@example.com`   | Contact URI sent to push services |
 
 ## Moderation & access control
 
@@ -82,14 +84,37 @@ PWA, the home-screen icon badge), and days are separated in long conversations.
 Notifications go through a service worker (`apps/web/public/sw.js`) because mobile
 browsers reject the page-level `Notification` constructor outright. The worker has
 no fetch handler, so it never caches anything and a redeploy can't be served stale.
-Two limits worth knowing:
+### Web Push
 
-- **Notifications fire while the app is running** (foreground or recently
-  backgrounded). Delivery when the browser is fully closed needs Web Push with
-  VAPID keys and a server-side subscription store — not implemented yet.
+With `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` set, the server wakes devices
+that have **no live connection** — backgrounded or fully closed — so a phone is
+notified without the app being open. Generate a keypair once:
+
+```bash
+node -e "console.log(require('web-push').generateVAPIDKeys())"
+```
+
+Devices with an open stream are deliberately *not* pushed: they sync within
+milliseconds and raise their own notification, so pushing them too would
+double-notify.
+
+The push payload contains **only the sender's username** — never message
+content — and is encrypted to the subscription's own keys (RFC 8291), so the
+push service can't read even that. The woken client syncs and decrypts locally
+as usual. Push is a wake signal, not a delivery mechanism: the mailbox remains
+the source of truth, so a dropped push delays a notification but never loses a
+message.
+
+Notifications coalesce per sender. A backlog draining at once — a device that
+was offline, or a fresh login — raises one notification per person ("ginny — 3
+new messages") rather than one per message.
+
+Remaining limits:
+
 - **iOS only allows notifications for installed PWAs** (16.4+): Share → Add to
   Home Screen, then grant permission from the installed app. In a plain Safari
   tab, iOS shows nothing.
+- Push delivery is best-effort and subject to OS battery optimization.
 
 ## Devices
 

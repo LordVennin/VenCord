@@ -10,6 +10,10 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/web-push": "^3.6.4",
     "typescript": "^5.7.0"
+  },
+  "dependencies": {
+    "web-push": "^3.6.7"
   }
 }

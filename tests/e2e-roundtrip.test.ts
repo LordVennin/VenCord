@@ -6,6 +6,7 @@
 
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { createServer as createTcpServer } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +15,14 @@ import test, { after, before } from "node:test";
 import { decryptAttachment, encryptAttachment } from "../apps/web/src/attachments.ts";
 import { SignalService } from "../apps/web/src/signal/service.ts";
 import { MapBackend, SignalProtocolStore } from "../apps/web/src/signal/store.ts";
+
+// Throwaway VAPID keypair and a real P-256 subscription key, used only by the
+// push test below. RFC 8291 does an ECDH against p256dh, so it must be a valid
+// curve point rather than an arbitrary string.
+const VAPID_PUBLIC_KEY = "BEENRVfTOpVpe-RrcK0Sdu6jh79T8jKSblKW4ZtQCX8K3MAK0V9ehr9NAxPSIxzDg_lFEjiMORR4t_2z_B2MISk";
+const VAPID_PRIVATE_KEY = "k4fio2l_7YUDOk_aEGFQodDinj9CsHyIy_qbP_PYSHQ";
+const SUBSCRIPTION_P256DH = "BDgeI_7TqXSX57ki3zw7H21oh86J4q09sRYwYmiHghWdE9ewTulzb4Vqe8m7uKBDk1qQvQFAhEKuf8fePVW5i_M";
+const SUBSCRIPTION_AUTH = "Y6-kBgs9UJqN-AGURF5Z1Q";
 
 const API_PORT = 3911;
 const API_BASE = `http://127.0.0.1:${API_PORT}`;
@@ -718,6 +727,185 @@ test("re-registering with the same installation reuses the device", async () => 
   // createActor already registered one device; the two calls above add one.
   const listing = await wes.api.request("GET", "/users/wes/devices");
   assert.equal((listing.devices as unknown[]).length, 2, "no duplicate devices per installation");
+});
+
+test("push subscriptions are stored, scoped to the device, and cleaned up", async () => {
+  const percy = await createActor("percy");
+
+  // The test server runs without VAPID keys configured, so pushes are inert —
+  // what matters here is that the subscription lifecycle is sound.
+  const key = await percy.api.request("GET", "/push/public-key");
+  assert.ok("publicKey" in key, "clients need this to call pushManager.subscribe");
+
+  const subscription = {
+    endpoint: "https://push.example.com/endpoint/percy",
+    keys: { p256dh: "BExampleP256dhKeyMaterialForTesting", auth: "ExampleAuthSecret" },
+  };
+  await percy.api.request("PUT", `/devices/${percy.deviceId}/push-subscription`, subscription);
+
+  // Garbage is rejected rather than stored.
+  await assert.rejects(
+    () => percy.api.request("PUT", `/devices/${percy.deviceId}/push-subscription`, { endpoint: "http://insecure" }),
+    /VALIDATION_ERROR/
+  );
+
+  // Another account cannot attach a subscription to someone else's device.
+  const snoop = await createActor("snoop");
+  await assert.rejects(
+    () => snoop.api.request("PUT", `/devices/${percy.deviceId}/push-subscription`, subscription),
+    /DEVICE_NOT_FOUND/
+  );
+
+  await percy.api.request("DELETE", `/devices/${percy.deviceId}/push-subscription`);
+
+  // Removing a device takes its subscription with it.
+  const spare = await percy.api.request("POST", "/devices", {
+    deviceName: "spare",
+    installationId: "percy-spare",
+  });
+  const spareId = spare.device.id as string;
+  await percy.api.request("PUT", `/devices/${spareId}/push-subscription`, subscription);
+  await percy.api.request("DELETE", `/devices/${spareId}`);
+  await assert.rejects(
+    () => percy.api.request("DELETE", `/devices/${spareId}/push-subscription`),
+    /DEVICE_NOT_FOUND/
+  );
+});
+
+test("a configured server pushes only to devices with no live connection", async () => {
+  const pushPort = API_PORT + 3;
+  const pushServicePort = API_PORT + 4;
+  const pushDataDir = mkdtempSync(join(tmpdir(), "vencord-e2e-push-"));
+
+  // web-push always speaks TLS, so a plain listener can't complete a push.
+  // Counting inbound connections is enough — what's under test is our own
+  // decision of *whether* to push, not web-push's RFC 8291 implementation.
+  let connectionAttempts = 0;
+  const pushService = createTcpServer((socket) => {
+    connectionAttempts += 1;
+    socket.destroy();
+  });
+  await new Promise<void>((resolvePromise) => pushService.listen(pushServicePort, "127.0.0.1", resolvePromise));
+
+  const pushProcess = spawn(
+    process.execPath,
+    ["--experimental-strip-types", join(import.meta.dirname, "..", "apps", "api", "src", "index.ts")],
+    {
+      env: {
+        ...process.env,
+        API_PORT: String(pushPort),
+        DATABASE_PATH: join(pushDataDir, "api.sqlite"),
+        JWT_SECRET: "e2e-push-secret",
+        RATE_LIMITS: "off",
+        VAPID_PUBLIC_KEY: VAPID_PUBLIC_KEY,
+        VAPID_PRIVATE_KEY: VAPID_PRIVATE_KEY,
+        VAPID_SUBJECT: "mailto:e2e@example.com",
+      },
+      stdio: ["ignore", "inherit", "inherit"],
+    }
+  );
+
+  try {
+    const base = `http://127.0.0.1:${pushPort}`;
+    const started = Date.now();
+
+    while (Date.now() - started < 15000) {
+      try {
+        if ((await fetch(`${base}/health`)).ok) break;
+      } catch {
+        // not up yet
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    }
+
+    const call = async (token: string, method: string, path: string, body?: unknown) => {
+      const response = await fetch(`${base}${path}`, {
+        method,
+        headers: {
+          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      return { status: response.status, json: (await response.json().catch(() => ({}))) as Json };
+    };
+
+    const signUp = async (username: string) => {
+      await call("", "POST", "/auth/register", { username, displayName: username, password: "correct-horse-battery" });
+      const login = await call("", "POST", "/auth/login", { username, password: "correct-horse-battery" });
+      const token = login.json.token as string;
+      const device = await call(token, "POST", "/devices", { deviceName: username, installationId: `${username}-1` });
+      return { token, deviceId: device.json.device.id as string };
+    };
+
+    const key = await call("", "GET", "/push/public-key");
+    assert.equal(key.json.publicKey, VAPID_PUBLIC_KEY, "a configured server must expose its VAPID public key");
+
+    const sender = await signUp("pusher");
+    const receiver = await signUp("pushee");
+
+    // The recipient device must have a published bundle to be a legal target.
+    const store = new SignalProtocolStore(new MapBackend());
+    const receiverSignal = new SignalService(store, {
+      uploadBundle: (deviceId: string, bundle: unknown) =>
+        call(receiver.token, "PUT", `/devices/${deviceId}/keys`, bundle).then((r) => r.json),
+      topUpOneTimePreKeys: (deviceId: string, oneTimePreKeys: unknown) =>
+        call(receiver.token, "POST", `/devices/${deviceId}/keys/one-time`, { oneTimePreKeys }).then((r) => r.json),
+      claimPrekeyBundle: (username: string, deviceId: string) =>
+        call(sender.token, "GET", `/users/${username}/devices/${deviceId}/prekey-bundle`).then((r) => r.json),
+    } as any);
+    await receiverSignal.rememberLocalDeviceId(receiver.deviceId);
+    await receiverSignal.ensurePublishedBundle(receiver.deviceId, false, 0);
+
+    await call(receiver.token, "PUT", `/devices/${receiver.deviceId}/push-subscription`, {
+      endpoint: `https://127.0.0.1:${pushServicePort}/push/pushee`,
+      keys: { p256dh: SUBSCRIPTION_P256DH, auth: SUBSCRIPTION_AUTH },
+    });
+
+    const send = (body: string) =>
+      call(sender.token, "POST", "/messages", {
+        senderDeviceId: sender.deviceId,
+        messages: [{ recipientDeviceId: receiver.deviceId, messageType: 3, body }],
+      });
+
+    // --- Offline device: a push must be attempted.
+    await send("b2ZmbGluZQ==");
+    const deadline = Date.now() + 10000;
+
+    while (connectionAttempts === 0 && Date.now() < deadline) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    }
+
+    assert.ok(connectionAttempts > 0, "a device with no live connection must be pushed");
+    const afterOffline = connectionAttempts;
+
+    // --- Connected device: the open stream delivers it, so no push.
+    const streamAbort = new AbortController();
+    const stream = await fetch(`${base}/devices/${receiver.deviceId}/events`, {
+      headers: { Authorization: `Bearer ${receiver.token}` },
+      signal: streamAbort.signal,
+    });
+    assert.equal(stream.status, 200);
+    const reader = stream.body!.getReader();
+    await reader.read(); // the padding/connected preamble means the server has registered us
+
+    try {
+      await send("b25saW5l");
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 1500));
+      assert.equal(
+        connectionAttempts,
+        afterOffline,
+        "a device with an open stream must not also be pushed (that would double-notify)"
+      );
+    } finally {
+      streamAbort.abort();
+      await reader.cancel().catch(() => {});
+    }
+  } finally {
+    pushProcess.kill("SIGTERM");
+    await new Promise<void>((resolvePromise) => pushService.close(() => resolvePromise()));
+    rmSync(pushDataDir, { recursive: true, force: true });
+  }
 });
 
 test("devices can be renamed and removed by their owner", async () => {

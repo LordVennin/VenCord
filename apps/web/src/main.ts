@@ -290,21 +290,74 @@ async function registerServiceWorker(): Promise<void> {
       if (data?.type === "open-conversation" && data.username) {
         openConversation(data.username);
       }
+
+      // A push woke the worker; the page is the only thing that can decrypt.
+      if (data?.type === "sync-now") {
+        void syncInbound();
+      }
     });
   } catch (error) {
     console.warn("Service worker registration failed; notifications fall back to the page API.", error);
   }
 }
 
+// Web Push lets the server wake this device when the app is closed. Requires
+// notification permission and a VAPID key from the server; silently does
+// nothing when either is missing.
+async function ensurePushSubscription(): Promise<void> {
+  if (!swRegistration || !myDevice || Notification.permission !== "granted") {
+    return;
+  }
+
+  try {
+    const { publicKey } = await api.pushPublicKey();
+
+    if (!publicKey) {
+      return;
+    }
+
+    const existing = await swRegistration.pushManager.getSubscription();
+    const subscription =
+      existing ??
+      (await swRegistration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: base64UrlToUint8Array(publicKey),
+      }));
+
+    // Re-sent on every bootstrap: subscriptions can be rotated by the browser,
+    // and the server row is keyed by device so re-saving is idempotent.
+    await api.savePushSubscription(myDevice.id, subscription.toJSON());
+  } catch (error) {
+    console.warn("Push subscription failed; falling back to in-app notifications only.", error);
+  }
+}
+
+function base64UrlToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> {
+  const padded = base64Url.padEnd(base64Url.length + ((4 - (base64Url.length % 4)) % 4), "=");
+  const binary = atob(padded.replace(/-/g, "+").replace(/_/g, "/"));
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+
+  return bytes;
+}
+
 // Notify unless the user is actively looking at this very conversation.
 // Plaintext previews never leave the device — the notification renders locally.
-async function maybeNotify(senderUsername: string, text: string): Promise<void> {
+async function maybeNotify(senderUsername: string, text: string, count = 1): Promise<void> {
   if (!notificationsAvailable() || Notification.permission !== "granted" || isViewingConversation(senderUsername)) {
     return;
   }
 
+  // A backlog draining at once (a device that was offline, or a fresh login)
+  // would otherwise fire one notification per message. Collapsing to a count
+  // keeps the signal — you still learn who messaged you — without the flood.
+  const body = count > 1 ? `${count} new messages` : text.length > 120 ? `${text.slice(0, 120)}…` : text;
+
   const options: NotificationOptions = {
-    body: text.length > 120 ? `${text.slice(0, 120)}…` : text,
+    body,
     tag: `vencord-${senderUsername}`,
     icon: "/icons/icon-192.png",
     badge: "/icons/icon-192.png",
@@ -377,6 +430,10 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
     const { messages } = await api.fetchMessages(myDevice.id, afterSeq, options);
 
     let maxSeq = afterSeq;
+    // Notifications are raised once per sender after the batch is processed,
+    // so draining a backlog produces one notification per person, not per
+    // message.
+    const notifyBatch: Array<{ sender: string; text: string }> = [];
 
     for (const message of messages) {
       try {
@@ -398,7 +455,7 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
             message.createdAt,
             !isViewingConversation(message.senderUsername)
           );
-          void maybeNotify(message.senderUsername, `📎 ${payload.attachment.name}`);
+          notifyBatch.push({ sender: message.senderUsername, text: `📎 ${payload.attachment.name}` });
         } else {
           await appendHistory(message.senderUsername, { direction: "in", text: payload.text, at: message.createdAt });
           await noteConversationActivity(
@@ -406,7 +463,7 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
             message.createdAt,
             !isViewingConversation(message.senderUsername)
           );
-          void maybeNotify(message.senderUsername, payload.text);
+          notifyBatch.push({ sender: message.senderUsername, text: payload.text });
         }
       } catch (error) {
         if (SignalService.isIdentityChangeError(error)) {
@@ -439,6 +496,11 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
       }
 
       maxSeq = Math.max(maxSeq, message.seq);
+    }
+
+    for (const sender of new Set(notifyBatch.map((entry) => entry.sender))) {
+      const forSender = notifyBatch.filter((entry) => entry.sender === sender);
+      void maybeNotify(sender, forSender[forSender.length - 1].text, forSender.length);
     }
 
     if (maxSeq > afterSeq) {
@@ -1020,9 +1082,24 @@ async function renderMain(): Promise<void> {
 
   const logoutButton = el("button", { class: "ghost" }, "Log out");
   logoutButton.addEventListener("click", () => {
-    stopSync();
-    api.logout();
-    renderAuth();
+    void (async () => {
+      // Best-effort: a stale subscription would keep waking a browser whose
+      // owner has signed out.
+      try {
+        if (myDevice) {
+          await api.deletePushSubscription(myDevice.id);
+        }
+
+        const subscription = await swRegistration?.pushManager.getSubscription();
+        await subscription?.unsubscribe();
+      } catch {
+        // Signing out must never be blocked by push cleanup.
+      }
+
+      stopSync();
+      api.logout();
+      renderAuth();
+    })();
   });
 
   const headerChildren: Array<Node> = [
@@ -1033,7 +1110,10 @@ async function renderMain(): Promise<void> {
   if (notificationsAvailable() && Notification.permission === "default") {
     const enableNotifications = el("button", { class: "ghost" }, "🔔 Enable notifications");
     enableNotifications.addEventListener("click", () => {
-      void Notification.requestPermission().then(() => renderMain());
+      void Notification.requestPermission().then(async () => {
+        await ensurePushSubscription();
+        await renderMain();
+      });
     });
     headerChildren.push(enableNotifications);
   }
@@ -1689,6 +1769,7 @@ async function bootstrapSession(): Promise<void> {
   await signal.ensurePublishedBundle(myDevice.id, me?.hasBundle ?? false, me?.oneTimePreKeyCount ?? 0);
 
   await loadConversationMeta();
+  void ensurePushSubscription();
 
   // Admin status is discovered, not stored: the only signal is whether the
   // admin API answers, so a non-admin never sees the panel exists.
