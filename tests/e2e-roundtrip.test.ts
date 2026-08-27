@@ -720,6 +720,50 @@ test("re-registering with the same installation reuses the device", async () => 
   assert.equal((listing.devices as unknown[]).length, 2, "no duplicate devices per installation");
 });
 
+test("devices can be renamed and removed by their owner", async () => {
+  const nina = await createActor("nina");
+  const extra = await nina.api.request("POST", "/devices", {
+    deviceName: "Chrome on Android",
+    installationId: "nina-phone",
+  });
+  const extraId = extra.device.id as string;
+
+  const renamed = await nina.api.request("PATCH", `/devices/${extraId}`, { deviceName: "Nina's phone" });
+  assert.equal(renamed.device.deviceName, "Nina's phone");
+
+  // Publishing keys so removal has something to purge.
+  const before = await nina.api.request("GET", "/devices/mine");
+  assert.equal((before.devices as unknown[]).length, 2);
+
+  await nina.api.request("DELETE", `/devices/${extraId}`);
+  const after = await nina.api.request("GET", "/devices/mine");
+  assert.deepEqual(
+    (after.devices as Array<{ id: string }>).map((device) => device.id),
+    [nina.deviceId],
+    "removed device must disappear from the owner's list"
+  );
+
+  // A removed device is gone for senders too, and its own calls 404.
+  const visible = await nina.api.request("GET", "/users/nina/devices");
+  assert.ok(!(visible.devices as Array<{ id: string }>).some((device) => device.id === extraId));
+  await assert.rejects(() => nina.api.request("PATCH", `/devices/${extraId}`, { deviceName: "zombie" }), /DEVICE_NOT_FOUND/);
+  await assert.rejects(() => nina.api.request("DELETE", `/devices/${extraId}`), /DEVICE_NOT_FOUND/);
+});
+
+test("one account cannot rename or remove another account's device", async () => {
+  const owner = await createActor("owner_acct");
+  const intruder = await createActor("intruder_acct");
+
+  await assert.rejects(
+    () => intruder.api.request("PATCH", `/devices/${owner.deviceId}`, { deviceName: "hijacked" }),
+    /DEVICE_NOT_FOUND/
+  );
+  await assert.rejects(() => intruder.api.request("DELETE", `/devices/${owner.deviceId}`), /DEVICE_NOT_FOUND/);
+
+  const still = await owner.api.request("GET", "/devices/mine");
+  assert.equal((still.devices as unknown[]).length, 1, "owner's device must survive");
+});
+
 test("stale device accumulation is capped per user", async () => {
   const sam = await createActor("sam");
 
@@ -730,7 +774,7 @@ test("stale device accumulation is capped per user", async () => {
 
   const listing = await sam.api.request("GET", "/users/sam/devices");
   assert.ok(
-    (listing.devices as unknown[]).length <= 8,
+    (listing.devices as unknown[]).length <= 5,
     `active devices must be capped, got ${(listing.devices as unknown[]).length}`
   );
   // The most recently registered device must survive the pruning.

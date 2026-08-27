@@ -32,6 +32,8 @@ const STREAM_RECONNECT_MAX_MS = 30_000;
 // headers never arrive) means the connection is dead — abort and redial.
 const STREAM_STALL_TIMEOUT_MS = 45_000;
 const INSTALLATION_ID_KEY = "vencord.installation.id";
+// Mirrors MAX_ACTIVE_DEVICES_PER_USER on the server; display only.
+const MAX_DEVICES = 5;
 
 const api = new ApiClient();
 const app = document.getElementById("app") as HTMLDivElement;
@@ -55,7 +57,7 @@ const identityAlerts = new Map<string, string>();
 let showSafetyNumbers = false;
 let isAdminUser = false;
 let showAdminPanel = false;
-let showPasswordPanel = false;
+let showSettings = false;
 // Narrow screens show one pane at a time: the contact list, or the open
 // conversation. This tracks which one the phone is currently looking at.
 let mobileShowChat = false;
@@ -78,6 +80,37 @@ function el<K extends keyof HTMLElementTagNameMap>(
 
   node.append(...children);
   return node;
+}
+
+function defaultDeviceName(): string {
+  const ua = navigator.userAgent;
+  // Order matters: Edge and Opera also claim Chrome, and Chrome claims Safari.
+  const browser = /Edg\//.test(ua)
+    ? "Edge"
+    : /OPR\//.test(ua)
+      ? "Opera"
+      : /Firefox\//.test(ua)
+        ? "Firefox"
+        : /Chrome\//.test(ua)
+          ? "Chrome"
+          : /Safari\//.test(ua)
+            ? "Safari"
+            : "Browser";
+  const platform = /iPhone/.test(ua)
+    ? "iPhone"
+    : /iPad/.test(ua)
+      ? "iPad"
+      : /Android/.test(ua)
+        ? "Android"
+        : /Windows/.test(ua)
+          ? "Windows"
+          : /Mac OS X/.test(ua)
+            ? "Mac"
+            : /Linux/.test(ua)
+              ? "Linux"
+              : "device";
+
+  return `${browser} on ${platform}`;
 }
 
 function getInstallationId(): string {
@@ -438,6 +471,14 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
       stopSync();
       api.logout();
       renderAuth("Session expired — please sign in again.");
+    }
+
+    // This device was removed from Settings on another device. Log out rather
+    // than re-registering, which would silently undo the removal.
+    if (error instanceof ApiError && error.code === "DEVICE_NOT_FOUND") {
+      stopSync();
+      api.logout();
+      renderAuth("This device was removed from your account.");
     }
   }
 }
@@ -891,7 +932,7 @@ function captureUiState() {
   const list = document.querySelector<HTMLDivElement>(".messages");
   const composer = document.querySelector<HTMLInputElement>('.composer input:not([type="file"])');
   const search = document.querySelector<HTMLInputElement>('input[placeholder="Add contact: exact username"]');
-  const passwordInputs = [...document.querySelectorAll<HTMLInputElement>(".password-panel input")];
+  const passwordInputs = [...document.querySelectorAll<HTMLInputElement>(".settings-panel input[type=\"password\"]")];
 
   return {
     password: passwordInputs.map((input) => ({ value: input.value, focused: document.activeElement === input })),
@@ -997,12 +1038,12 @@ async function renderMain(): Promise<void> {
     headerChildren.push(enableNotifications);
   }
 
-  const passwordButton = el("button", { class: "ghost" }, showPasswordPanel ? "Close password" : "🔑 Password");
-  passwordButton.addEventListener("click", () => {
-    showPasswordPanel = !showPasswordPanel;
+  const settingsButton = el("button", { class: "ghost" }, showSettings ? "Close settings" : "⚙ Settings");
+  settingsButton.addEventListener("click", () => {
+    showSettings = !showSettings;
     void renderMain();
   });
-  headerChildren.push(passwordButton);
+  headerChildren.push(settingsButton);
 
   if (isAdminUser) {
     const adminButton = el("button", { class: "ghost" }, showAdminPanel ? "Close admin" : "🛡 Admin");
@@ -1013,12 +1054,100 @@ async function renderMain(): Promise<void> {
     headerChildren.push(adminButton);
   }
 
-  const passwordPanel = el("div", { class: "admin-panel password-panel" });
+  const settingsPanel = el("div", { class: "admin-panel settings-panel" });
 
-  if (showPasswordPanel) {
+  if (showSettings) {
+    // --- Devices ------------------------------------------------------------
+    const deviceList = el("div", { class: "device-list" }, el("div", { class: "meta" }, "Loading devices…"));
+
+    void api
+      .listMyDevices()
+      .then(({ devices }) => {
+        deviceList.replaceChildren(
+          ...devices.map((device) => {
+            const isThisDevice = device.id === myDevice?.id;
+            const nameInput = el("input", { class: "device-name", value: device.deviceName });
+            nameInput.value = device.deviceName;
+
+            const status = el("div", { class: "meta" });
+            const row = el("div", { class: "device-row" }, nameInput);
+
+            // Renaming commits on blur or Enter, so there is no save button
+            // competing for space in a narrow sidebar.
+            const commitRename = () => {
+              const next = nameInput.value.trim();
+
+              if (!next || next === device.deviceName) {
+                nameInput.value = device.deviceName;
+                return;
+              }
+
+              void api
+                .renameDevice(device.id, next)
+                .then((result) => {
+                  device.deviceName = result.device.deviceName;
+                  status.textContent = "Renamed.";
+
+                  if (isThisDevice && myDevice) {
+                    myDevice.deviceName = result.device.deviceName;
+                    updateStatusline();
+                  }
+                })
+                .catch((error) => {
+                  nameInput.value = device.deviceName;
+                  status.textContent = error instanceof Error ? error.message : "Rename failed.";
+                });
+            };
+
+            nameInput.addEventListener("blur", commitRename);
+            nameInput.addEventListener("keydown", (event) => {
+              if (event.key === "Enter") {
+                nameInput.blur();
+              }
+            });
+
+            if (isThisDevice) {
+              // Removing the device you are using would just log you out
+              // confusingly — "Log out" already does that, clearly.
+              row.append(el("span", { class: "device-tag" }, "this device"));
+            } else {
+              const removeButton = el("button", { class: "ghost" }, "Remove");
+              removeButton.addEventListener("click", () => {
+                removeButton.disabled = true;
+                void api
+                  .removeDevice(device.id)
+                  .then(() => renderMain())
+                  .catch((error) => {
+                    removeButton.disabled = false;
+                    status.textContent = error instanceof Error ? error.message : "Remove failed.";
+                  });
+              });
+              row.append(removeButton);
+            }
+
+            return el(
+              "div",
+              { class: "device-entry" },
+              row,
+              el(
+                "div",
+                { class: "meta" },
+                `last used ${new Date(device.lastSeenAt).toLocaleString()}${device.hasBundle ? "" : " · no keys published"}`
+              ),
+              status
+            );
+          }),
+          el("div", { class: "meta" }, `${devices.length} of ${MAX_DEVICES} devices in use.`)
+        );
+      })
+      .catch(() => {
+        deviceList.replaceChildren(el("div", { class: "meta bad" }, "Could not load devices."));
+      });
+
+    // --- Password -----------------------------------------------------------
     const currentInput = el("input", { type: "password", placeholder: "current password" });
     const newInput = el("input", { type: "password", placeholder: "new password (min 8 chars)" });
-    const status = el("div", { class: "meta password-status" });
+    const passwordStatus = el("div", { class: "meta password-status" });
     const saveButton = el("button", {}, "Update password");
 
     saveButton.addEventListener("click", () => {
@@ -1027,14 +1156,22 @@ async function renderMain(): Promise<void> {
           await api.changePassword(currentInput.value, newInput.value);
           currentInput.value = "";
           newInput.value = "";
-          status.textContent = "Password updated.";
+          passwordStatus.textContent = "Password updated.";
         } catch (error) {
-          status.textContent = error instanceof Error ? error.message : "Password change failed.";
+          passwordStatus.textContent = error instanceof Error ? error.message : "Password change failed.";
         }
       })();
     });
 
-    passwordPanel.append(el("div", { class: "admin-title" }, "Change password"), currentInput, newInput, saveButton, status);
+    settingsPanel.append(
+      el("div", { class: "admin-title" }, "Devices"),
+      deviceList,
+      el("div", { class: "admin-title" }, "Change password"),
+      currentInput,
+      newInput,
+      saveButton,
+      passwordStatus
+    );
   }
 
   const adminPanel = el("div", { class: "admin-panel" });
@@ -1102,7 +1239,7 @@ async function renderMain(): Promise<void> {
     "div",
     { class: "sidebar" },
     el("header", {}, ...headerChildren),
-    ...(showPasswordPanel ? [passwordPanel] : []),
+    ...(showSettings ? [settingsPanel] : []),
     ...(isAdminUser && showAdminPanel ? [adminPanel] : []),
     contactList,
     el("div", { class: "statusline", id: "statusline" })
@@ -1491,7 +1628,7 @@ async function renderMain(): Promise<void> {
 
   if (uiState.password.some((state) => state.value || state.focused)) {
     queueMicrotask(() => {
-      const inputs = [...document.querySelectorAll<HTMLInputElement>(".password-panel input")];
+      const inputs = [...document.querySelectorAll<HTMLInputElement>(".settings-panel input[type=\"password\"]")];
 
       uiState.password.forEach((state, index) => {
         const input = inputs[index];
@@ -1543,7 +1680,7 @@ async function bootstrapSession(): Promise<void> {
   signal = new SignalService(store, api);
 
   const installationId = getInstallationId();
-  const registered = await api.registerDevice(`${navigator.platform || "Browser"} device`, installationId);
+  const registered = await api.registerDevice(defaultDeviceName(), installationId);
   myDevice = registered.device;
 
   await signal.rememberLocalDeviceId(myDevice.id);

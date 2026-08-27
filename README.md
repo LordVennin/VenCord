@@ -69,8 +69,7 @@ Environment (all optional in dev):
   code (the register form shows an invite field — it's safe to share the code with the
   people you invite). Existing accounts are unaffected.
 - **Forgotten passwords**: admins can hit "Reset PW" in the admin panel to get a one-off
-  temporary password to hand to the user, who should then change it via the 🔑 Password
-  panel. Password changes never touch E2E keys (those live in the browser), so
+  temporary password to hand to the user, who should then change it under ⚙ Settings. Password changes never touch E2E keys (those live in the browser), so
   conversations and safety numbers are unaffected.
 
 ## Mobile & notifications
@@ -91,6 +90,20 @@ Two limits worth knowing:
 - **iOS only allows notifications for installed PWAs** (16.4+): Share → Add to
   Home Screen, then grant permission from the installed app. In a plain Safari
   tab, iOS shows nothing.
+
+## Devices
+
+Each browser profile is its own device with its own Signal identity. **⚙ Settings**
+in the sidebar lists your active devices with their last-used time, and lets you
+rename them (the auto-generated name is derived from the user agent, e.g. "Chrome
+on Android") or remove one. Removing a device revokes it, deletes its published
+keys so nobody encrypts to it again, and drops any mail still queued for it; that
+device is logged out on its next request rather than silently re-registering.
+
+Active devices are capped at **5 per user** — registering a sixth retires the
+least-recently-used one, which also keeps abandoned browser profiles from piling
+up. Devices idle for 30+ days are retired automatically. You cannot remove the
+device you are currently using; log out instead.
 
 ## Sessions & key hygiene
 

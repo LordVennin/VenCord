@@ -463,12 +463,52 @@ input:focus {
   word-break: break-all;
 }
 
-.password-panel input {
+.settings-panel input {
   width: 100%;
 }
 
-.password-panel button {
+.settings-panel button {
   align-self: flex-start;
+}
+
+.device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.device-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #1a1b1e;
+}
+
+.device-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.device-row .device-name {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 13px;
+}
+
+.device-row .ghost {
+  flex: none;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.device-tag {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .admin-user small {

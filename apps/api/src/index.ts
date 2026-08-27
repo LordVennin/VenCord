@@ -51,7 +51,7 @@ const MAX_LONG_POLL_WAIT_MS = 25_000;
 // otherwise pile up forever, bloating every sender's fan-out and the Verify
 // panel. Idle devices are retired on the owner's next device registration.
 const DEVICE_IDLE_REVOKE_MS = 30 * 24 * 60 * 60 * 1000;
-const MAX_ACTIVE_DEVICES_PER_USER = 8;
+const MAX_ACTIVE_DEVICES_PER_USER = 5;
 
 // Production single-process mode: when the built web app exists (or
 // WEB_DIST_DIR points at one), this server also serves it, so a deployment
@@ -651,6 +651,47 @@ route("GET", "/devices/mine", ({ req, res }) => {
       oneTimePreKeyCount: prekeys.countOneTimePreKeys(device.id),
     })),
   });
+});
+
+// Renaming exists because the auto-generated name ("Chrome on Android") can't
+// tell two identical browsers apart.
+route("PATCH", "/devices/:deviceId", async ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const body = asRecord(await readJsonBody(req));
+  const deviceName = typeof body.deviceName === "string" ? body.deviceName : "";
+  const device = devices.renameActiveByIdAndUserId(params.deviceId, session.userId, deviceName);
+
+  if (!device) {
+    throw new HttpError(404, "DEVICE_NOT_FOUND", "Device not found for this account.");
+  }
+
+  sendJson(res, 200, { device: serializeDevice(device) });
+});
+
+// Removing a device purges everything that would let it keep participating:
+// its published keys (so no one encrypts to it again) and any mail still
+// queued for it. The device's own next API call 404s, which logs it out.
+route("DELETE", "/devices/:deviceId", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const device = devices.revokeByIdAndUserId(params.deviceId, session.userId);
+
+  if (!device) {
+    throw new HttpError(404, "DEVICE_NOT_FOUND", "Device not found for this account.");
+  }
+
+  prekeys.deleteAllForDevice(device.id);
+  mailbox.deleteAllForDevice(device.id);
+  sendJson(res, 200, { removed: device.id });
 });
 
 // ---------------------------------------------------------------------------

@@ -147,6 +147,14 @@ export class ApiClient {
     return this.request("GET", "/devices/mine");
   }
 
+  renameDevice(deviceId: string, deviceName: string): Promise<{ device: ApiDevice }> {
+    return this.request("PATCH", `/devices/${encodeURIComponent(deviceId)}`, { deviceName });
+  }
+
+  removeDevice(deviceId: string): Promise<{ removed: string }> {
+    return this.request("DELETE", `/devices/${encodeURIComponent(deviceId)}`);
+  }
+
   listUserDevices(username: string): Promise<{ user: ApiUser; devices: ApiDevice[] }> {
     return this.request("GET", `/users/${encodeURIComponent(username)}/devices`);
   }
