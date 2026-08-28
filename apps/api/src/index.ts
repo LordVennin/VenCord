@@ -30,6 +30,7 @@ import {
 import { BlobQuotaError, BlobRepository, MAX_BLOB_BYTES } from "./models/blobs.ts";
 import { PushService, PushValidationError, validatePushSubscription } from "./push.ts";
 import { MuteRepository, MuteValidationError, parseMuteUntil, validateConversationKey } from "./models/mutes.ts";
+import { GroupRepository, GroupValidationError, MAX_GROUP_MEMBERS, validateGroupName } from "./models/groups.ts";
 import { resolveDatabasePath } from "./db.ts";
 import { dirname } from "node:path";
 
@@ -45,6 +46,7 @@ const eventBus = new DeviceEventBus();
 const blobs = new BlobRepository(db, process.env.BLOB_DIR ?? join(dirname(resolveDatabasePath()), "blobs"));
 const push = new PushService(db);
 const mutes = new MuteRepository(db);
+const groups = new GroupRepository(db);
 
 blobs.sweepExpired();
 setInterval(() => blobs.sweepExpired(), 60 * 60 * 1000).unref();
@@ -659,6 +661,153 @@ route("GET", "/devices/mine", ({ req, res }) => {
 });
 
 // ---------------------------------------------------------------------------
+// Groups (membership metadata only; message content stays in the encrypted
+// per-device mailboxes)
+// ---------------------------------------------------------------------------
+
+route("POST", "/groups", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const body = asRecord(await readJsonBody(req));
+  const name = validateGroupName(body.name);
+  const memberNames = Array.isArray(body.members) ? body.members : [];
+
+  if (memberNames.length === 0) {
+    throw new HttpError(400, "MEMBERS_REQUIRED", "A group needs at least one member besides you.");
+  }
+
+  if (memberNames.length + 1 > MAX_GROUP_MEMBERS) {
+    throw new HttpError(400, "GROUP_TOO_LARGE", `Groups are limited to ${MAX_GROUP_MEMBERS} members.`);
+  }
+
+  // Members are exact usernames — same no-enumeration rule as the contact
+  // search, so a typo is an error rather than a guess.
+  const memberIds: string[] = [];
+
+  for (const raw of memberNames) {
+    const username = typeof raw === "string" ? normalizeUsername(raw) : "";
+    const user = username ? users.getByUsername(username) : undefined;
+
+    if (!user) {
+      throw new HttpError(404, "USER_NOT_FOUND", `No user named '${typeof raw === "string" ? raw : ""}'.`);
+    }
+
+    memberIds.push(user.id);
+  }
+
+  const groupId = randomUUID();
+  groups.create(groupId, name, session.userId, memberIds);
+  const created = groups.listForUser(session.userId).find((group) => group.id === groupId);
+  sendJson(res, 201, { group: created });
+});
+
+route("GET", "/groups", ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  sendJson(res, 200, { groups: groups.listForUser(session.userId) });
+});
+
+route("POST", "/groups/:groupId/members", async ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+
+  if (!groups.isMember(groupId, session.userId)) {
+    throw new HttpError(404, "GROUP_NOT_FOUND", "Group not found.");
+  }
+
+  const body = asRecord(await readJsonBody(req));
+  const username = typeof body.username === "string" ? normalizeUsername(body.username) : "";
+  const user = username ? users.getByUsername(username) : undefined;
+
+  if (!user) {
+    throw new HttpError(404, "USER_NOT_FOUND", "User not found.");
+  }
+
+  if (groups.memberCount(groupId) >= MAX_GROUP_MEMBERS) {
+    throw new HttpError(400, "GROUP_TOO_LARGE", `Groups are limited to ${MAX_GROUP_MEMBERS} members.`);
+  }
+
+  groups.addMember(groupId, user.id);
+  sendJson(res, 200, { group: groups.listForUser(session.userId).find((group) => group.id === groupId) });
+});
+
+// Leaving is always allowed; removing someone else is the creator's call.
+route("DELETE", "/groups/:groupId/members/:username", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+  const group = groups.getById(groupId);
+
+  if (!group || !groups.isMember(groupId, session.userId)) {
+    throw new HttpError(404, "GROUP_NOT_FOUND", "Group not found.");
+  }
+
+  const targetUsername = normalizeUsername(decodeURIComponent(params.username));
+  const target = users.getByUsername(targetUsername);
+
+  if (!target || !groups.isMember(groupId, target.id)) {
+    throw new HttpError(404, "USER_NOT_FOUND", "That user is not a member of this group.");
+  }
+
+  if (target.id !== session.userId && group.creatorUserId !== session.userId) {
+    throw new HttpError(403, "FORBIDDEN", "Only the group's creator can remove other members.");
+  }
+
+  groups.removeMember(groupId, target.id);
+  sendJson(res, 200, { removed: target.username });
+});
+
+// The fan-out target list: every other member's active, bundled devices in
+// one round trip, so sending to a group is one fetch + N encrypts + one POST.
+route("GET", "/groups/:groupId/recipients", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+
+  if (!groups.isMember(groupId, session.userId)) {
+    throw new HttpError(404, "GROUP_NOT_FOUND", "Group not found.");
+  }
+
+  const recipients = groups
+    .memberUserIds(groupId)
+    .filter((userId) => userId !== session.userId)
+    .map((userId) => {
+      const user = users.getById(userId);
+      return {
+        username: user?.username ?? "",
+        devices: devices.listActiveByUserId(userId).map((device) => ({
+          id: device.id,
+          hasBundle: prekeys.hasBundle(device.id),
+        })),
+      };
+    })
+    .filter((entry) => entry.username);
+
+  sendJson(res, 200, { recipients });
+});
+
+// ---------------------------------------------------------------------------
 // Mutes & do-not-disturb
 // ---------------------------------------------------------------------------
 
@@ -876,6 +1025,18 @@ route("POST", "/messages", async ({ req, res }) => {
     throw new HttpError(403, "SENDER_DEVICE_INVALID", "senderDeviceId must be one of your active devices.");
   }
 
+  // Optional group context. The client's source of truth for grouping is the
+  // id INSIDE the encrypted payload; this clear-text copy exists so the
+  // server can route mutes and label pushes. It adds nothing the server
+  // couldn't already infer from the fan-out pattern.
+  const groupId = typeof body.groupId === "string" && body.groupId ? body.groupId : null;
+  const group = groupId ? groups.getById(groupId) : null;
+
+  if (groupId && (!group || !groups.isMember(groupId, session.userId))) {
+    throw new HttpError(403, "NOT_A_MEMBER", "You are not a member of that group.");
+  }
+
+  const groupMemberIds = groupId ? new Set(groups.memberUserIds(groupId)) : null;
   const messages = validateOutboundMessages(body);
 
   const recipientUserIds = new Map<string, string>();
@@ -885,6 +1046,10 @@ route("POST", "/messages", async ({ req, res }) => {
 
     if (!recipientDevice) {
       throw new HttpError(404, "RECIPIENT_DEVICE_NOT_FOUND", `Unknown recipient device ${message.recipientDeviceId}.`);
+    }
+
+    if (groupMemberIds && !groupMemberIds.has(recipientDevice.userId)) {
+      throw new HttpError(403, "NOT_A_MEMBER", "Every recipient of a group send must be a member of the group.");
     }
 
     recipientUserIds.set(message.recipientDeviceId, recipientDevice.userId);
@@ -910,11 +1075,13 @@ route("POST", "/messages", async ({ req, res }) => {
 
     // A muted conversation (or global do-not-disturb) suppresses the push at
     // the source, so the device is never even woken. Unread counts still
-    // accrue in-app — muting silences the buzz, not the message.
+    // accrue in-app — muting silences the buzz, not the message. Group
+    // conversations mute under "group:<id>", matching the client's key.
     const recipientUserId = recipientUserIds.get(recipientDeviceId);
+    const muteKey = group ? `group:${group.id}` : session.username;
 
-    if (recipientUserId && !mutes.isSilenced(recipientUserId, session.username)) {
-      void push.notify(recipientDeviceId, session.username);
+    if (recipientUserId && !mutes.isSilenced(recipientUserId, muteKey)) {
+      void push.notify(recipientDeviceId, session.username, group ?? undefined);
     }
   }
 
@@ -1063,6 +1230,7 @@ function toHttpError(error: unknown): HttpError {
     error instanceof PrekeyValidationError ||
     error instanceof PushValidationError ||
     error instanceof MuteValidationError ||
+    error instanceof GroupValidationError ||
     error instanceof MailboxValidationError
   ) {
     return new HttpError(400, "VALIDATION_ERROR", error.message);

@@ -729,6 +729,117 @@ test("re-registering with the same installation reuses the device", async () => 
   assert.equal((listing.devices as unknown[]).length, 2, "no duplicate devices per installation");
 });
 
+test("group chats: membership, encrypted fan-out, and access control", async () => {
+  const gwen = await createActor("gwen");
+  const hank = await createActor("hank");
+  const iris = await createActor("iris");
+  const jonty = await createActor("jonty"); // never a member
+
+  // --- Create; every member sees the same roster.
+  const created = await gwen.api.request("POST", "/groups", { name: "game night", members: ["hank", "iris"] });
+  const groupId = created.group.id as string;
+  assert.deepEqual(created.group.members, ["gwen", "hank", "iris"]);
+
+  const hankGroups = await hank.api.request("GET", "/groups");
+  assert.deepEqual(
+    (hankGroups.groups as Array<{ id: string }>).map((group) => group.id),
+    [groupId]
+  );
+  const jontyGroups = await jonty.api.request("GET", "/groups");
+  assert.deepEqual(jontyGroups.groups, []);
+
+  // --- Unknown members fail creation outright (no silent guessing).
+  await assert.rejects(
+    () => gwen.api.request("POST", "/groups", { name: "typo club", members: ["hank", "no_such_user"] }),
+    /USER_NOT_FOUND/
+  );
+
+  // --- Recipients: everyone else's bundled devices, never your own.
+  const recipients = await gwen.api.request("GET", "/groups/" + groupId + "/recipients");
+  const recipientNames = (recipients.recipients as Array<{ username: string }>).map((entry) => entry.username).sort();
+  assert.deepEqual(recipientNames, ["hank", "iris"]);
+  await assert.rejects(() => jonty.api.request("GET", "/groups/" + groupId + "/recipients"), /GROUP_NOT_FOUND/);
+
+  // --- Fan-out: one encrypted copy per member device, group tag inside the
+  // ratchet, clear-text groupId on the POST for mute/push routing.
+  const groupPayload = JSON.stringify({
+    v: 1,
+    kind: "text",
+    text: "who is in tonight?",
+    group: { id: groupId, name: "game night" },
+  });
+  const encrypted = [];
+
+  for (const recipient of recipients.recipients as Array<{ username: string; devices: Array<{ id: string; hasBundle: boolean }> }>) {
+    for (const device of recipient.devices) {
+      if (device.hasBundle) {
+        encrypted.push(await gwen.signal.encryptTo(recipient.username, device.id, groupPayload));
+      }
+    }
+  }
+
+  assert.equal(encrypted.length, 2, "one ciphertext per member device");
+  await gwen.api.request("POST", "/messages", { senderDeviceId: gwen.deviceId, groupId, messages: encrypted });
+
+  for (const member of [hank, iris]) {
+    const inbox = await member.api.request("GET", `/devices/${member.deviceId}/messages?afterSeq=0`);
+    const wire = (inbox.messages as Json[])[0];
+    const decrypted = JSON.parse(await member.signal.decryptFrom(wire.senderDeviceId, wire.messageType, wire.body));
+    assert.equal(decrypted.text, "who is in tonight?");
+    assert.equal(decrypted.group.id, groupId, "the group tag must survive the ratchet");
+  }
+
+  // --- A non-member can neither claim group context nor be smuggled in.
+  const forJack = await gwen.signal.encryptTo(jonty.username, jonty.deviceId, groupPayload);
+  await assert.rejects(
+    () => gwen.api.request("POST", "/messages", { senderDeviceId: gwen.deviceId, groupId, messages: [forJack] }),
+    /NOT_A_MEMBER/
+  );
+  await assert.rejects(
+    () =>
+      jonty.api.request("POST", "/messages", {
+        senderDeviceId: jonty.deviceId,
+        groupId,
+        messages: [forJack],
+      }),
+    /NOT_A_MEMBER/
+  );
+
+  // --- Only the creator removes others; anyone can leave.
+  await assert.rejects(
+    () => hank.api.request("DELETE", `/groups/${groupId}/members/iris`),
+    /FORBIDDEN/
+  );
+  await iris.api.request("DELETE", `/groups/${groupId}/members/iris`);
+  const afterLeave = await gwen.api.request("GET", "/groups/" + groupId + "/recipients");
+  assert.deepEqual(
+    (afterLeave.recipients as Array<{ username: string }>).map((entry) => entry.username),
+    ["hank"]
+  );
+
+  // --- Creator removes the last other member, then leaves: the group is gone.
+  await gwen.api.request("DELETE", `/groups/${groupId}/members/hank`);
+  await gwen.api.request("DELETE", `/groups/${groupId}/members/gwen`);
+  const gone = await gwen.api.request("GET", "/groups");
+  assert.deepEqual(gone.groups, []);
+});
+
+test("group mutes suppress by group id, separate from the sender's DM", async () => {
+  const karla = await createActor("karla");
+  const leon = await createActor("leon");
+
+  const created = await karla.api.request("POST", "/groups", { name: "book club", members: ["leon"] });
+  const groupId = created.group.id as string;
+
+  // Muting the group must not mute kate's DM, and vice versa.
+  await leon.api.request("PUT", `/mutes/group:${groupId}`, {});
+  const state = await leon.api.request("GET", "/mutes");
+  assert.deepEqual(
+    (state.conversations as Array<{ key: string }>).map((entry) => entry.key),
+    [`group:${groupId}`]
+  );
+});
+
 test("mutes and do-not-disturb are stored per user with expiry", async () => {
   const quinn = await createActor("quinn");
   const other = await createActor("quinn_peer");

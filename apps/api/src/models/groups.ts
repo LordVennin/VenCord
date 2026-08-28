@@ -1,0 +1,160 @@
+import type { DatabaseSync } from "node:sqlite";
+
+// Group membership is server-side metadata, deliberately: the fan-out pattern
+// (one sender, the same recipient set, the same instant) would reveal it to
+// the server anyway, and storing it lets any member's client discover the
+// roster. Message CONTENT never touches this table — group messages ride the
+// same per-device Signal ratchets as DMs, and the group id a client trusts is
+// the one inside the encrypted payload, not anything server-asserted.
+
+export type Group = {
+  id: string;
+  name: string;
+  creatorUserId: string;
+  createdAt: string;
+  members: string[]; // usernames, sorted
+};
+
+export class GroupValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GroupValidationError";
+  }
+}
+
+// Fan-out cost scales with members × their devices; 16 members at the device
+// cap of 5 is already 80 encrypts per message, which is the sensible ceiling
+// for client-side fan-out without sender keys.
+export const MAX_GROUP_MEMBERS = 16;
+const NAME_MIN_LENGTH = 1;
+const NAME_MAX_LENGTH = 48;
+
+export function validateGroupName(value: unknown): string {
+  const name = typeof value === "string" ? value.trim() : "";
+
+  if (name.length < NAME_MIN_LENGTH || name.length > NAME_MAX_LENGTH) {
+    throw new GroupValidationError(`group name must be ${NAME_MIN_LENGTH}-${NAME_MAX_LENGTH} characters`);
+  }
+
+  if (/[\u0000-\u001F\u007F]/.test(name)) {
+    throw new GroupValidationError("group name must not include control characters");
+  }
+
+  return name;
+}
+
+export class GroupRepository {
+  private readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  create(id: string, name: string, creatorUserId: string, memberUserIds: string[], now = new Date()): void {
+    const timestamp = now.toISOString();
+    this.db.exec("BEGIN IMMEDIATE TRANSACTION;");
+
+    try {
+      this.db
+        .prepare("INSERT INTO groups (id, name, creator_user_id, created_at) VALUES (?, ?, ?, ?)")
+        .run(id, name, creatorUserId, timestamp);
+
+      const memberStatement = this.db.prepare(
+        "INSERT INTO group_members (group_id, user_id, joined_at) VALUES (?, ?, ?)"
+      );
+
+      for (const userId of new Set([creatorUserId, ...memberUserIds])) {
+        memberStatement.run(id, userId, timestamp);
+      }
+
+      this.db.exec("COMMIT;");
+    } catch (error) {
+      this.db.exec("ROLLBACK;");
+      throw error;
+    }
+  }
+
+  getById(groupId: string): { id: string; name: string; creatorUserId: string; createdAt: string } | undefined {
+    const row = this.db
+      .prepare("SELECT id, name, creator_user_id, created_at FROM groups WHERE id = ?")
+      .get(groupId.trim()) as
+      | { id: string; name: string; creator_user_id: string; created_at: string }
+      | undefined;
+
+    return row
+      ? { id: row.id, name: row.name, creatorUserId: row.creator_user_id, createdAt: row.created_at }
+      : undefined;
+  }
+
+  isMember(groupId: string, userId: string): boolean {
+    return (
+      this.db
+        .prepare("SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?")
+        .get(groupId.trim(), userId) !== undefined
+    );
+  }
+
+  memberCount(groupId: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS total FROM group_members WHERE group_id = ?")
+      .get(groupId.trim()) as { total: number } | undefined;
+
+    return row?.total ?? 0;
+  }
+
+  memberUserIds(groupId: string): string[] {
+    const rows = this.db
+      .prepare("SELECT user_id FROM group_members WHERE group_id = ?")
+      .all(groupId.trim()) as Array<{ user_id: string }>;
+
+    return rows.map((row) => row.user_id);
+  }
+
+  addMember(groupId: string, userId: string, now = new Date()): void {
+    this.db
+      .prepare("INSERT OR IGNORE INTO group_members (group_id, user_id, joined_at) VALUES (?, ?, ?)")
+      .run(groupId.trim(), userId, now.toISOString());
+  }
+
+  removeMember(groupId: string, userId: string): boolean {
+    const result = this.db
+      .prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?")
+      .run(groupId.trim(), userId);
+
+    // An empty group is deleted outright — nothing can reference it again.
+    if (this.memberCount(groupId) === 0) {
+      this.db.prepare("DELETE FROM groups WHERE id = ?").run(groupId.trim());
+    }
+
+    return result.changes > 0;
+  }
+
+  // Every group the user belongs to, members resolved to usernames.
+  listForUser(userId: string): Group[] {
+    const rows = this.db
+      .prepare(
+        `SELECT g.id, g.name, g.creator_user_id, g.created_at
+         FROM groups g
+         JOIN group_members gm ON gm.group_id = g.id
+         WHERE gm.user_id = ?
+         ORDER BY g.created_at DESC`
+      )
+      .all(userId) as Array<{ id: string; name: string; creator_user_id: string; created_at: string }>;
+
+    const memberStatement = this.db.prepare(
+      `SELECT u.username
+       FROM group_members gm
+       JOIN users u ON u.id = gm.user_id
+       WHERE gm.group_id = ?
+       ORDER BY u.username ASC`
+    );
+
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      creatorUserId: row.creator_user_id,
+      createdAt: row.created_at,
+      members: (memberStatement.all(row.id) as Array<{ username: string }>).map((member) => member.username),
+    }));
+  }
+}

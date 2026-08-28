@@ -2,9 +2,16 @@ import type { AttachmentPointer } from "./attachments.ts";
 
 // Structured plaintext carried inside the ratchet. Versioned so future kinds
 // (reactions, edits, …) can be added without breaking older clients.
+// When present, `group` marks the message as belonging to a group
+// conversation. It travels INSIDE the ratchet, so the grouping a recipient
+// displays is authenticated by the sender — the server can neither invent nor
+// redirect it. The name rides along so a member who was just added can label
+// the conversation before their next roster fetch.
+export type GroupTag = { id: string; name: string };
+
 export type MessagePayload =
-  | { v: 1; kind: "text"; text: string }
-  | { v: 1; kind: "attachment"; attachment: AttachmentPointer; caption?: string }
+  | { v: 1; kind: "text"; text: string; group?: GroupTag }
+  | { v: 1; kind: "attachment"; attachment: AttachmentPointer; caption?: string; group?: GroupTag }
   // Carries no user content; its prekey envelope makes the receiving client
   // promote a freshly bootstrapped session (automatic session reset).
   | { v: 1; kind: "control"; action: "session-reset" };

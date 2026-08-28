@@ -28,9 +28,14 @@ self.addEventListener("activate", (event) => {
 // preview, otherwise we show the sender-only notification.
 self.addEventListener("push", (event) => {
   let sender = "";
+  let group = "";
+  let gid = "";
 
   try {
-    sender = (event.data && event.data.json().sender) || "";
+    const data = event.data ? event.data.json() : {};
+    sender = data.sender || "";
+    group = data.group || "";
+    gid = data.gid || "";
   } catch {
     // A payload-less or unparseable push still deserves a notification.
   }
@@ -51,12 +56,16 @@ self.addEventListener("push", (event) => {
         return;
       }
 
-      await self.registration.showNotification(sender || "VenCord", {
-        body: sender ? "sent you a message" : "You have a new message",
-        tag: sender ? `vencord-${sender}` : "vencord-new",
+      // Group messages are titled by the group and tagged by it too, so a
+      // busy group collapses into one notification instead of stacking.
+      await self.registration.showNotification(group || sender || "VenCord", {
+        body: group && sender ? `${sender} sent a message` : sender ? "sent you a message" : "You have a new message",
+        tag: group ? `vencord-group-${group}` : sender ? `vencord-${sender}` : "vencord-new",
         icon: "/icons/icon-192.png",
         badge: "/icons/icon-192.png",
-        data: { username: sender },
+        // Clicking must land in the right conversation: the group when the
+        // message was a group message, the sender's DM otherwise.
+        data: { username: gid ? "group:" + gid : sender, group },
       });
     })()
   );

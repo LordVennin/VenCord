@@ -85,7 +85,7 @@ export class PushService {
 
   // Fire-and-forget: a failed push must never fail the send that triggered it,
   // because the mailbox — not push — is the delivery mechanism.
-  async notify(deviceId: string, senderUsername: string): Promise<void> {
+  async notify(deviceId: string, senderUsername: string, group?: { id: string; name: string }): Promise<void> {
     if (!this.configured) {
       return;
     }
@@ -101,7 +101,7 @@ export class PushService {
     try {
       await webpush.sendNotification(
         { endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } },
-        JSON.stringify({ sender: senderUsername })
+        JSON.stringify({ sender: senderUsername, ...(group ? { group: group.name, gid: group.id } : {}) })
       );
     } catch (error) {
       const statusCode = (error as { statusCode?: number }).statusCode;

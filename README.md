@@ -118,6 +118,26 @@ Remaining limits:
   tab, iOS shows nothing.
 - Push delivery is best-effort and subject to OS battery optimization.
 
+## Group chats
+
+**👥 New group** in the sidebar creates a group from exact usernames (up to 16
+members). Group messages are **exactly as end-to-end encrypted as DMs**: the
+sender's client encrypts a separate copy for every member device through the
+same pairwise Signal ratchets — the server never gains a decryption path. The
+group id a recipient trusts travels *inside* the ratchet, so grouping is
+authenticated by the sender; the server only stores the group's name and
+member list (metadata the fan-out pattern would reveal to it anyway).
+
+The **Members** button in a group header shows the roster, adds members by
+exact username, and offers Leave. Anyone can leave; only the creator can
+remove others. New members see messages sent *after* they joined — history
+lives on members' devices, so there is nothing server-side to hand them.
+Muting a group works like muting a DM (server-side, push never sent), and
+group notifications are titled by the group with the sender in the body.
+
+Verification stays pairwise: to verify group members, open your DM with each
+one and compare safety numbers there.
+
 ## Muting & do-not-disturb
 
 The 🔔 button in a conversation header mutes it; ⚙ Settings has a global

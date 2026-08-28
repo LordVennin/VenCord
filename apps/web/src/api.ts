@@ -1,5 +1,15 @@
 export type ApiUser = { id: string; username: string; displayName: string };
 
+export type ApiGroup = {
+  id: string;
+  name: string;
+  creatorUserId: string;
+  createdAt: string;
+  members: string[];
+};
+
+export type GroupRecipient = { username: string; devices: Array<{ id: string; hasBundle: boolean }> };
+
 export type MuteState = {
   conversations: Array<{ key: string; until: string }>;
   dndUntil: string | null;
@@ -192,6 +202,26 @@ export class ApiClient {
     return this.request("DELETE", "/dnd");
   }
 
+  createGroup(name: string, members: string[]): Promise<{ group: ApiGroup }> {
+    return this.request("POST", "/groups", { name, members });
+  }
+
+  listGroups(): Promise<{ groups: ApiGroup[] }> {
+    return this.request("GET", "/groups");
+  }
+
+  addGroupMember(groupId: string, username: string): Promise<{ group: ApiGroup }> {
+    return this.request("POST", `/groups/${encodeURIComponent(groupId)}/members`, { username });
+  }
+
+  removeGroupMember(groupId: string, username: string): Promise<{ removed: string }> {
+    return this.request("DELETE", `/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(username)}`);
+  }
+
+  listGroupRecipients(groupId: string): Promise<{ recipients: GroupRecipient[] }> {
+    return this.request("GET", `/groups/${encodeURIComponent(groupId)}/recipients`);
+  }
+
   listUserDevices(username: string): Promise<{ user: ApiUser; devices: ApiDevice[] }> {
     return this.request("GET", `/users/${encodeURIComponent(username)}/devices`);
   }
@@ -213,10 +243,12 @@ export class ApiClient {
 
   sendMessages(
     senderDeviceId: string,
-    messages: Array<{ recipientDeviceId: string; messageType: number; body: string }>
+    messages: Array<{ recipientDeviceId: string; messageType: number; body: string }>,
+    groupId?: string
   ): Promise<{ accepted: number }> {
     return this.request("POST", "/messages", {
       senderDeviceId,
+      ...(groupId ? { groupId } : {}),
       messages: messages.map((message) => ({
         recipientDeviceId: message.recipientDeviceId,
         messageType: message.messageType,

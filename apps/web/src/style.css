@@ -203,6 +203,46 @@ input:focus {
   color: var(--panel);
 }
 
+.members-panel {
+  gap: 6px;
+}
+
+.member-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.member-row .ghost {
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+.member-add {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.member-add button {
+  flex: none;
+  padding: 6px 12px;
+}
+
+.danger-ghost {
+  align-self: flex-start;
+  color: var(--danger);
+  border: 1px solid var(--danger);
+  background: transparent;
+  margin-top: 4px;
+}
+
+.danger-ghost:hover {
+  background: rgba(242, 63, 67, 0.12);
+}
+
 .dnd-buttons {
   display: flex;
   flex-wrap: wrap;

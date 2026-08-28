@@ -146,6 +146,34 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_blobs_owner ON blobs (owner_user_id);
   `);
 
+  // Group chats: id + name + membership only. Message content never lands
+  // here — group messages fan out through the same per-device encrypted
+  // mailboxes as DMs.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS groups (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      creator_user_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (creator_user_id) REFERENCES users (id)
+    );
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS group_members (
+      group_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      joined_at TEXT NOT NULL,
+      PRIMARY KEY (group_id, user_id),
+      FOREIGN KEY (group_id) REFERENCES groups (id),
+      FOREIGN KEY (user_id) REFERENCES users (id)
+    );
+  `);
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members (user_id);
+  `);
+
   // Per-conversation mutes. conversation_key is the other party's username for
   // a DM (and will be the group id once groups exist).
   db.exec(`

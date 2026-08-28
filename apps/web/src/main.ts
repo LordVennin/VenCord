@@ -1,4 +1,4 @@
-import { ApiClient, ApiError, type ApiDevice, type ApiUser, type MuteState } from "./api.ts";
+import { ApiClient, ApiError, type ApiDevice, type ApiGroup, type ApiUser, type MuteState } from "./api.ts";
 import {
   MAX_ATTACHMENT_BYTES,
   decryptAttachment,
@@ -15,6 +15,9 @@ type HistoryEntry = {
   direction: "in" | "out";
   text: string;
   at: string;
+  // Which member sent it — meaningful in groups, where the bubble label
+  // can't be inferred from the conversation itself.
+  sender?: string;
   failed?: boolean;
   attachment?: AttachmentPointer;
 };
@@ -66,6 +69,9 @@ let swRegistration: ServiceWorkerRegistration | null = null;
 // what gets pushed); this copy only suppresses in-app notifications and
 // drives the UI.
 let muteState: MuteState = { conversations: [], dndUntil: null };
+let myGroups: ApiGroup[] = [];
+let showGroupPanel = false;
+let showGroupMembers = false;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -115,6 +121,39 @@ function defaultDeviceName(): string {
               : "device";
 
   return `${browser} on ${platform}`;
+}
+
+// ---------------------------------------------------------------------------
+// Groups as virtual peers. A group conversation reuses the whole DM plumbing
+// (history keys, unread counts, mute keys, mobile panes) by acting as a peer
+// whose "username" is `group:<id>` — usernames are [a-z0-9_]+ so the prefix
+// can never collide with a real account.
+// ---------------------------------------------------------------------------
+
+const GROUP_KEY_PREFIX = "group:";
+
+function groupKeyFor(groupId: string): string {
+  return `${GROUP_KEY_PREFIX}${groupId}`;
+}
+
+function isGroupKey(conversationKey: string): boolean {
+  return conversationKey.startsWith(GROUP_KEY_PREFIX);
+}
+
+function groupForKey(conversationKey: string): ApiGroup | null {
+  return myGroups.find((group) => groupKeyFor(group.id) === conversationKey) ?? null;
+}
+
+function groupAsPeer(group: ApiGroup): ApiUser {
+  return { id: group.id, username: groupKeyFor(group.id), displayName: group.name };
+}
+
+async function refreshGroups(): Promise<void> {
+  try {
+    myGroups = (await api.listGroups()).groups;
+  } catch {
+    // Non-fatal: DMs keep working; groups reappear on the next successful load.
+  }
 }
 
 function getInstallationId(): string {
@@ -243,12 +282,15 @@ function openConversation(username: string): void {
     clearStagedAttachments();
   }
 
-  activePeer = contacts.find((user) => user.username === username) ??
-    conversationContacts.find((user) => user.username === username) ?? {
-      id: username,
-      username,
-      displayName: username,
-    };
+  const group = isGroupKey(username) ? groupForKey(username) : null;
+  activePeer = group
+    ? groupAsPeer(group)
+    : contacts.find((user) => user.username === username) ??
+      conversationContacts.find((user) => user.username === username) ?? {
+        id: username,
+        username,
+        displayName: username,
+      };
   mobileShowChat = true;
 
   void (async () => {
@@ -259,6 +301,11 @@ function openConversation(username: string): void {
 }
 
 async function rememberContact(username: string): Promise<void> {
+  // Groups live server-side; only real usernames belong in the contact store.
+  if (isGroupKey(username)) {
+    return;
+  }
+
   const known = (await store?.getValue<ApiUser[]>("contacts")) ?? [];
 
   if (!known.some((user) => user.username === username)) {
@@ -370,12 +417,12 @@ async function refreshMuteState(): Promise<void> {
 
 // Notify unless the user is actively looking at this very conversation.
 // Plaintext previews never leave the device — the notification renders locally.
-async function maybeNotify(senderUsername: string, text: string, count = 1): Promise<void> {
+async function maybeNotify(conversationKey: string, title: string, text: string, count = 1): Promise<void> {
   if (
     !notificationsAvailable() ||
     Notification.permission !== "granted" ||
-    isViewingConversation(senderUsername) ||
-    isConversationMuted(senderUsername)
+    isViewingConversation(conversationKey) ||
+    isConversationMuted(conversationKey)
   ) {
     return;
   }
@@ -387,15 +434,15 @@ async function maybeNotify(senderUsername: string, text: string, count = 1): Pro
 
   const options: NotificationOptions = {
     body,
-    tag: `vencord-${senderUsername}`,
+    tag: `vencord-${conversationKey}`,
     icon: "/icons/icon-192.png",
     badge: "/icons/icon-192.png",
-    data: { username: senderUsername },
+    data: { username: conversationKey },
   };
 
   if (swRegistration) {
     try {
-      await swRegistration.showNotification(senderUsername, options);
+      await swRegistration.showNotification(title, options);
       return;
     } catch (error) {
       console.warn("Service worker notification failed; falling back to the page API.", error);
@@ -404,10 +451,10 @@ async function maybeNotify(senderUsername: string, text: string, count = 1): Pro
 
   // Desktop fallback. Throws on Android, hence the try/catch.
   try {
-    const notification = new Notification(senderUsername, options);
+    const notification = new Notification(title, options);
     notification.onclick = () => {
       window.focus();
-      openConversation(senderUsername);
+      openConversation(conversationKey);
     };
   } catch (error) {
     console.warn("Notification could not be shown:", error);
@@ -462,7 +509,8 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
     // Notifications are raised once per sender after the batch is processed,
     // so draining a backlog produces one notification per person, not per
     // message.
-    const notifyBatch: Array<{ sender: string; text: string }> = [];
+    const notifyBatch: Array<{ key: string; title: string; text: string }> = [];
+    let sawUnknownGroup = false;
 
     for (const message of messages) {
       try {
@@ -472,27 +520,37 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
         if (payload.kind === "control") {
           // Session bookkeeping only (e.g. session-reset ping) — decrypting
           // it already did the work of promoting the fresh session.
-        } else if (payload.kind === "attachment") {
-          await appendHistory(message.senderUsername, {
+        } else {
+          // The conversation a message belongs to comes from INSIDE the
+          // ratchet: a group tag there is authenticated by the sender, so the
+          // server can neither invent nor redirect grouping.
+          const groupTag = payload.group;
+          const conversationKey = groupTag ? groupKeyFor(groupTag.id) : message.senderUsername;
+          const title = groupTag ? groupTag.name : message.senderUsername;
+          const text =
+            payload.kind === "attachment" ? `📎 ${payload.attachment.name}` : payload.text;
+
+          if (groupTag && !groupForKey(conversationKey)) {
+            sawUnknownGroup = true;
+          }
+
+          await appendHistory(conversationKey, {
             direction: "in",
-            text: payload.caption ?? payload.attachment.name,
-            attachment: payload.attachment,
+            text: payload.kind === "attachment" ? payload.caption ?? payload.attachment.name : payload.text,
+            ...(payload.kind === "attachment" ? { attachment: payload.attachment } : {}),
+            sender: message.senderUsername,
             at: message.createdAt,
           });
           await noteConversationActivity(
-            message.senderUsername,
+            conversationKey,
             message.createdAt,
-            !isViewingConversation(message.senderUsername)
+            !isViewingConversation(conversationKey)
           );
-          notifyBatch.push({ sender: message.senderUsername, text: `📎 ${payload.attachment.name}` });
-        } else {
-          await appendHistory(message.senderUsername, { direction: "in", text: payload.text, at: message.createdAt });
-          await noteConversationActivity(
-            message.senderUsername,
-            message.createdAt,
-            !isViewingConversation(message.senderUsername)
-          );
-          notifyBatch.push({ sender: message.senderUsername, text: payload.text });
+          notifyBatch.push({
+            key: conversationKey,
+            title,
+            text: groupTag ? `${message.senderUsername}: ${text}` : text,
+          });
         }
       } catch (error) {
         if (SignalService.isIdentityChangeError(error)) {
@@ -527,9 +585,16 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
       maxSeq = Math.max(maxSeq, message.seq);
     }
 
-    for (const sender of new Set(notifyBatch.map((entry) => entry.sender))) {
-      const forSender = notifyBatch.filter((entry) => entry.sender === sender);
-      void maybeNotify(sender, forSender[forSender.length - 1].text, forSender.length);
+    // A message in a group we don't know yet means we were just added:
+    // fetch the roster so the conversation gets its name and member list.
+    if (sawUnknownGroup) {
+      await refreshGroups();
+    }
+
+    for (const key of new Set(notifyBatch.map((entry) => entry.key))) {
+      const forConversation = notifyBatch.filter((entry) => entry.key === key);
+      const last = forConversation[forConversation.length - 1];
+      void maybeNotify(key, last.title, last.text, forConversation.length);
     }
 
     if (maxSeq > afterSeq) {
@@ -715,11 +780,42 @@ async function sendPayloadTo(peer: ApiUser, payload: MessagePayload, historyEntr
     return;
   }
 
-  const { devices } = await api.listUserDevices(peer.username);
-  const targets = devices.filter((device) => device.hasBundle);
+  // Group sends are a client-side fan-out: the same payload is encrypted
+  // separately for every member device through the existing pairwise
+  // ratchets, so a group message is exactly as end-to-end encrypted as a DM.
+  const group = isGroupKey(peer.username) ? groupForKey(peer.username) : null;
+  const targets: Array<{ username: string; deviceId: string }> = [];
 
-  if (targets.length === 0) {
-    throw new Error(`${peer.username} has no devices with published keys yet.`);
+  if (group) {
+    const { recipients } = await api.listGroupRecipients(group.id);
+
+    for (const recipient of recipients) {
+      for (const device of recipient.devices) {
+        if (device.hasBundle) {
+          targets.push({ username: recipient.username, deviceId: device.id });
+        }
+      }
+    }
+
+    if (targets.length === 0) {
+      throw new Error("No other group member has a device with published keys yet.");
+    }
+
+    if (payload.kind !== "control") {
+      payload = { ...payload, group: { id: group.id, name: group.name } };
+    }
+  } else {
+    const { devices } = await api.listUserDevices(peer.username);
+
+    for (const device of devices) {
+      if (device.hasBundle) {
+        targets.push({ username: peer.username, deviceId: device.id });
+      }
+    }
+
+    if (targets.length === 0) {
+      throw new Error(`${peer.username} has no devices with published keys yet.`);
+    }
   }
 
   const plaintext = encodePayload(payload);
@@ -727,19 +823,23 @@ async function sendPayloadTo(peer: ApiUser, payload: MessagePayload, historyEntr
 
   for (const target of targets) {
     try {
-      encrypted.push(await signal.encryptTo(peer.username, target.id, plaintext));
+      encrypted.push(await signal.encryptTo(target.username, target.deviceId, plaintext));
     } catch (error) {
       if (SignalService.isIdentityChangeError(error)) {
-        identityAlerts.set(peer.username, target.id);
+        identityAlerts.set(target.username, target.deviceId);
         await renderMain();
-        throw new Error(`${peer.username}'s identity key changed — review the warning above before sending.`);
+        throw new Error(
+          group
+            ? `${target.username}'s identity key changed — open your DM with them to review before group messages resume.`
+            : `${target.username}'s identity key changed — review the warning above before sending.`
+        );
       }
 
       throw error;
     }
   }
 
-  await api.sendMessages(myDevice.id, encrypted);
+  await api.sendMessages(myDevice.id, encrypted, group?.id);
   const sentAt = new Date().toISOString();
   await appendHistory(peer.username, { direction: "out", at: sentAt, ...historyEntry });
   await noteConversationActivity(peer.username, sentAt, false);
@@ -1050,7 +1150,10 @@ async function renderMain(): Promise<void> {
   }
 
   const uiState = captureUiState();
-  const knownContacts = (await store?.getValue<ApiUser[]>("contacts")) ?? [];
+  const storedContacts = (await store?.getValue<ApiUser[]>("contacts")) ?? [];
+  // Groups appear in the same list as DM contacts, as virtual peers; recency
+  // sorting then interleaves them naturally.
+  const knownContacts = [...myGroups.map(groupAsPeer), ...storedContacts];
   const search = el("input", { placeholder: "Add contact: exact username" });
   const contactList = el("div", { class: "contact-list" });
 
@@ -1076,7 +1179,11 @@ async function renderMain(): Promise<void> {
         const item = el(
           "div",
           { class: `contact${activePeer?.username === contact.username ? " active" : ""}${unread > 0 ? " unread" : ""}` },
-          el("span", { class: "contact-name" }, `${contact.displayName} (@${contact.username})`),
+          el(
+            "span",
+            { class: "contact-name" },
+            isGroupKey(contact.username) ? `👥 ${contact.displayName}` : `${contact.displayName} (@${contact.username})`
+          ),
           ...(contactMuted ? [el("span", { class: "muted-mark", title: "Muted" }, "🔕")] : []),
           // A muted conversation still counts unread — muting silences the
           // buzz, not the message — but the badge is dimmed to match.
@@ -1084,7 +1191,13 @@ async function renderMain(): Promise<void> {
             ? [el("span", { class: `unread-badge${contactMuted ? " dim" : ""}` }, unread > 99 ? "99+" : String(unread))]
             : [])
         );
-        item.addEventListener("click", () => openConversation(contact.username));
+        item.addEventListener("click", () => {
+          // Picking a result finishes the search: clear the filter so the
+          // full list (groups included — search results never contain them)
+          // is back on the next render instead of staying filtered forever.
+          search.value = "";
+          openConversation(contact.username);
+        });
         return item;
       })
     );
@@ -1160,6 +1273,13 @@ async function renderMain(): Promise<void> {
   });
   headerChildren.push(settingsButton);
 
+  const groupButton = el("button", { class: "ghost" }, showGroupPanel ? "Close group" : "👥 New group");
+  groupButton.addEventListener("click", () => {
+    showGroupPanel = !showGroupPanel;
+    void renderMain();
+  });
+  headerChildren.push(groupButton);
+
   if (isAdminUser) {
     const adminButton = el("button", { class: "ghost" }, showAdminPanel ? "Close admin" : "🛡 Admin");
     adminButton.addEventListener("click", () => {
@@ -1167,6 +1287,43 @@ async function renderMain(): Promise<void> {
       void renderMain();
     });
     headerChildren.push(adminButton);
+  }
+
+  const groupPanel = el("div", { class: "admin-panel group-panel" });
+
+  if (showGroupPanel) {
+    const nameInput = el("input", { placeholder: "group name" });
+    const membersInput = el("input", { placeholder: "members: exact usernames, comma-separated" });
+    const groupStatus = el("div", { class: "meta group-status" });
+    const createButton = el("button", {}, "Create group");
+
+    createButton.addEventListener("click", () => {
+      const members = membersInput.value
+        .split(",")
+        .map((name) => name.trim())
+        .filter(Boolean);
+
+      createButton.disabled = true;
+      void api
+        .createGroup(nameInput.value.trim(), members)
+        .then(async ({ group }) => {
+          showGroupPanel = false;
+          await refreshGroups();
+          openConversation(groupKeyFor(group.id));
+        })
+        .catch((error) => {
+          createButton.disabled = false;
+          groupStatus.textContent = error instanceof Error ? error.message : "Could not create the group.";
+        });
+    });
+
+    groupPanel.append(
+      el("div", { class: "admin-title" }, "New group"),
+      nameInput,
+      membersInput,
+      createButton,
+      groupStatus
+    );
   }
 
   const settingsPanel = el("div", { class: "admin-panel settings-panel" });
@@ -1402,6 +1559,7 @@ async function renderMain(): Promise<void> {
     "div",
     { class: "sidebar" },
     el("header", {}, ...headerChildren),
+    ...(showGroupPanel ? [groupPanel] : []),
     ...(showSettings ? [settingsPanel] : []),
     ...(isAdminUser && showAdminPanel ? [adminPanel] : []),
     contactList,
@@ -1413,13 +1571,18 @@ async function renderMain(): Promise<void> {
   if (!activePeer) {
     chat.append(el("div", { class: "empty" }, "Search for a user to start an encrypted conversation."));
   } else {
+    const activeGroup = isGroupKey(activePeer.username) ? groupForKey(activePeer.username) : null;
     const history = await loadHistory(activePeer.username);
 
     const renderEntry = (entry: HistoryEntry): HTMLElement => {
       const bubble = el(
         "div",
         { class: `msg${entry.direction === "out" ? " mine" : ""}${entry.failed ? " failed" : ""}` },
-        el("div", { class: "meta" }, `${entry.direction === "out" ? "you" : activePeer!.username} · ${new Date(entry.at).toLocaleTimeString()}`)
+        el(
+          "div",
+          { class: "meta" },
+          `${entry.direction === "out" ? "you" : entry.sender ?? activePeer!.username} · ${new Date(entry.at).toLocaleTimeString()}`
+        )
       );
 
       if (!entry.attachment) {
@@ -1540,7 +1703,9 @@ async function renderMain(): Promise<void> {
 
     const messageList = el("div", { class: "messages" }, ...withDaySeparators);
 
-    const input = el("input", { placeholder: `Message @${activePeer.username}` });
+    const input = el("input", {
+      placeholder: activeGroup ? `Message ${activeGroup.name}` : `Message @${activePeer.username}`,
+    });
     const sendButton = el("button", {}, "Send");
     const errorLine = el("div", { class: "error" });
     const fileInput = el("input", { type: "file", multiple: "", style: "display: none" });
@@ -1641,9 +1806,26 @@ async function renderMain(): Promise<void> {
         });
     });
 
-    const verifyButton = el("button", { class: "ghost" }, showSafetyNumbers ? "Hide verification" : "Verify");
+    // Verify (safety numbers) is a pairwise concept — in a group, verify each
+    // member from your DM with them. The group header offers Members instead.
+    const verifyButton = el(
+      "button",
+      { class: "ghost" },
+      activeGroup
+        ? showGroupMembers
+          ? "Hide members"
+          : "Members"
+        : showSafetyNumbers
+          ? "Hide verification"
+          : "Verify"
+    );
     verifyButton.addEventListener("click", () => {
-      showSafetyNumbers = !showSafetyNumbers;
+      if (activeGroup) {
+        showGroupMembers = !showGroupMembers;
+      } else {
+        showSafetyNumbers = !showSafetyNumbers;
+      }
+
       void renderMain();
     });
 
@@ -1665,11 +1847,11 @@ async function renderMain(): Promise<void> {
         el(
           "span",
           { class: "chat-peer" },
-          activePeer.displayName,
+          activeGroup ? `👥 ${activeGroup.name}` : activePeer.displayName,
           el(
             "small",
             {},
-            `@${activePeer.username}`,
+            activeGroup ? `${activeGroup.members.length} members` : `@${activePeer.username}`,
             // Dropped on narrow screens, where the header has no room to spare.
             el("span", { class: "e2e-note" }, " · end-to-end encrypted")
           )
@@ -1679,6 +1861,75 @@ async function renderMain(): Promise<void> {
     );
 
     const extras: HTMLElement[] = [];
+
+    if (activeGroup && showGroupMembers) {
+      const membersPanel = el("div", { class: "safety-panel members-panel" });
+      const me = api.currentUser;
+      const memberRows = activeGroup.members.map((member) => {
+        const row = el(
+          "div",
+          { class: "member-row" },
+          el("span", {}, `@${member}`, member === me?.username ? el("small", { class: "meta" }, " (you)") : "")
+        );
+
+        // Anyone can remove themselves ("Leave" below); the creator can
+        // remove anyone else. The server enforces this — the button only
+        // shows where it can succeed.
+        const canRemove = member !== me?.username && myGroups.some(
+          (candidate) => candidate.id === activeGroup.id && candidate.creatorUserId === me?.id
+        );
+
+        if (canRemove) {
+          const removeButton = el("button", { class: "ghost" }, "Remove");
+          removeButton.addEventListener("click", () => {
+            void api
+              .removeGroupMember(activeGroup.id, member)
+              .then(() => refreshGroups())
+              .then(() => renderMain())
+              .catch((error) => console.error("Member removal failed:", error));
+          });
+          row.append(removeButton);
+        }
+
+        return row;
+      });
+
+      const addInput = el("input", { placeholder: "add member: exact username" });
+      const addStatus = el("div", { class: "meta" });
+      const addButton = el("button", {}, "Add");
+      addButton.addEventListener("click", () => {
+        void api
+          .addGroupMember(activeGroup.id, addInput.value.trim())
+          .then(() => refreshGroups())
+          .then(() => renderMain())
+          .catch((error) => {
+            addStatus.textContent = error instanceof Error ? error.message : "Could not add member.";
+          });
+      });
+
+      const leaveButton = el("button", { class: "ghost danger-ghost" }, "Leave group");
+      leaveButton.addEventListener("click", () => {
+        void api
+          .removeGroupMember(activeGroup.id, me?.username ?? "")
+          .then(async () => {
+            activePeer = null;
+            showGroupMembers = false;
+            mobileShowChat = false;
+            await refreshGroups();
+            await renderMain();
+          })
+          .catch((error) => console.error("Leaving group failed:", error));
+      });
+
+      membersPanel.append(
+        ...memberRows,
+        el("div", { class: "member-add" }, addInput, addButton),
+        addStatus,
+        leaveButton
+      );
+      extras.push(membersPanel);
+    }
+
     const alertDeviceId = identityAlerts.get(activePeer.username);
 
     if (alertDeviceId) {
@@ -1708,7 +1959,7 @@ async function renderMain(): Promise<void> {
       );
     }
 
-    if (showSafetyNumbers) {
+    if (showSafetyNumbers && !activeGroup) {
       const panel = el("div", { class: "safety-panel" }, "Computing safety numbers…");
       extras.push(panel);
 
@@ -1873,6 +2124,7 @@ async function bootstrapSession(): Promise<void> {
 
   await loadConversationMeta();
   await refreshMuteState();
+  await refreshGroups();
   void ensurePushSubscription();
 
   // Admin status is discovered, not stored: the only signal is whether the
