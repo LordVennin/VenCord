@@ -1,4 +1,4 @@
-import { ApiClient, ApiError, type ApiDevice, type ApiGroup, type ApiUser, type MuteState } from "./api.ts";
+import { ApiClient, ApiError, type ApiDevice, type ApiGroup, type ApiUser, type FriendState, type MuteState } from "./api.ts";
 import {
   MAX_ATTACHMENT_BYTES,
   decryptAttachment,
@@ -72,6 +72,9 @@ let muteState: MuteState = { conversations: [], dndUntil: null };
 let myGroups: ApiGroup[] = [];
 let showGroupPanel = false;
 let showGroupMembers = false;
+// Server-truth friend state: the friends list IS the DM contact list, and
+// pending requests render as an inbox above it.
+let friendState: FriendState = { friends: [], incoming: [], outgoing: [] };
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -153,6 +156,14 @@ async function refreshGroups(): Promise<void> {
     myGroups = (await api.listGroups()).groups;
   } catch {
     // Non-fatal: DMs keep working; groups reappear on the next successful load.
+  }
+}
+
+async function refreshFriends(): Promise<void> {
+  try {
+    friendState = await api.listFriends();
+  } catch {
+    // Non-fatal: the last known list keeps rendering.
   }
 }
 
@@ -743,8 +754,16 @@ function startEventStream(): void {
 
           resetStallTimer();
 
-          if (decoder.decode(value, { stream: true }).includes("data:")) {
+          const chunk = decoder.decode(value, { stream: true });
+
+          if (chunk.includes("data:")) {
             void syncInbound();
+
+            // Friend-request pings ride the same stream; refresh and
+            // re-render so the request inbox appears without a reload.
+            if (chunk.includes("friends")) {
+              void refreshFriends().then(() => renderMain());
+            }
           }
         }
       } catch (error) {
@@ -1122,7 +1141,7 @@ let lastRenderedPeerUsername: string | null = null;
 function captureUiState() {
   const list = document.querySelector<HTMLDivElement>(".messages");
   const composer = document.querySelector<HTMLInputElement>('.composer input:not([type="file"])');
-  const search = document.querySelector<HTMLInputElement>('input[placeholder="Add contact: exact username"]');
+  const search = document.querySelector<HTMLInputElement>('input[placeholder="Add friend: exact username"]');
   const passwordInputs = [...document.querySelectorAll<HTMLInputElement>(".settings-panel input[type=\"password\"]")];
 
   return {
@@ -1150,11 +1169,16 @@ async function renderMain(): Promise<void> {
   }
 
   const uiState = captureUiState();
-  const storedContacts = (await store?.getValue<ApiUser[]>("contacts")) ?? [];
-  // Groups appear in the same list as DM contacts, as virtual peers; recency
-  // sorting then interleaves them naturally.
-  const knownContacts = [...myGroups.map(groupAsPeer), ...storedContacts];
-  const search = el("input", { placeholder: "Add contact: exact username" });
+  // The friends list IS the contact list — server truth, so accepting a
+  // request on any device updates every device. Groups interleave as virtual
+  // peers under recency sorting.
+  const friendPeers: ApiUser[] = friendState.friends.map((friend) => ({
+    id: friend.username,
+    username: friend.username,
+    displayName: friend.displayName,
+  }));
+  const knownContacts = [...myGroups.map(groupAsPeer), ...friendPeers];
+  const search = el("input", { placeholder: "Add friend: exact username" });
   const contactList = el("div", { class: "contact-list" });
 
   // Most recently active conversations first; never-used contacts keep their
@@ -1203,9 +1227,110 @@ async function renderMain(): Promise<void> {
     );
   };
 
+  // Search results are people, not conversations: an existing friend opens
+  // their chat, anyone else gets an "Add friend" action — messaging without
+  // an accepted request is refused by the server anyway.
+  const renderSearchResults = (results: ApiUser[]) => {
+    contactList.replaceChildren(
+      ...results.map((person) => {
+        const isFriend = friendState.friends.some((friend) => friend.username === person.username);
+        const isRequested = friendState.outgoing.some((entry) => entry.username === person.username);
+        const hasInvited = friendState.incoming.some((entry) => entry.username === person.username);
+        const row = el(
+          "div",
+          { class: "contact" },
+          el("span", { class: "contact-name" }, `${person.displayName} (@${person.username})`)
+        );
+
+        if (isFriend) {
+          row.addEventListener("click", () => {
+            search.value = "";
+            openConversation(person.username);
+          });
+        } else if (isRequested) {
+          row.append(el("span", { class: "meta" }, "requested"));
+        } else {
+          const addButton = el("button", { class: "ghost" }, hasInvited ? "Accept" : "Add friend");
+          addButton.addEventListener("click", () => {
+            addButton.disabled = true;
+            void (hasInvited ? api.acceptFriendRequest(person.username) : api.sendFriendRequest(person.username))
+              .then(async () => {
+                search.value = "";
+                await refreshFriends();
+                await renderMain();
+              })
+              .catch((error) => {
+                addButton.disabled = false;
+                console.error("Friend request failed:", error);
+              });
+          });
+          row.append(addButton);
+        }
+
+        return row;
+      }),
+      ...(results.length === 0 ? [el("div", { class: "meta empty-note" }, "No user with that exact name.")] : [])
+    );
+  };
+
   renderContacts(knownContacts);
   contacts = knownContacts;
   conversationContacts = knownContacts;
+
+  // Pending requests render as an inbox pinned above the conversations.
+  const requestsPanel = el("div", { class: "requests-panel" });
+
+  if (friendState.incoming.length > 0 || friendState.outgoing.length > 0) {
+    const rows: HTMLElement[] = [el("div", { class: "admin-title" }, "Friend requests")];
+
+    for (const entry of friendState.incoming) {
+      const acceptButton = el("button", {}, "Accept");
+      const declineButton = el("button", { class: "ghost" }, "Decline");
+      acceptButton.addEventListener("click", () => {
+        void api
+          .acceptFriendRequest(entry.username)
+          .then(() => refreshFriends())
+          .then(() => renderMain())
+          .catch((error) => console.error("Accept failed:", error));
+      });
+      declineButton.addEventListener("click", () => {
+        void api
+          .removeFriend(entry.username)
+          .then(() => refreshFriends())
+          .then(() => renderMain())
+          .catch((error) => console.error("Decline failed:", error));
+      });
+      rows.push(
+        el(
+          "div",
+          { class: "request-row" },
+          el("span", { class: "contact-name" }, `${entry.displayName} (@${entry.username})`),
+          el("span", { class: "request-actions" }, acceptButton, declineButton)
+        )
+      );
+    }
+
+    for (const entry of friendState.outgoing) {
+      const cancelButton = el("button", { class: "ghost" }, "Cancel");
+      cancelButton.addEventListener("click", () => {
+        void api
+          .removeFriend(entry.username)
+          .then(() => refreshFriends())
+          .then(() => renderMain())
+          .catch((error) => console.error("Cancel failed:", error));
+      });
+      rows.push(
+        el(
+          "div",
+          { class: "request-row" },
+          el("span", { class: "contact-name meta" }, `sent to @${entry.username}`),
+          cancelButton
+        )
+      );
+    }
+
+    requestsPanel.append(...rows);
+  }
 
   let searchDebounce: number | undefined;
   search.addEventListener("input", () => {
@@ -1221,7 +1346,7 @@ async function renderMain(): Promise<void> {
       try {
         const result = await api.searchUsers(query);
         contacts = result.users;
-        renderContacts(result.users);
+        renderSearchResults(result.users);
       } catch {
         // Keep the current list on transient search failures.
       }
@@ -1293,37 +1418,55 @@ async function renderMain(): Promise<void> {
 
   if (showGroupPanel) {
     const nameInput = el("input", { placeholder: "group name" });
-    const membersInput = el("input", { placeholder: "members: exact usernames, comma-separated" });
     const groupStatus = el("div", { class: "meta group-status" });
-    const createButton = el("button", {}, "Create group");
 
-    createButton.addEventListener("click", () => {
-      const members = membersInput.value
-        .split(",")
-        .map((name) => name.trim())
-        .filter(Boolean);
+    if (friendState.friends.length === 0) {
+      groupPanel.append(
+        el("div", { class: "admin-title" }, "New group"),
+        el("div", { class: "meta" }, "Groups are created from your friends list — add some friends first.")
+      );
+    } else {
+      // Members are picked from friends, not typed: the server would reject
+      // non-friends anyway, so the picker only offers what can succeed.
+      const memberBoxes = friendState.friends.map((friend) => {
+        const checkbox = el("input", { type: "checkbox", value: friend.username }) as HTMLInputElement;
+        return {
+          checkbox,
+          row: el("label", { class: "member-pick" }, checkbox, `${friend.displayName} (@${friend.username})`),
+        };
+      });
 
-      createButton.disabled = true;
-      void api
-        .createGroup(nameInput.value.trim(), members)
-        .then(async ({ group }) => {
-          showGroupPanel = false;
-          await refreshGroups();
-          openConversation(groupKeyFor(group.id));
-        })
-        .catch((error) => {
-          createButton.disabled = false;
-          groupStatus.textContent = error instanceof Error ? error.message : "Could not create the group.";
-        });
-    });
+      const createButton = el("button", {}, "Create group");
+      createButton.addEventListener("click", () => {
+        const members = memberBoxes.filter((entry) => entry.checkbox.checked).map((entry) => entry.checkbox.value);
 
-    groupPanel.append(
-      el("div", { class: "admin-title" }, "New group"),
-      nameInput,
-      membersInput,
-      createButton,
-      groupStatus
-    );
+        if (members.length === 0) {
+          groupStatus.textContent = "Pick at least one friend.";
+          return;
+        }
+
+        createButton.disabled = true;
+        void api
+          .createGroup(nameInput.value.trim(), members)
+          .then(async ({ group }) => {
+            showGroupPanel = false;
+            await refreshGroups();
+            openConversation(groupKeyFor(group.id));
+          })
+          .catch((error) => {
+            createButton.disabled = false;
+            groupStatus.textContent = error instanceof Error ? error.message : "Could not create the group.";
+          });
+      });
+
+      groupPanel.append(
+        el("div", { class: "admin-title" }, "New group"),
+        nameInput,
+        el("div", { class: "member-picker" }, ...memberBoxes.map((entry) => entry.row)),
+        createButton,
+        groupStatus
+      );
+    }
   }
 
   const settingsPanel = el("div", { class: "admin-panel settings-panel" });
@@ -1561,6 +1704,7 @@ async function renderMain(): Promise<void> {
     el("header", {}, ...headerChildren),
     ...(showGroupPanel ? [groupPanel] : []),
     ...(showSettings ? [settingsPanel] : []),
+    ...(requestsPanel.childElementCount > 0 ? [requestsPanel] : []),
     ...(isAdminUser && showAdminPanel ? [adminPanel] : []),
     contactList,
     el("div", { class: "statusline", id: "statusline" })
@@ -1894,7 +2038,7 @@ async function renderMain(): Promise<void> {
         return row;
       });
 
-      const addInput = el("input", { placeholder: "add member: exact username" });
+      const addInput = el("input", { placeholder: "add member: your friend, exact username" });
       const addStatus = el("div", { class: "meta" });
       const addButton = el("button", {}, "Add");
       addButton.addEventListener("click", () => {
@@ -2080,7 +2224,7 @@ async function renderMain(): Promise<void> {
 
   if (uiState.search?.value || uiState.search?.focused) {
     queueMicrotask(() => {
-      const search = document.querySelector<HTMLInputElement>('input[placeholder="Add contact: exact username"]');
+      const search = document.querySelector<HTMLInputElement>('input[placeholder="Add friend: exact username"]');
 
       if (search && uiState.search) {
         search.value = uiState.search.value;
@@ -2125,6 +2269,7 @@ async function bootstrapSession(): Promise<void> {
   await loadConversationMeta();
   await refreshMuteState();
   await refreshGroups();
+  await refreshFriends();
   void ensurePushSubscription();
 
   // Admin status is discovered, not stored: the only signal is whether the

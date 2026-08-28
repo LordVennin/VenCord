@@ -10,6 +10,14 @@ export type ApiGroup = {
 
 export type GroupRecipient = { username: string; devices: Array<{ id: string; hasBundle: boolean }> };
 
+export type FriendEntry = { username: string; displayName: string };
+
+export type FriendState = {
+  friends: FriendEntry[];
+  incoming: FriendEntry[];
+  outgoing: FriendEntry[];
+};
+
 export type MuteState = {
   conversations: Array<{ key: string; until: string }>;
   dndUntil: string | null;
@@ -220,6 +228,22 @@ export class ApiClient {
 
   listGroupRecipients(groupId: string): Promise<{ recipients: GroupRecipient[] }> {
     return this.request("GET", `/groups/${encodeURIComponent(groupId)}/recipients`);
+  }
+
+  listFriends(): Promise<FriendState> {
+    return this.request("GET", "/friends");
+  }
+
+  sendFriendRequest(username: string): Promise<FriendState & { outcome: "requested" | "accepted" }> {
+    return this.request("POST", "/friends/requests", { username });
+  }
+
+  acceptFriendRequest(username: string): Promise<FriendState> {
+    return this.request("POST", `/friends/requests/${encodeURIComponent(username)}/accept`);
+  }
+
+  removeFriend(username: string): Promise<FriendState> {
+    return this.request("DELETE", `/friends/${encodeURIComponent(username)}`);
   }
 
   listUserDevices(username: string): Promise<{ user: ApiUser; devices: ApiDevice[] }> {

@@ -174,6 +174,26 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members (user_id);
   `);
 
+  // Friendships: the consent layer for who may contact whom. One row per
+  // pair (lower user id first); pending = an open request from requested_by.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS friendships (
+      user_low_id TEXT NOT NULL,
+      user_high_id TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      accepted_at TEXT,
+      PRIMARY KEY (user_low_id, user_high_id),
+      FOREIGN KEY (user_low_id) REFERENCES users (id),
+      FOREIGN KEY (user_high_id) REFERENCES users (id)
+    );
+  `);
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_friendships_high ON friendships (user_high_id);
+  `);
+
   // Per-conversation mutes. conversation_key is the other party's username for
   // a DM (and will be the group id once groups exist).
   db.exec(`

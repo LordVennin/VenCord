@@ -31,6 +31,7 @@ import { BlobQuotaError, BlobRepository, MAX_BLOB_BYTES } from "./models/blobs.t
 import { PushService, PushValidationError, validatePushSubscription } from "./push.ts";
 import { MuteRepository, MuteValidationError, parseMuteUntil, validateConversationKey } from "./models/mutes.ts";
 import { GroupRepository, GroupValidationError, MAX_GROUP_MEMBERS, validateGroupName } from "./models/groups.ts";
+import { FriendRepository, FriendValidationError } from "./models/friends.ts";
 import { resolveDatabasePath } from "./db.ts";
 import { dirname } from "node:path";
 
@@ -47,6 +48,7 @@ const blobs = new BlobRepository(db, process.env.BLOB_DIR ?? join(dirname(resolv
 const push = new PushService(db);
 const mutes = new MuteRepository(db);
 const groups = new GroupRepository(db);
+const friends = new FriendRepository(db);
 
 blobs.sweepExpired();
 setInterval(() => blobs.sweepExpired(), 60 * 60 * 1000).unref();
@@ -213,6 +215,7 @@ const LOGIN_FAILURE_WINDOW_MS = 15 * 60 * 1000;
 const REGISTER_LIMIT_PER_HOUR = envLimit("RATE_LIMIT_REGISTRATIONS_PER_HOUR", 30);
 const MESSAGES_LIMIT_PER_MINUTE = envLimit("RATE_LIMIT_MESSAGES_PER_MINUTE", 120);
 const BLOBS_LIMIT_PER_MINUTE = envLimit("RATE_LIMIT_BLOBS_PER_MINUTE", 30);
+const FRIEND_REQUESTS_PER_HOUR = envLimit("RATE_LIMIT_FRIEND_REQUESTS_PER_HOUR", 20);
 
 const rateBuckets = new Map<string, number[]>();
 
@@ -609,6 +612,12 @@ route("GET", "/users/:username/devices", ({ req, res, params }) => {
     throw new HttpError(404, "USER_NOT_FOUND", "User not found.");
   }
 
+  // Consent gate: device listings (the DM fan-out surface) exist only
+  // between friends or co-members of a group.
+  if (!friends.canContact(session.userId, user.id)) {
+    throw new HttpError(403, "NOT_FRIENDS", "You can only message friends. Send them a friend request first.");
+  }
+
   const activeDevices = devices.listActiveByUserId(user.id).map((device) => ({
     ...serializeDevice(device),
     hasBundle: prekeys.hasBundle(device.id),
@@ -661,6 +670,92 @@ route("GET", "/devices/mine", ({ req, res }) => {
 });
 
 // ---------------------------------------------------------------------------
+// Friends — the consent layer. The server refuses key bundles and mail
+// between users who are neither friends nor co-members of a group, so an
+// unaccepted stranger cannot start a conversation at all.
+// ---------------------------------------------------------------------------
+
+route("GET", "/friends", ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  sendJson(res, 200, friends.listFor(session.userId));
+});
+
+route("POST", "/friends/requests", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  takeRateLimit(`friendreq:${session.userId}`, FRIEND_REQUESTS_PER_HOUR, 60 * 60 * 1000);
+  const body = asRecord(await readJsonBody(req));
+  const username = typeof body.username === "string" ? normalizeUsername(body.username) : "";
+  const target = username ? users.getByUsername(username) : undefined;
+
+  if (!target) {
+    throw new HttpError(404, "USER_NOT_FOUND", "User not found.");
+  }
+
+  const outcome = friends.request(session.userId, target.id);
+  // The other side learns immediately: a ping to their connected devices
+  // makes their client refresh its friend state.
+  for (const device of devices.listActiveByUserId(target.id)) {
+    eventBus.notify(device.id, "friends");
+  }
+
+  sendJson(res, 200, { outcome, ...friends.listFor(session.userId) });
+});
+
+route("POST", "/friends/requests/:username/accept", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const other = users.getByUsername(normalizeUsername(decodeURIComponent(params.username)));
+
+  if (!other) {
+    throw new HttpError(404, "USER_NOT_FOUND", "User not found.");
+  }
+
+  friends.accept(session.userId, other.id);
+
+  for (const device of devices.listActiveByUserId(other.id)) {
+    eventBus.notify(device.id, "friends");
+  }
+
+  sendJson(res, 200, friends.listFor(session.userId));
+});
+
+// Decline an incoming request, cancel an outgoing one, or unfriend — all the
+// same operation: the relationship row is deleted.
+route("DELETE", "/friends/:username", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const other = users.getByUsername(normalizeUsername(decodeURIComponent(params.username)));
+
+  if (!other || !friends.remove(session.userId, other.id)) {
+    throw new HttpError(404, "NOT_FOUND", "No relationship with that user.");
+  }
+
+  for (const device of devices.listActiveByUserId(other.id)) {
+    eventBus.notify(device.id, "friends");
+  }
+
+  sendJson(res, 200, friends.listFor(session.userId));
+});
+
+// ---------------------------------------------------------------------------
 // Groups (membership metadata only; message content stays in the encrypted
 // per-device mailboxes)
 // ---------------------------------------------------------------------------
@@ -694,6 +789,12 @@ route("POST", "/groups", async ({ req, res }) => {
 
     if (!user) {
       throw new HttpError(404, "USER_NOT_FOUND", `No user named '${typeof raw === "string" ? raw : ""}'.`);
+    }
+
+    // Groups start from your own friends; strangers can only arrive later
+    // via a member who is friends with them (the adder vouches).
+    if (!friends.areFriends(session.userId, user.id)) {
+      throw new HttpError(403, "NOT_FRIENDS", `You can only add friends to a group ('${user.username}' is not on your friends list).`);
     }
 
     memberIds.push(user.id);
@@ -738,6 +839,13 @@ route("POST", "/groups/:groupId/members", async ({ req, res, params }) => {
 
   if (groups.memberCount(groupId) >= MAX_GROUP_MEMBERS) {
     throw new HttpError(400, "GROUP_TOO_LARGE", `Groups are limited to ${MAX_GROUP_MEMBERS} members.`);
+  }
+
+  // Whoever adds vouches: the newcomer must be on the ADDER's friends list.
+  // Other members need no relationship with them — that is the point of the
+  // vouch model.
+  if (!friends.areFriends(session.userId, user.id)) {
+    throw new HttpError(403, "NOT_FRIENDS", `You can only add your own friends to a group ('${user.username}' is not on your friends list).`);
   }
 
   groups.addMember(groupId, user.id);
@@ -990,6 +1098,12 @@ route("GET", "/users/:username/devices/:deviceId/prekey-bundle", ({ req, res, pa
     throw new HttpError(404, "USER_NOT_FOUND", "User not found.");
   }
 
+  // Consent gate: no key material for strangers — without a bundle, a
+  // session (and therefore a message) cannot even be constructed.
+  if (!friends.canContact(session.userId, user.id)) {
+    throw new HttpError(403, "NOT_FRIENDS", "You can only message friends. Send them a friend request first.");
+  }
+
   const device = devices.findActiveByIdAndUserId(params.deviceId, user.id);
 
   if (!device) {
@@ -1050,6 +1164,10 @@ route("POST", "/messages", async ({ req, res }) => {
 
     if (groupMemberIds && !groupMemberIds.has(recipientDevice.userId)) {
       throw new HttpError(403, "NOT_A_MEMBER", "Every recipient of a group send must be a member of the group.");
+    }
+
+    if (!groupMemberIds && !friends.canContact(session.userId, recipientDevice.userId)) {
+      throw new HttpError(403, "NOT_FRIENDS", "You can only message friends. Send them a friend request first.");
     }
 
     recipientUserIds.set(message.recipientDeviceId, recipientDevice.userId);
@@ -1231,6 +1349,7 @@ function toHttpError(error: unknown): HttpError {
     error instanceof PushValidationError ||
     error instanceof MuteValidationError ||
     error instanceof GroupValidationError ||
+    error instanceof FriendValidationError ||
     error instanceof MailboxValidationError
   ) {
     return new HttpError(400, "VALIDATION_ERROR", error.message);

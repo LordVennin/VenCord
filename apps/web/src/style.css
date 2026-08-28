@@ -243,6 +243,59 @@ input:focus {
   background: rgba(242, 63, 67, 0.12);
 }
 
+.requests-panel {
+  padding: 8px 12px;
+  border-bottom: 1px solid #1a1b1e;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.request-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.request-actions {
+  display: flex;
+  gap: 4px;
+  flex: none;
+}
+
+.request-actions button,
+.request-row > button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.member-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.member-pick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.member-pick input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+
+.empty-note {
+  padding: 8px 10px;
+}
+
 .dnd-buttons {
   display: flex;
   flex-wrap: wrap;

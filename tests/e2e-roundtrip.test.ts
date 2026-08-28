@@ -112,6 +112,13 @@ async function createActor(username: string): Promise<Actor> {
   return { username, deviceId, token: tokenRef.token, signal, store, api };
 }
 
+// Messaging now requires consent: request from one side, accept from the
+// other. Every test that exchanges messages establishes this first.
+async function befriend(a: Actor, b: Actor): Promise<void> {
+  await a.api.request("POST", "/friends/requests", { username: b.username });
+  await b.api.request("POST", `/friends/requests/${a.username}/accept`);
+}
+
 async function deliver(from: Actor, to: Actor, text: string): Promise<void> {
   const encrypted = await from.signal.encryptTo(to.username, to.deviceId, text);
   await from.api.request("POST", "/messages", { senderDeviceId: from.deviceId, messages: [encrypted] });
@@ -160,6 +167,7 @@ after(() => {
 test("two clients exchange encrypted messages in both directions", async () => {
   const alice = await createActor("alice");
   const bob = await createActor("bob");
+  await befriend(alice, bob);
 
   // Alice → Bob bootstraps the session via a claimed prekey bundle.
   await deliver(alice, bob, "hello bob");
@@ -187,6 +195,7 @@ test("two clients exchange encrypted messages in both directions", async () => {
 test("one-time prekeys are consumed and never handed out twice", async () => {
   const carol = await createActor("carol");
   const dave = await createActor("dave");
+  await befriend(carol, dave);
 
   const first = await carol.api.signalAdapter.claimPrekeyBundle(dave.username, dave.deviceId);
   const second = await carol.api.signalAdapter.claimPrekeyBundle(dave.username, dave.deviceId);
@@ -200,6 +209,7 @@ test("one-time prekeys are consumed and never handed out twice", async () => {
 test("SSE stream pings the recipient when mail arrives", async () => {
   const grace = await createActor("grace");
   const henry = await createActor("henry");
+  await befriend(grace, henry);
 
   const abort = new AbortController();
 
@@ -255,6 +265,7 @@ test("SSE stream pings the recipient when mail arrives", async () => {
 test("long-poll holds until mail arrives, then answers immediately", async () => {
   const mia = await createActor("mia");
   const noah = await createActor("noah");
+  await befriend(mia, noah);
 
   // Quiet mailbox + short wait → empty response after roughly the wait time.
   const quietStart = Date.now();
@@ -284,6 +295,7 @@ test("long-poll holds until mail arrives, then answers immediately", async () =>
 test("attachments roundtrip encrypted, verify integrity, and enforce the size cap", async () => {
   const olivia = await createActor("olivia");
   const pete = await createActor("pete");
+  await befriend(olivia, pete);
 
   // A recognizable binary payload (not valid UTF-8, exercises raw bytes).
   const original = new Uint8Array(256 * 1024);
@@ -341,6 +353,7 @@ test("attachments roundtrip encrypted, verify integrity, and enforce the size ca
 test("safety numbers match on both sides after a session is established", async () => {
   const ivy = await createActor("ivy");
   const jack = await createActor("jack");
+  await befriend(ivy, jack);
 
   await deliver(ivy, jack, "hi jack");
   await receiveAll(jack, 0);
@@ -358,6 +371,7 @@ test("safety numbers match on both sides after a session is established", async 
 test("an identity change is rejected until explicitly accepted, then messages flow again", async () => {
   const kate = await createActor("kate");
   const leo = await createActor("leo");
+  await befriend(kate, leo);
 
   await deliver(leo, kate, "original identity");
   await receiveAll(kate, 0);
@@ -394,6 +408,7 @@ test("an identity change is rejected until explicitly accepted, then messages fl
 test("a desynced ratchet self-heals via automatic session reset", async () => {
   const uma = await createActor("uma");
   const vik = await createActor("vik");
+  await befriend(uma, vik);
 
   await deliver(vik, uma, "first");
   const umaInbox1 = await receiveAll(uma, 0);
@@ -555,6 +570,7 @@ test("admins can reset a forgotten password to a temporary one", async () => {
 test("signed prekey rotation republishes without breaking existing sessions", async () => {
   const rob = await createActor("rob");
   const sue = await createActor("sue");
+  await befriend(rob, sue);
 
   await deliver(rob, sue, "before rotation");
   const sueInbox = await receiveAll(sue, 0);
@@ -580,6 +596,7 @@ test("signed prekey rotation republishes without breaking existing sessions", as
 
   // And a brand-new peer bootstraps cleanly from the rotated bundle.
   const ted = await createActor("ted");
+  await befriend(ted, sue);
   await deliver(ted, sue, "fresh session post-rotation");
   const sueInbox3 = await receiveAll(sue, sueInbox2.maxSeq);
   assert.deepEqual(sueInbox3.texts, ["fresh session post-rotation"]);
@@ -729,11 +746,103 @@ test("re-registering with the same installation reuses the device", async () => 
   assert.equal((listing.devices as unknown[]).length, 2, "no duplicate devices per installation");
 });
 
+test("the friend gate: no keys, no mail, no device listings for strangers", async () => {
+  const rita = await createActor("rita");
+  const stan = await createActor("stan");
+
+  // Strangers: every contact surface is refused.
+  await assert.rejects(() => rita.api.request("GET", "/users/stan/devices"), /NOT_FRIENDS/);
+  await assert.rejects(
+    () => rita.api.signalAdapter.claimPrekeyBundle("stan", stan.deviceId),
+    /NOT_FRIENDS/
+  );
+
+  // Request/accept lifecycle, and accept is recipient-only.
+  const requested = await rita.api.request("POST", "/friends/requests", { username: "stan" });
+  assert.equal(requested.outcome, "requested");
+  await assert.rejects(
+    () => rita.api.request("POST", "/friends/requests/stan/accept"),
+    /No incoming request/
+  );
+
+  const stanState = await stan.api.request("GET", "/friends");
+  assert.deepEqual(
+    (stanState.incoming as Array<{ username: string }>).map((entry) => entry.username),
+    ["rita"]
+  );
+
+  // Still gated while the request is pending.
+  await assert.rejects(() => rita.api.request("GET", "/users/stan/devices"), /NOT_FRIENDS/);
+
+  await stan.api.request("POST", "/friends/requests/rita/accept");
+  await deliver(rita, stan, "we are friends now");
+  const stanInbox = await receiveAll(stan, 0);
+  assert.deepEqual(stanInbox.texts, ["we are friends now"]);
+
+  // Unfriending cuts messaging off again, immediately.
+  await stan.api.request("DELETE", "/friends/rita");
+  await assert.rejects(() => deliver(rita, stan, "too late"), /NOT_FRIENDS/);
+
+  // Mutual requests auto-accept: both asked, nobody should click twice.
+  const tess = await createActor("tess");
+  const ulla = await createActor("ulla");
+  await tess.api.request("POST", "/friends/requests", { username: "ulla" });
+  const mutual = await ulla.api.request("POST", "/friends/requests", { username: "tess" });
+  assert.equal(mutual.outcome, "accepted");
+  await deliver(tess, ulla, "mutual intent");
+  assert.deepEqual((await receiveAll(ulla, 0)).texts, ["mutual intent"]);
+});
+
+test("group co-members can exchange crypto without being friends", async () => {
+  const vera = await createActor("vera");
+  const wade = await createActor("wade");
+  const xena = await createActor("xena");
+  await befriend(vera, wade);
+  await befriend(vera, xena);
+
+  // wade and xena are strangers to each other, but share vera's group.
+  const created = await vera.api.request("POST", "/groups", { name: "vouch test", members: ["wade", "xena"] });
+  const groupId = created.group.id as string;
+
+  // The wire allows the crypto handshake between co-members (the group's
+  // encryption cannot bootstrap without it)…
+  const claim = await wade.api.signalAdapter.claimPrekeyBundle("xena", xena.deviceId);
+  assert.ok(claim.bundle, "co-members must be able to claim each other's bundles");
+
+  // …and a group message from wade reaches xena.
+  const payload = JSON.stringify({ v: 1, kind: "text", text: "vouched", group: { id: groupId, name: "vouch test" } });
+  const forXena = await wade.signal.encryptTo("xena", xena.deviceId, payload);
+  await wade.api.request("POST", "/messages", { senderDeviceId: wade.deviceId, groupId, messages: [forXena] });
+
+  // Group membership rules under the friend gate: wade cannot add his own
+  // friend-of-nobody, but CAN add someone from his own friends list even
+  // though vera has never heard of them.
+  const yuri = await createActor("yuri");
+  await assert.rejects(
+    () => wade.api.request("POST", `/groups/${groupId}/members`, { username: "yuri" }),
+    /NOT_FRIENDS/
+  );
+  await befriend(wade, yuri);
+  const grown = await wade.api.request("POST", `/groups/${groupId}/members`, { username: "yuri" });
+  assert.ok((grown.group.members as string[]).includes("yuri"), "the adder's friend joins on the adder's vouch");
+
+  // Creating a group with a non-friend is refused outright.
+  await assert.rejects(
+    () => wade.api.request("POST", "/groups", { name: "no vouch", members: ["xena"] }),
+    /NOT_FRIENDS/
+  );
+});
+
 test("group chats: membership, encrypted fan-out, and access control", async () => {
   const gwen = await createActor("gwen");
   const hank = await createActor("hank");
   const iris = await createActor("iris");
   const jonty = await createActor("jonty"); // never a member
+  await befriend(gwen, hank);
+  await befriend(gwen, iris);
+  // gwen and jonty are friends — so the prekey claim below succeeds — but
+  // jonty is NOT a group member; the group gate must reject him on its own.
+  await befriend(gwen, jonty);
 
   // --- Create; every member sees the same roster.
   const created = await gwen.api.request("POST", "/groups", { name: "game night", members: ["hank", "iris"] });
@@ -827,6 +936,7 @@ test("group chats: membership, encrypted fan-out, and access control", async () 
 test("group mutes suppress by group id, separate from the sender's DM", async () => {
   const karla = await createActor("karla");
   const leon = await createActor("leon");
+  await befriend(karla, leon);
 
   const created = await karla.api.request("POST", "/groups", { name: "book club", members: ["leon"] });
   const groupId = created.group.id as string;
@@ -998,6 +1108,8 @@ test("a configured server pushes only to devices with no live connection", async
 
     const sender = await signUp("pusher");
     const receiver = await signUp("pushee");
+    await call(sender.token, "POST", "/friends/requests", { username: "pushee" });
+    await call(receiver.token, "POST", "/friends/requests/pusher/accept");
 
     // The recipient device must have a published bundle to be a legal target.
     const store = new SignalProtocolStore(new MapBackend());
@@ -1153,6 +1265,7 @@ test("stale device accumulation is capped per user", async () => {
 test("a session bootstrapped without a one-time prekey still works", async () => {
   const erin = await createActor("erin");
   const frank = await createActor("frank");
+  await befriend(erin, frank);
 
   // Drain frank's one-time prekey pool.
   let remaining = Number.POSITIVE_INFINITY;

@@ -55,6 +55,7 @@ Environment (all optional in dev):
 | `RATE_LIMIT_REGISTRATIONS_PER_HOUR` | 30       | Registrations per IP per hour |
 | `RATE_LIMIT_MESSAGES_PER_MINUTE` | 120         | Message sends per user per minute |
 | `RATE_LIMIT_BLOBS_PER_MINUTE` | 30             | Attachment uploads per user per minute |
+| `RATE_LIMIT_FRIEND_REQUESTS_PER_HOUR` | 20     | Friend requests per user per hour |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | *(none)* | Web Push keypair; push is disabled unless both are set |
 | `VAPID_SUBJECT` | `mailto:admin@example.com`   | Contact URI sent to push services |
 
@@ -118,19 +119,48 @@ Remaining limits:
   tab, iOS shows nothing.
 - Push delivery is best-effort and subject to OS battery optimization.
 
+## Friends — the consent layer
+
+Messaging requires mutual consent: you search someone's **exact** username, send
+a friend request, and nothing can happen until they accept. This is enforced on
+the server, not hidden in the UI — for anyone who is neither your friend nor a
+co-member of one of your groups, the server refuses to hand out your key
+bundles, list your devices, or accept mail addressed to you. A stranger cannot
+even construct a message to you, which is spam *prevention* rather than
+filtering: nothing lands on your device, nothing pushes, nothing costs battery.
+
+Requests appear in an inbox above the conversation list (accept / decline);
+requests you sent show there too (cancel). If two people request each other,
+the second request auto-accepts. Unfriending (DELETE /friends/:username) cuts
+messaging off again immediately. Friend requests are rate-limited
+(`RATE_LIMIT_FRIEND_REQUESTS_PER_HOUR`, default 20).
+
+One deliberate wire-level exception: **co-members of a group** can exchange
+prekey claims and session-heal pings even when not friends — the group's
+encryption cannot bootstrap between them otherwise. The UI still only offers DM
+conversations with friends.
+
+> Deploying this on an existing server logs nobody out and deletes nothing, but
+> existing conversation pairs must re-add each other (send + accept one request)
+> before they can message again — the server has no record of who historically
+> talked to whom, by design.
+
 ## Group chats
 
-**👥 New group** in the sidebar creates a group from exact usernames (up to 16
-members). Group messages are **exactly as end-to-end encrypted as DMs**: the
+**👥 New group** in the sidebar creates a group by picking members from your
+friends list (up to 16 members). Group messages are **exactly as end-to-end encrypted as DMs**: the
 sender's client encrypts a separate copy for every member device through the
 same pairwise Signal ratchets — the server never gains a decryption path. The
 group id a recipient trusts travels *inside* the ratchet, so grouping is
 authenticated by the sender; the server only stores the group's name and
 member list (metadata the fan-out pattern would reveal to it anyway).
 
-The **Members** button in a group header shows the roster, adds members by
-exact username, and offers Leave. Anyone can leave; only the creator can
-remove others. New members see messages sent *after* they joined — history
+The **Members** button in a group header shows the roster, adds members, and
+offers Leave. Anyone can leave; only the creator can remove others. Membership
+follows a **vouch model**: creating a group draws from *your* friends, but any
+member can add *their own* friends later — the adder vouches for the newcomer,
+who needs no relationship with anyone else in the group (and gains no DM access
+to them either). New members see messages sent *after* they joined — history
 lives on members' devices, so there is nothing server-side to hand them.
 Muting a group works like muting a DM (server-side, push never sent), and
 group notifications are titled by the group with the sender in the body.
