@@ -35,6 +35,13 @@ const STREAM_RECONNECT_MAX_MS = 30_000;
 // headers never arrive) means the connection is dead — abort and redial.
 const STREAM_STALL_TIMEOUT_MS = 45_000;
 const INSTALLATION_ID_KEY = "vencord.installation.id";
+// Message previews in notifications are opt-in, per device: a lock screen or
+// a shared desktop shouldn't show conversation content by default.
+const NOTIFICATION_PREVIEWS_KEY = "vencord.notifications.previews";
+
+function notificationPreviewsEnabled(): boolean {
+  return localStorage.getItem(NOTIFICATION_PREVIEWS_KEY) === "on";
+}
 // Mirrors MAX_ACTIVE_DEVICES_PER_USER on the server; display only.
 const MAX_DEVICES = 5;
 
@@ -428,7 +435,13 @@ async function refreshMuteState(): Promise<void> {
 
 // Notify unless the user is actively looking at this very conversation.
 // Plaintext previews never leave the device — the notification renders locally.
-async function maybeNotify(conversationKey: string, title: string, text: string, count = 1): Promise<void> {
+async function maybeNotify(
+  conversationKey: string,
+  title: string,
+  text: string,
+  sender: string,
+  count = 1
+): Promise<void> {
   if (
     !notificationsAvailable() ||
     Notification.permission !== "granted" ||
@@ -441,7 +454,18 @@ async function maybeNotify(conversationKey: string, title: string, text: string,
   // A backlog draining at once (a device that was offline, or a fresh login)
   // would otherwise fire one notification per message. Collapsing to a count
   // keeps the signal — you still learn who messaged you — without the flood.
-  const body = count > 1 ? `${count} new messages` : text.length > 120 ? `${text.slice(0, 120)}…` : text;
+  //
+  // Content previews are opt-in (⚙ Settings): by default the notification
+  // only says who sent something, matching what pushes already do.
+  const isGroup = isGroupKey(conversationKey);
+  const contentFree = count > 1 ? `${count} new messages` : isGroup ? `${sender} sent a message` : "sent you a message";
+  const body = !notificationPreviewsEnabled()
+    ? contentFree
+    : count > 1
+      ? `${count} new messages`
+      : text.length > 120
+        ? `${text.slice(0, 120)}…`
+        : text;
 
   const options: NotificationOptions = {
     body,
@@ -520,7 +544,7 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
     // Notifications are raised once per sender after the batch is processed,
     // so draining a backlog produces one notification per person, not per
     // message.
-    const notifyBatch: Array<{ key: string; title: string; text: string }> = [];
+    const notifyBatch: Array<{ key: string; title: string; text: string; sender: string }> = [];
     let sawUnknownGroup = false;
 
     for (const message of messages) {
@@ -561,6 +585,7 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
             key: conversationKey,
             title,
             text: groupTag ? `${message.senderUsername}: ${text}` : text,
+            sender: message.senderUsername,
           });
         }
       } catch (error) {
@@ -605,7 +630,7 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
     for (const key of new Set(notifyBatch.map((entry) => entry.key))) {
       const forConversation = notifyBatch.filter((entry) => entry.key === key);
       const last = forConversation[forConversation.length - 1];
-      void maybeNotify(key, last.title, last.text, forConversation.length);
+      void maybeNotify(key, last.title, last.text, last.sender, forConversation.length);
     }
 
     if (maxSeq > afterSeq) {
@@ -1623,7 +1648,24 @@ async function renderMain(): Promise<void> {
       dndButtons.append(untilOff);
     }
 
+    const previewToggle = el("input", { type: "checkbox" }) as HTMLInputElement;
+    previewToggle.checked = notificationPreviewsEnabled();
+    previewToggle.addEventListener("change", () => {
+      if (previewToggle.checked) {
+        localStorage.setItem(NOTIFICATION_PREVIEWS_KEY, "on");
+      } else {
+        localStorage.removeItem(NOTIFICATION_PREVIEWS_KEY);
+      }
+    });
+
     settingsPanel.append(
+      el("div", { class: "admin-title" }, "Notifications"),
+      el(
+        "label",
+        { class: "member-pick" },
+        previewToggle,
+        "Show message previews in notifications (this device)"
+      ),
       el("div", { class: "admin-title" }, "Do not disturb"),
       dndStatus,
       dndButtons,

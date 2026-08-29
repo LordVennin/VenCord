@@ -112,6 +112,12 @@ Notifications coalesce per sender. A backlog draining at once — a device that
 was offline, or a fresh login — raises one notification per person ("ginny — 3
 new messages") rather than one per message.
 
+Notifications are **content-free by default**: they say who sent something,
+never what it says — matching pushes, which physically cannot contain content
+(the service worker can't decrypt). Message previews are an opt-in, per-device
+toggle under ⚙ Settings, so a lock screen or shared desktop shows nothing
+unless that device's owner chose otherwise.
+
 Remaining limits:
 
 - **iOS only allows notifications for installed PWAs** (16.4+): Share → Add to
