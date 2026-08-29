@@ -112,7 +112,7 @@ export class FriendRepository {
   listFor(userId: string): FriendState {
     const rows = this.db
       .prepare(
-        `SELECT f.status, f.requested_by, u.username, u.display_name
+        `SELECT f.status, f.requested_by, u.username, u.display_name, u.status_text
          FROM friendships f
          JOIN users u ON u.id = CASE WHEN f.user_low_id = ? THEN f.user_high_id ELSE f.user_low_id END
          WHERE f.user_low_id = ? OR f.user_high_id = ?
@@ -123,12 +123,13 @@ export class FriendRepository {
       requested_by: string;
       username: string;
       display_name: string;
+      status_text: string | null;
     }>;
 
     const state: FriendState = { friends: [], incoming: [], outgoing: [] };
 
     for (const row of rows) {
-      const entry = { username: row.username, displayName: row.display_name };
+      const entry = { username: row.username, displayName: row.display_name, statusText: row.status_text };
 
       if (row.status === "accepted") {
         state.friends.push(entry);
@@ -140,6 +141,19 @@ export class FriendRepository {
     }
 
     return state;
+  }
+
+  // Accepted friends only, as user ids — the audience for profile-change pings.
+  friendUserIds(userId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT CASE WHEN user_low_id = ? THEN user_high_id ELSE user_low_id END AS other
+         FROM friendships
+         WHERE (user_low_id = ? OR user_high_id = ?) AND status = 'accepted'`
+      )
+      .all(userId, userId, userId) as Array<{ other: string }>;
+
+    return rows.map((row) => row.other);
   }
 
   // The single wire-level contact rule: friends, or members of at least one

@@ -78,6 +78,9 @@ let swRegistration: ServiceWorkerRegistration | null = null;
 let muteState: MuteState = { conversations: [], dndUntil: null };
 let myGroups: ApiGroup[] = [];
 let showGroupPanel = false;
+// One-shot notice for the settings Profile section: set before a renderMain
+// so the confirmation survives the rebuild that displays it.
+let profileNotice = "";
 let showGroupMembers = false;
 // Server-truth friend state: the friends list IS the DM contact list, and
 // pending requests render as an inbox above it.
@@ -172,6 +175,96 @@ async function refreshFriends(): Promise<void> {
   } catch {
     // Non-fatal: the last known list keeps rendering.
   }
+}
+
+// ---------------------------------------------------------------------------
+// Avatars. Fetched as blobs (the endpoint needs the bearer token, so plain
+// <img src> can't be used) and cached as object URLs for the session; the
+// fallback is a colored initial derived from the username, which renders
+// instantly and needs no request.
+// ---------------------------------------------------------------------------
+
+const avatarFetches = new Map<string, Promise<string | null>>();
+
+function avatarUrlFor(username: string): Promise<string | null> {
+  let pending = avatarFetches.get(username);
+
+  if (!pending) {
+    pending = api
+      .fetchAvatar(username)
+      .then((blob) => (blob ? URL.createObjectURL(blob) : null))
+      .catch(() => null);
+    avatarFetches.set(username, pending);
+  }
+
+  return pending;
+}
+
+function invalidateAvatar(username: string): void {
+  const pending = avatarFetches.get(username);
+  avatarFetches.delete(username);
+  void pending?.then((url) => {
+    if (url) {
+      URL.revokeObjectURL(url);
+    }
+  });
+}
+
+function avatarHue(username: string): number {
+  let hash = 0;
+
+  for (let index = 0; index < username.length; index += 1) {
+    hash = (hash * 31 + username.charCodeAt(index)) % 100000;
+  }
+
+  return hash % 360;
+}
+
+function avatarEl(username: string, displayName: string, size: number, isGroup = false): HTMLElement {
+  const wrap = el("span", {
+    class: "avatar",
+    style: `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.45)}px;` +
+      `background:hsl(${avatarHue(username)} 45% 38%)`,
+  });
+  wrap.textContent = isGroup ? "👥" : (displayName.trim()[0] ?? "?").toUpperCase();
+
+  if (!isGroup) {
+    void avatarUrlFor(username).then((url) => {
+      if (url && wrap.isConnected !== false) {
+        const img = el("img", { src: url, alt: "" });
+        wrap.replaceChildren(img);
+      }
+    });
+  }
+
+  return wrap;
+}
+
+// Downscales a picked image to a small square before upload: a phone photo
+// becomes a few KB of WebP instead of a multi-MB original.
+async function resizeAvatar(file: File): Promise<Blob> {
+  const bitmap = await createImageBitmap(file);
+  const side = 192;
+  const canvas = document.createElement("canvas");
+  canvas.width = side;
+  canvas.height = side;
+  const context = canvas.getContext("2d")!;
+  // Cover-crop the center square.
+  const source = Math.min(bitmap.width, bitmap.height);
+  const sx = (bitmap.width - source) / 2;
+  const sy = (bitmap.height - source) / 2;
+  context.drawImage(bitmap, sx, sy, source, source, 0, 0, side, side);
+  bitmap.close();
+
+  const blob = await new Promise<Blob | null>((resolvePromise) =>
+    canvas.toBlob(resolvePromise, "image/webp", 0.85)
+  );
+
+  if (!blob) {
+    throw new Error("Could not process that image.");
+  }
+
+  return blob;
 }
 
 function getInstallationId(): string {
@@ -789,6 +882,15 @@ function startEventStream(): void {
             if (chunk.includes("friends")) {
               void refreshFriends().then(() => renderMain());
             }
+
+            // A friend changed their status or avatar: drop the cached
+            // avatar and refetch, so their new look lands without a reload.
+            const profilePing = /"profile:([a-z0-9_]+)"/.exec(chunk);
+
+            if (profilePing) {
+              invalidateAvatar(profilePing[1]);
+              void refreshFriends().then(() => renderMain());
+            }
           }
         }
       } catch (error) {
@@ -1225,13 +1327,21 @@ async function renderMain(): Promise<void> {
       ...byRecency(list).map((contact) => {
         const unread = conversationMeta[contact.username]?.unread ?? 0;
         const contactMuted = isConversationMuted(contact.username);
+        const isGroup = isGroupKey(contact.username);
+        const status = friendState.friends.find((friend) => friend.username === contact.username)?.statusText;
         const item = el(
           "div",
           { class: `contact${activePeer?.username === contact.username ? " active" : ""}${unread > 0 ? " unread" : ""}` },
+          avatarEl(contact.username, contact.displayName, 26, isGroup),
           el(
             "span",
-            { class: "contact-name" },
-            isGroupKey(contact.username) ? `👥 ${contact.displayName}` : `${contact.displayName} (@${contact.username})`
+            { class: "contact-text" },
+            el(
+              "span",
+              { class: "contact-name" },
+              isGroup ? contact.displayName : `${contact.displayName} (@${contact.username})`
+            ),
+            ...(status ? [el("span", { class: "contact-status" }, status)] : [])
           ),
           ...(contactMuted ? [el("span", { class: "muted-mark", title: "Muted" }, "🔕")] : []),
           // A muted conversation still counts unread — muting silences the
@@ -1264,6 +1374,7 @@ async function renderMain(): Promise<void> {
         const row = el(
           "div",
           { class: "contact" },
+          avatarEl(person.username, person.displayName, 26),
           el("span", { class: "contact-name" }, `${person.displayName} (@${person.username})`)
         );
 
@@ -1329,6 +1440,7 @@ async function renderMain(): Promise<void> {
         el(
           "div",
           { class: "request-row" },
+          avatarEl(entry.username, entry.displayName, 22),
           el("span", { class: "contact-name" }, `${entry.displayName} (@${entry.username})`),
           el("span", { class: "request-actions" }, acceptButton, declineButton)
         )
@@ -1658,7 +1770,83 @@ async function renderMain(): Promise<void> {
       }
     });
 
+    // --- Profile ------------------------------------------------------------
+    const me = api.currentUser;
+    const profileStatus = el("div", { class: "meta profile-status" }, profileNotice);
+    profileNotice = "";
+    const statusInput = el("input", { placeholder: "status (what you're up to)", maxlength: "100" });
+    void store?.getValue<string>("myStatusText").then((cached) => {
+      if (cached && !statusInput.value) {
+        statusInput.value = cached;
+      }
+    });
+
+    const commitStatus = () => {
+      const next = statusInput.value.trim();
+      void api
+        .setStatus(next)
+        .then(async () => {
+          await store?.setValue("myStatusText", next);
+          profileStatus.textContent = next ? "Status updated." : "Status cleared.";
+        })
+        .catch((error) => {
+          profileStatus.textContent = error instanceof Error ? error.message : "Could not update status.";
+        });
+    };
+    statusInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        statusInput.blur();
+      }
+    });
+    statusInput.addEventListener("blur", commitStatus);
+
+    const avatarPreview = me ? avatarEl(me.username, me.displayName, 44) : el("span", {});
+    const avatarInput = el("input", { type: "file", accept: "image/*", hidden: "true" }) as HTMLInputElement;
+    const uploadButton = el("button", { class: "ghost" }, "Change avatar");
+    uploadButton.addEventListener("click", () => avatarInput.click());
+    avatarInput.addEventListener("change", () => {
+      const file = avatarInput.files?.[0];
+      avatarInput.value = "";
+
+      if (!file || !me) {
+        return;
+      }
+
+      void (async () => {
+        try {
+          const resized = await resizeAvatar(file);
+          await api.uploadAvatar(resized);
+          invalidateAvatar(me.username);
+          profileNotice = "Avatar updated.";
+          await renderMain();
+        } catch (error) {
+          profileStatus.textContent = error instanceof Error ? error.message : "Avatar upload failed.";
+        }
+      })();
+    });
+
+    const removeAvatarButton = el("button", { class: "ghost" }, "Remove");
+    removeAvatarButton.addEventListener("click", () => {
+      void api
+        .deleteAvatar()
+        .then(async () => {
+          if (me) {
+            invalidateAvatar(me.username);
+          }
+
+          profileNotice = "Avatar removed.";
+          await renderMain();
+        })
+        .catch((error) => {
+          profileStatus.textContent = error instanceof Error ? error.message : "Could not remove avatar.";
+        });
+    });
+
     settingsPanel.append(
+      el("div", { class: "admin-title" }, "Profile"),
+      el("div", { class: "profile-row" }, avatarPreview, uploadButton, removeAvatarButton, avatarInput),
+      statusInput,
+      profileStatus,
       el("div", { class: "admin-title" }, "Notifications"),
       el(
         "label",
@@ -2030,10 +2218,11 @@ async function renderMain(): Promise<void> {
         "span",
         { class: "chat-title" },
         backButton,
+        avatarEl(activePeer.username, activePeer.displayName, 30, Boolean(activeGroup)),
         el(
           "span",
           { class: "chat-peer" },
-          activeGroup ? `👥 ${activeGroup.name}` : activePeer.displayName,
+          activeGroup ? activeGroup.name : activePeer.displayName,
           el(
             "small",
             {},
@@ -2055,7 +2244,12 @@ async function renderMain(): Promise<void> {
         const row = el(
           "div",
           { class: "member-row" },
-          el("span", {}, `@${member}`, member === me?.username ? el("small", { class: "meta" }, " (you)") : "")
+          el(
+            "span",
+            { class: "member-label" },
+            avatarEl(member, member, 22),
+            el("span", {}, `@${member}`, member === me?.username ? el("small", { class: "meta" }, " (you)") : "")
+          )
         );
 
         // Anyone can remove themselves ("Leave" below); the creator can

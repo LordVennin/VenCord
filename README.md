@@ -56,6 +56,7 @@ Environment (all optional in dev):
 | `RATE_LIMIT_MESSAGES_PER_MINUTE` | 120         | Message sends per user per minute |
 | `RATE_LIMIT_BLOBS_PER_MINUTE` | 30             | Attachment uploads per user per minute |
 | `RATE_LIMIT_FRIEND_REQUESTS_PER_HOUR` | 20     | Friend requests per user per hour |
+| `RATE_LIMIT_AVATAR_UPLOADS_PER_HOUR` | 10      | Avatar uploads per user per hour |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | *(none)* | Web Push keypair; push is disabled unless both are set |
 | `VAPID_SUBJECT` | `mailto:admin@example.com`   | Contact URI sent to push services |
 
@@ -124,6 +125,21 @@ Remaining limits:
   Home Screen, then grant permission from the installed app. In a plain Safari
   tab, iOS shows nothing.
 - Push delivery is best-effort and subject to OS battery optimization.
+
+## Profiles
+
+⚙ Settings has a Profile section: an avatar (picked images are center-cropped
+and downscaled to a small square **in the browser** before upload, so a phone
+photo becomes a few KB of WebP) and a status line (100 chars). Everyone renders
+with an avatar either way — users without one get a colored initial derived
+from their username.
+
+Profiles are **plain server-side metadata, like display names**: visible to any
+authenticated user, never encrypted, and deliberately outside the E2E boundary —
+message content policy is unaffected. Profile changes propagate to friends'
+open clients live, over the same event stream that delivers friend requests.
+Avatar uploads are rate-limited (`RATE_LIMIT_AVATAR_UPLOADS_PER_HOUR`, default
+10) and capped at 256 KB server-side.
 
 ## Friends — the consent layer
 

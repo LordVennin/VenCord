@@ -166,7 +166,8 @@ async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buff
     totalBytes += buffer.length;
 
     if (totalBytes > maxBytes) {
-      throw new HttpError(413, "BLOB_TOO_LARGE", `Attachments are limited to ${Math.round(maxBytes / 1024 / 1024)} MB.`);
+      const limit = maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / 1024 / 1024)} MB` : `${Math.round(maxBytes / 1024)} KB`;
+      throw new HttpError(413, "BLOB_TOO_LARGE", `Uploads of this kind are limited to ${limit}.`);
     }
 
     chunks.push(buffer);
@@ -216,6 +217,12 @@ const REGISTER_LIMIT_PER_HOUR = envLimit("RATE_LIMIT_REGISTRATIONS_PER_HOUR", 30
 const MESSAGES_LIMIT_PER_MINUTE = envLimit("RATE_LIMIT_MESSAGES_PER_MINUTE", 120);
 const BLOBS_LIMIT_PER_MINUTE = envLimit("RATE_LIMIT_BLOBS_PER_MINUTE", 30);
 const FRIEND_REQUESTS_PER_HOUR = envLimit("RATE_LIMIT_FRIEND_REQUESTS_PER_HOUR", 20);
+const AVATAR_UPLOADS_PER_HOUR = envLimit("RATE_LIMIT_AVATAR_UPLOADS_PER_HOUR", 10);
+// Clients downscale to ~192px before uploading; this cap is a backstop, not
+// the expected size.
+const MAX_AVATAR_BYTES = 256 * 1024;
+const AVATAR_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+const MAX_STATUS_LENGTH = 100;
 
 const rateBuckets = new Map<string, number[]>();
 
@@ -667,6 +674,114 @@ route("GET", "/devices/mine", ({ req, res }) => {
       oneTimePreKeyCount: prekeys.countOneTimePreKeys(device.id),
     })),
   });
+});
+
+// ---------------------------------------------------------------------------
+// Profiles: a short status line and a small avatar. Plain server-side
+// metadata like display names — visible to any authenticated user, never
+// encrypted. Message content policy is unaffected.
+// ---------------------------------------------------------------------------
+
+// Profile edits ping every friend's connected devices so their UI updates
+// live — same mechanism friend requests use.
+function notifyFriendsOfProfileChange(userId: string, username: string): void {
+  for (const friendId of friends.friendUserIds(userId)) {
+    for (const device of devices.listActiveByUserId(friendId)) {
+      eventBus.notify(device.id, `profile:${username}`);
+    }
+  }
+}
+
+route("PUT", "/users/me/profile", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const body = asRecord(await readJsonBody(req));
+  const raw = typeof body.status === "string" ? body.status.trim() : "";
+
+  if (raw.length > MAX_STATUS_LENGTH) {
+    throw new HttpError(400, "STATUS_TOO_LONG", `Status is limited to ${MAX_STATUS_LENGTH} characters.`);
+  }
+
+  if (/[\u0000-\u001F\u007F]/.test(raw)) {
+    throw new HttpError(400, "VALIDATION_ERROR", "Status must not include control characters.");
+  }
+
+  users.setStatusText(session.userId, raw || null);
+  notifyFriendsOfProfileChange(session.userId, session.username);
+  sendJson(res, 200, { status: raw || null });
+});
+
+route("PUT", "/users/me/avatar", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  takeRateLimit(`avatar:${session.userId}`, AVATAR_UPLOADS_PER_HOUR, 60 * 60 * 1000);
+  const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+
+  if (!AVATAR_MIME_TYPES.has(mimeType)) {
+    throw new HttpError(400, "UNSUPPORTED_AVATAR_TYPE", "Avatars must be PNG, JPEG, or WebP.");
+  }
+
+  const bytes = await readRawBody(req, MAX_AVATAR_BYTES);
+
+  if (bytes.length === 0) {
+    throw new HttpError(400, "EMPTY_AVATAR", "Avatar body is empty.");
+  }
+
+  users.setAvatar(session.userId, bytes, mimeType);
+  notifyFriendsOfProfileChange(session.userId, session.username);
+  sendJson(res, 200, { ok: true });
+});
+
+route("DELETE", "/users/me/avatar", ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  users.setAvatar(session.userId, null, null);
+  notifyFriendsOfProfileChange(session.userId, session.username);
+  sendJson(res, 200, { ok: true });
+});
+
+// ETag revalidation keeps repeat views cheap without ever serving a stale
+// avatar after a change.
+route("GET", "/users/:username/avatar", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const avatar = users.getAvatar(decodeURIComponent(params.username));
+
+  if (!avatar) {
+    throw new HttpError(404, "NO_AVATAR", "No avatar set.");
+  }
+
+  const etag = `"${avatar.updatedAt}"`;
+
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, { ETag: etag });
+    res.end();
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": avatar.mimeType,
+    "Content-Length": avatar.bytes.length,
+    "Cache-Control": "private, no-cache",
+    ETag: etag,
+  });
+  res.end(Buffer.from(avatar.bytes));
 });
 
 // ---------------------------------------------------------------------------

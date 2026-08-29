@@ -55,6 +55,17 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     db.exec("ALTER TABLE users ADD COLUMN dnd_until TEXT;");
   }
 
+  // Profiles: a short status line and a small avatar, stored inline — at a
+  // couple hundred KB max, SQLite handles these fine and they share the
+  // volume with everything else. Both are plain server-side metadata, like
+  // display names: visible to any authenticated user, never encrypted.
+  if (!userColumns.some((column) => column.name === "status_text")) {
+    db.exec("ALTER TABLE users ADD COLUMN status_text TEXT;");
+    db.exec("ALTER TABLE users ADD COLUMN avatar BLOB;");
+    db.exec("ALTER TABLE users ADD COLUMN avatar_type TEXT;");
+    db.exec("ALTER TABLE users ADD COLUMN avatar_updated_at TEXT;");
+  }
+
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_devices_user ON devices (user_id);
   `);

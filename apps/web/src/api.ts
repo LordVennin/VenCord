@@ -10,7 +10,7 @@ export type ApiGroup = {
 
 export type GroupRecipient = { username: string; devices: Array<{ id: string; hasBundle: boolean }> };
 
-export type FriendEntry = { username: string; displayName: string };
+export type FriendEntry = { username: string; displayName: string; statusText: string | null };
 
 export type FriendState = {
   friends: FriendEntry[];
@@ -244,6 +244,54 @@ export class ApiClient {
 
   removeFriend(username: string): Promise<FriendState> {
     return this.request("DELETE", `/friends/${encodeURIComponent(username)}`);
+  }
+
+  setStatus(status: string): Promise<{ status: string | null }> {
+    return this.request("PUT", "/users/me/profile", { status });
+  }
+
+  async uploadAvatar(bytes: Blob): Promise<void> {
+    const response = await fetch("/api/users/me/avatar", {
+      method: "PUT",
+      headers: {
+        "Content-Type": bytes.type || "image/jpeg",
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+      body: bytes,
+    });
+
+    this.absorbRefreshedToken(response);
+
+    if (!response.ok) {
+      const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      throw new ApiError(
+        response.status,
+        typeof payload.code === "string" ? payload.code : "UNKNOWN",
+        typeof payload.message === "string" ? payload.message : "Avatar upload failed."
+      );
+    }
+  }
+
+  deleteAvatar(): Promise<{ ok: boolean }> {
+    return this.request("DELETE", "/users/me/avatar");
+  }
+
+  // Avatars need the bearer token, so they can't be plain <img src> URLs;
+  // fetched as blobs and rendered via object URLs instead.
+  async fetchAvatar(username: string): Promise<Blob | null> {
+    const response = await fetch(`/api/users/${encodeURIComponent(username)}/avatar`, {
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+    });
+
+    if (response.status === 404) {
+      return null;
+    }
+
+    if (!response.ok) {
+      return null;
+    }
+
+    return response.blob();
   }
 
   listUserDevices(username: string): Promise<{ user: ApiUser; devices: ApiDevice[] }> {

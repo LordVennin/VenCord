@@ -167,6 +167,37 @@ export class UserRepository {
     return { id: row.id, username: row.username, displayName: row.display_name };
   }
 
+  setStatusText(userId: string, statusText: string | null): void {
+    this.db.prepare("UPDATE users SET status_text = ? WHERE id = ?").run(statusText, userId);
+  }
+
+  getStatusText(userId: string): string | null {
+    const row = this.db.prepare("SELECT status_text FROM users WHERE id = ?").get(userId) as
+      | { status_text: string | null }
+      | undefined;
+    return row?.status_text ?? null;
+  }
+
+  setAvatar(userId: string, bytes: Uint8Array | null, mimeType: string | null, now = new Date()): void {
+    this.db
+      .prepare("UPDATE users SET avatar = ?, avatar_type = ?, avatar_updated_at = ? WHERE id = ?")
+      .run(bytes, mimeType, bytes ? now.toISOString() : null, userId);
+  }
+
+  getAvatar(username: string): { bytes: Uint8Array; mimeType: string; updatedAt: string } | undefined {
+    const row = this.db
+      .prepare("SELECT avatar, avatar_type, avatar_updated_at FROM users WHERE username = ?")
+      .get(normalizeUsername(username)) as
+      | { avatar: Uint8Array | null; avatar_type: string | null; avatar_updated_at: string | null }
+      | undefined;
+
+    if (!row?.avatar || !row.avatar_type) {
+      return undefined;
+    }
+
+    return { bytes: row.avatar, mimeType: row.avatar_type, updatedAt: row.avatar_updated_at ?? "" };
+  }
+
   setPasswordHash(username: string, passwordHash: string): void {
     this.db
       .prepare("UPDATE users SET password_hash = ? WHERE username = ?")

@@ -746,6 +746,83 @@ test("re-registering with the same installation reuses the device", async () => 
   assert.equal((listing.devices as unknown[]).length, 2, "no duplicate devices per installation");
 });
 
+test("profiles: status text and avatars roundtrip with sane limits", async () => {
+  const paolo = await createActor("paolo");
+  const quill = await createActor("quill");
+  await befriend(paolo, quill);
+
+  // Status text appears in the friend's listing.
+  await paolo.api.request("PUT", "/users/me/profile", { status: "hacking on vencord" });
+  const quillView = await quill.api.request("GET", "/friends");
+  assert.equal(
+    (quillView.friends as Array<{ username: string; statusText: string | null }>).find((f) => f.username === "paolo")
+      ?.statusText,
+    "hacking on vencord"
+  );
+
+  // Clearing works; overlong is rejected.
+  await paolo.api.request("PUT", "/users/me/profile", { status: "" });
+  const cleared = await quill.api.request("GET", "/friends");
+  assert.equal(
+    (cleared.friends as Array<{ username: string; statusText: string | null }>).find((f) => f.username === "paolo")
+      ?.statusText,
+    null
+  );
+  await assert.rejects(
+    () => paolo.api.request("PUT", "/users/me/profile", { status: "x".repeat(101) }),
+    /STATUS_TOO_LONG/
+  );
+
+  // Avatar upload → byte-identical fetch by a friend, with ETag revalidation.
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64"
+  );
+  const upload = await fetch(`${API_BASE}/users/me/avatar`, {
+    method: "PUT",
+    headers: { "Content-Type": "image/png", Authorization: `Bearer ${paolo.token}` },
+    body: png,
+  });
+  assert.equal(upload.status, 200);
+
+  const fetched = await fetch(`${API_BASE}/users/paolo/avatar`, {
+    headers: { Authorization: `Bearer ${quill.token}` },
+  });
+  assert.equal(fetched.status, 200);
+  assert.equal(fetched.headers.get("content-type"), "image/png");
+  assert.deepEqual(Buffer.from(await fetched.arrayBuffer()), png, "avatar bytes must roundtrip unchanged");
+
+  const etag = fetched.headers.get("etag");
+  assert.ok(etag, "avatar responses must carry an ETag");
+  const revalidated = await fetch(`${API_BASE}/users/paolo/avatar`, {
+    headers: { Authorization: `Bearer ${quill.token}`, "If-None-Match": etag! },
+  });
+  assert.equal(revalidated.status, 304, "unchanged avatars revalidate to 304");
+
+  // Unauthenticated fetches are refused; wrong types and giants are rejected.
+  const anonymous = await fetch(`${API_BASE}/users/paolo/avatar`);
+  assert.equal(anonymous.status, 401);
+  const wrongType = await fetch(`${API_BASE}/users/me/avatar`, {
+    method: "PUT",
+    headers: { "Content-Type": "image/gif", Authorization: `Bearer ${paolo.token}` },
+    body: png,
+  });
+  assert.equal(wrongType.status, 400);
+  const tooBig = await fetch(`${API_BASE}/users/me/avatar`, {
+    method: "PUT",
+    headers: { "Content-Type": "image/png", Authorization: `Bearer ${paolo.token}` },
+    body: Buffer.alloc(300 * 1024),
+  });
+  assert.equal(tooBig.status, 413);
+
+  // Deleting the avatar makes fetches 404 again.
+  await paolo.api.request("DELETE", "/users/me/avatar");
+  const gone = await fetch(`${API_BASE}/users/paolo/avatar`, {
+    headers: { Authorization: `Bearer ${quill.token}` },
+  });
+  assert.equal(gone.status, 404);
+});
+
 test("the friend gate: no keys, no mail, no device listings for strangers", async () => {
   const rita = await createActor("rita");
   const stan = await createActor("stan");
