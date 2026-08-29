@@ -191,7 +191,7 @@ export class SignalService {
   // ratchet counter (which produces undecryptable messages for the peer).
   private async withSessionLock<T>(task: () => Promise<T>): Promise<T> {
     if (typeof navigator !== "undefined" && navigator.locks?.request) {
-      return navigator.locks.request("vencord-signal-sessions", task) as Promise<T>;
+      return navigator.locks.request("venpoint-signal-sessions", task) as Promise<T>;
     }
 
     return task();

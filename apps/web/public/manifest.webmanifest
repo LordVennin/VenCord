@@ -1,6 +1,6 @@
 {
-  "name": "VenCord",
-  "short_name": "VenCord",
+  "name": "Venpoint",
+  "short_name": "Venpoint",
   "description": "End-to-end encrypted messaging",
   "start_url": "/",
   "display": "standalone",

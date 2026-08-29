@@ -1,0 +1,28 @@
+[Unit]
+Description=Venpoint encrypted messenger (API + web)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=venpoint
+Group=venpoint
+WorkingDirectory=__APP_DIR__
+EnvironmentFile=/etc/venpoint/venpoint.env
+ExecStart=/usr/bin/node --experimental-strip-types apps/api/src/index.ts
+Restart=always
+RestartSec=2
+
+# Sandboxing: the process can read the app dir and write only its state dir.
+StateDirectory=venpoint
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/venpoint
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

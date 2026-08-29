@@ -1,4 +1,4 @@
-# VenCord
+# Venpoint
 
 End-to-end encrypted messaging built on the **Signal protocol** (X3DH + Double Ratchet) via
 [`@privacyresearch/libsignal-protocol-typescript`](https://www.npmjs.com/package/@privacyresearch/libsignal-protocol-typescript).
@@ -300,9 +300,12 @@ Or use the included `Dockerfile` (multi-stage: builds the web app, runs the API)
   Attach a **persistent volume mounted at `/data`** (the SQLite database lives there;
   without a volume every redeploy wipes accounts and keys) and set `JWT_SECRET` to a long
   random value. The platform gives you HTTPS on its domain automatically.
-- **Any VPS** (Hetzner, DigitalOcean, …): `docker build -t vencord . && docker run -d
-  -p 127.0.0.1:3001:3001 -v vencord-data:/data -e JWT_SECRET=… vencord`, then put Caddy or
-  nginx in front for HTTPS, or a named Cloudflare tunnel.
+- **Any VPS** (the production setup): `deploy/setup.sh` bootstraps a fresh Ubuntu 24.04
+  box end to end — Node 22, Caddy with automatic HTTPS, a sandboxed systemd service,
+  firewall, nightly backups, and server-side secret generation. See
+  [`deploy/MIGRATION.md`](deploy/MIGRATION.md) for the full runbook. (The `Dockerfile`
+  also works anywhere Docker does: `docker build -t venpoint . && docker run -d
+  -p 127.0.0.1:3001:3001 -v venpoint-data:/data -e JWT_SECRET=… venpoint`.)
 
 Requirements for any host: Node ≥ 22.5 (for `node:sqlite`) if running without Docker, a
 persistent disk, and no idle spin-down (sleeping hosts kill the event stream and cold-start

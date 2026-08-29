@@ -1,5 +1,5 @@
 {
-  "name": "vencord-monorepo",
+  "name": "venpoint-monorepo",
   "private": true,
   "type": "module",
   "workspaces": [

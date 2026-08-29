@@ -58,9 +58,9 @@ self.addEventListener("push", (event) => {
 
       // Group messages are titled by the group and tagged by it too, so a
       // busy group collapses into one notification instead of stacking.
-      await self.registration.showNotification(group || sender || "VenCord", {
+      await self.registration.showNotification(group || sender || "Venpoint", {
         body: group && sender ? `${sender} sent a message` : sender ? "sent you a message" : "You have a new message",
-        tag: group ? `vencord-group-${group}` : sender ? `vencord-${sender}` : "vencord-new",
+        tag: group ? `venpoint-group-${group}` : sender ? `venpoint-${sender}` : "venpoint-new",
         icon: "/icons/icon-192.png",
         badge: "/icons/icon-192.png",
         // Clicking must land in the right conversation: the group when the

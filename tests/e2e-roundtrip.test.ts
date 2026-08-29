@@ -138,7 +138,7 @@ async function receiveAll(actor: Actor, afterSeq: number): Promise<{ texts: stri
 }
 
 before(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), "vencord-e2e-"));
+  dataDir = mkdtempSync(join(tmpdir(), "venpoint-e2e-"));
   apiProcess = spawn(
     process.execPath,
     ["--experimental-strip-types", join(import.meta.dirname, "..", "apps", "api", "src", "index.ts")],
@@ -604,7 +604,7 @@ test("signed prekey rotation republishes without breaking existing sessions", as
 
 test("sliding sessions and rate limits on a hardened server", async () => {
   const hardenedPort = API_PORT + 2;
-  const hardenedDataDir = mkdtempSync(join(tmpdir(), "vencord-e2e-hardened-"));
+  const hardenedDataDir = mkdtempSync(join(tmpdir(), "venpoint-e2e-hardened-"));
   const hardenedProcess = spawn(
     process.execPath,
     ["--experimental-strip-types", join(import.meta.dirname, "..", "apps", "api", "src", "index.ts")],
@@ -683,7 +683,7 @@ test("sliding sessions and rate limits on a hardened server", async () => {
 
 test("INVITE_CODE gates registration when configured", async () => {
   const invitePort = API_PORT + 1;
-  const inviteDataDir = mkdtempSync(join(tmpdir(), "vencord-e2e-invite-"));
+  const inviteDataDir = mkdtempSync(join(tmpdir(), "venpoint-e2e-invite-"));
   const inviteProcess = spawn(
     process.execPath,
     ["--experimental-strip-types", join(import.meta.dirname, "..", "apps", "api", "src", "index.ts")],
@@ -752,12 +752,12 @@ test("profiles: status text and avatars roundtrip with sane limits", async () =>
   await befriend(paolo, quill);
 
   // Status text appears in the friend's listing.
-  await paolo.api.request("PUT", "/users/me/profile", { status: "hacking on vencord" });
+  await paolo.api.request("PUT", "/users/me/profile", { status: "hacking on venpoint" });
   const quillView = await quill.api.request("GET", "/friends");
   assert.equal(
     (quillView.friends as Array<{ username: string; statusText: string | null }>).find((f) => f.username === "paolo")
       ?.statusText,
-    "hacking on vencord"
+    "hacking on venpoint"
   );
 
   // Clearing works; overlong is rejected.
@@ -1117,7 +1117,7 @@ test("push subscriptions are stored, scoped to the device, and cleaned up", asyn
 test("a configured server pushes only to devices with no live connection", async () => {
   const pushPort = API_PORT + 3;
   const pushServicePort = API_PORT + 4;
-  const pushDataDir = mkdtempSync(join(tmpdir(), "vencord-e2e-push-"));
+  const pushDataDir = mkdtempSync(join(tmpdir(), "venpoint-e2e-push-"));
 
   // web-push always speaks TLS, so a plain listener can't complete a push.
   // Counting inbound connections is enough — what's under test is our own

@@ -62,8 +62,8 @@ export class ApiError extends Error {
   }
 }
 
-const TOKEN_STORAGE_KEY = "vencord.session.token";
-const USER_STORAGE_KEY = "vencord.session.user";
+const TOKEN_STORAGE_KEY = "venpoint.session.token";
+const USER_STORAGE_KEY = "venpoint.session.user";
 
 export class ApiClient {
   private token: string | null = localStorage.getItem(TOKEN_STORAGE_KEY);

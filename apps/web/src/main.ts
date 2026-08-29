@@ -34,10 +34,10 @@ const STREAM_RECONNECT_MAX_MS = 30_000;
 // Server heartbeats every 15s; three missed beats (or a connect attempt whose
 // headers never arrive) means the connection is dead — abort and redial.
 const STREAM_STALL_TIMEOUT_MS = 45_000;
-const INSTALLATION_ID_KEY = "vencord.installation.id";
+const INSTALLATION_ID_KEY = "venpoint.installation.id";
 // Message previews in notifications are opt-in, per device: a lock screen or
 // a shared desktop shouldn't show conversation content by default.
-const NOTIFICATION_PREVIEWS_KEY = "vencord.notifications.previews";
+const NOTIFICATION_PREVIEWS_KEY = "venpoint.notifications.previews";
 
 function notificationPreviewsEnabled(): boolean {
   return localStorage.getItem(NOTIFICATION_PREVIEWS_KEY) === "on";
@@ -345,7 +345,7 @@ function totalUnread(): number {
 // and, for an installed PWA, the home-screen icon badge.
 function updateUnreadIndicators(): void {
   const total = totalUnread();
-  document.title = total > 0 ? `(${total}) VenCord` : "VenCord";
+  document.title = total > 0 ? `(${total}) Venpoint` : "Venpoint";
 
   const badging = navigator as Navigator & {
     setAppBadge?: (count?: number) => Promise<void>;
@@ -565,7 +565,7 @@ async function maybeNotify(
 
   const options: NotificationOptions = {
     body,
-    tag: `vencord-${conversationKey}`,
+    tag: `venpoint-${conversationKey}`,
     icon: "/icons/icon-192.png",
     badge: "/icons/icon-192.png",
     data: { username: conversationKey },
@@ -601,7 +601,7 @@ async function maybeNotify(
 // decrypting the same envelope means the second one can only fail. A Web Lock
 // makes exactly one tab sync at a time; the winner broadcasts so other tabs
 // re-render from the shared history instead of double-decrypting.
-const syncChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("vencord-sync") : null;
+const syncChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("venpoint-sync") : null;
 
 syncChannel?.addEventListener("message", () => {
   if (api.isAuthenticated && myDevice) {
@@ -618,7 +618,7 @@ async function syncInbound(options: { waitMs?: number; signal?: AbortSignal } = 
 
   try {
     if (typeof navigator !== "undefined" && navigator.locks?.request) {
-      await navigator.locks.request("vencord-inbound-sync", () => syncInboundLocked(options));
+      await navigator.locks.request("venpoint-inbound-sync", () => syncInboundLocked(options));
     } else {
       await syncInboundLocked(options);
     }
@@ -1234,7 +1234,7 @@ function renderAuth(initialError = ""): void {
     el(
       "div",
       { class: "auth-wrap" },
-      el("h1", {}, "VenCord"),
+      el("h1", {}, "Venpoint"),
       el("div", { class: "sub" }, "End-to-end encrypted messaging (Signal protocol)"),
       username,
       displayName,
@@ -2501,7 +2501,7 @@ async function bootstrapSession(): Promise<void> {
   }
 
   // One Signal store per account per browser profile.
-  store = new SignalProtocolStore(new IndexedDbBackend(`vencord-signal-${user.username}`));
+  store = new SignalProtocolStore(new IndexedDbBackend(`venpoint-signal-${user.username}`));
   signal = new SignalService(store, api);
 
   const installationId = getInstallationId();
