@@ -113,8 +113,20 @@ input:focus {
   padding: 12px;
   border-bottom: 1px solid #1a1b1e;
   display: flex;
-  flex-direction: column;
-  gap: 8px;
+  flex-flow: row wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.sidebar .me,
+.sidebar header > input {
+  flex: 1 0 100%;
+}
+
+.sidebar header > button {
+  flex: 0 0 auto;
+  padding: 6px 10px;
+  font-size: 13px;
 }
 
 .sidebar .me {
@@ -132,6 +144,7 @@ input:focus {
 
 .contact-list {
   flex: 1;
+  min-height: 130px;
   overflow-y: auto;
   padding: 8px;
   display: flex;
@@ -470,6 +483,18 @@ input:focus {
   gap: 8px;
 }
 
+.msg-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: 78%;
+  align-self: flex-start;
+}
+
+.msg-row .msg {
+  max-width: 100%;
+}
+
 .msg {
   max-width: 70%;
   padding: 8px 12px;
@@ -748,23 +773,6 @@ input:focus {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  /* The desktop sidebar header stacks its controls in a column, which on a
-     phone burns most of the screen before the first contact. Lay them out as
-     a wrapping row instead, with the identity and search on their own lines. */
-  .sidebar header {
-    flex-flow: row wrap;
-    align-items: center;
-  }
-
-  .sidebar .me,
-  .sidebar header > input {
-    flex: 1 0 100%;
-  }
-
-  .sidebar header > button {
-    flex: 0 0 auto;
   }
 
   /* iOS zooms the page when a focused input is under 16px. */

@@ -229,10 +229,13 @@ function avatarEl(username: string, displayName: string, size: number, isGroup =
   wrap.textContent = isGroup ? "👥" : (displayName.trim()[0] ?? "?").toUpperCase();
 
   if (!isGroup) {
+    // No connectivity guard here: on re-renders the cached URL resolves
+    // before the new DOM is attached, and skipping the insert then would
+    // leave the fallback initial in place (which is exactly the bug it
+    // caused). Inserting into a briefly-detached node is harmless.
     void avatarUrlFor(username).then((url) => {
-      if (url && wrap.isConnected !== false) {
-        const img = el("img", { src: url, alt: "" });
-        wrap.replaceChildren(img);
+      if (url) {
+        wrap.replaceChildren(el("img", { src: url, alt: "" }));
       }
     });
   }
@@ -2072,7 +2075,15 @@ async function renderMain(): Promise<void> {
         lastDayLabel = label;
       }
 
-      withDaySeparators.push(renderEntry(entry));
+      // In groups, inbound bubbles carry the sender's avatar so a glance
+      // tells who is talking. Own messages sit right-aligned as before.
+      if (activeGroup && entry.direction === "in" && entry.sender) {
+        withDaySeparators.push(
+          el("div", { class: "msg-row" }, avatarEl(entry.sender, entry.sender, 26), renderEntry(entry))
+        );
+      } else {
+        withDaySeparators.push(renderEntry(entry));
+      }
     }
 
     const messageList = el("div", { class: "messages" }, ...withDaySeparators);
