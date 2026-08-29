@@ -194,6 +194,14 @@ export class ApiClient {
     return this.request("GET", "/mutes");
   }
 
+  getCallsConfig(): Promise<{ enabled: boolean }> {
+    return this.request("GET", "/calls/config");
+  }
+
+  getCallToken(conversation: string): Promise<{ token: string; wsUrl: string; room: string }> {
+    return this.request("POST", "/calls/token", { conversation });
+  }
+
   muteConversation(key: string, until?: string): Promise<MuteState> {
     return this.request("PUT", `/mutes/${encodeURIComponent(key)}`, { until: until ?? null });
   }

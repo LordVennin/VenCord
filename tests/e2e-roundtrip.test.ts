@@ -1360,3 +1360,106 @@ test("a session bootstrapped without a one-time prekey still works", async () =>
   const inbox = await receiveAll(frank, 0);
   assert.deepEqual(inbox.texts, ["no otpk, still encrypted"]);
 });
+
+test("call tokens follow the messaging consent rules", async () => {
+  // The main test server has no LIVEKIT_* env: calls report disabled there.
+  const casey = await createActor("casey");
+  const disabled = await fetch(`${API_BASE}/calls/config`, {
+    headers: { Authorization: `Bearer ${casey.token}` },
+  });
+  assert.equal(((await disabled.json()) as { enabled: boolean }).enabled, false);
+
+  // Dedicated server with calls configured.
+  const callsPort = API_PORT + 2;
+  const callsDataDir = mkdtempSync(join(tmpdir(), "venpoint-e2e-calls-"));
+  const callsProcess = spawn(
+    process.execPath,
+    ["--experimental-strip-types", join(import.meta.dirname, "..", "apps", "api", "src", "index.ts")],
+    {
+      env: {
+        ...process.env,
+        API_PORT: String(callsPort),
+        DATABASE_PATH: join(callsDataDir, "api.sqlite"),
+        JWT_SECRET: "e2e-calls-secret",
+        LIVEKIT_API_KEY: "e2e-lk-key",
+        LIVEKIT_API_SECRET: "e2e-lk-secret",
+        LIVEKIT_WS_URL: "ws://127.0.0.1:7880",
+      },
+      stdio: ["ignore", "inherit", "inherit"],
+    }
+  );
+
+  try {
+    const base = `http://127.0.0.1:${callsPort}`;
+    const started = Date.now();
+
+    while (Date.now() - started < 15000) {
+      try {
+        if ((await fetch(`${base}/health`)).ok) break;
+      } catch {
+        // not up yet
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+    }
+
+    const signup = async (username: string): Promise<string> => {
+      await fetch(`${base}/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, displayName: username, password: "correct-horse-battery" }),
+      });
+      const login = await fetch(`${base}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password: "correct-horse-battery" }),
+      });
+      return ((await login.json()) as { token: string }).token;
+    };
+
+    const call = async (token: string, method: string, path: string, body?: Json) => {
+      const response = await fetch(`${base}${path}`, {
+        method,
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, any> };
+    };
+
+    const rita = await signup("rita");
+    const sven = await signup("sven");
+    const troy = await signup("troy");
+
+    // Config reports enabled.
+    assert.equal((await call(rita, "GET", "/calls/config")).body.enabled, true);
+
+    // Strangers cannot call; unknown users get the same answer (no enumeration).
+    assert.equal((await call(rita, "POST", "/calls/token", { conversation: "sven" })).status, 403);
+    assert.equal((await call(rita, "POST", "/calls/token", { conversation: "ghost_nobody" })).status, 403);
+
+    // Friends can, and both directions land in the same room.
+    await call(rita, "POST", "/friends/requests", { username: "sven" });
+    await call(sven, "POST", "/friends/requests/rita/accept");
+    const fromRita = await call(rita, "POST", "/calls/token", { conversation: "sven" });
+    const fromSven = await call(sven, "POST", "/calls/token", { conversation: "rita" });
+    assert.equal(fromRita.status, 200);
+    assert.equal(fromRita.body.room, fromSven.body.room);
+    assert.equal(fromRita.body.wsUrl, "ws://127.0.0.1:7880");
+
+    // Token carries a grant for exactly that room, signed with the API secret.
+    const claims = JSON.parse(Buffer.from((fromRita.body.token as string).split(".")[1], "base64url").toString());
+    assert.equal(claims.iss, "e2e-lk-key");
+    assert.equal(claims.sub, "rita");
+    assert.equal(claims.video.room, fromRita.body.room);
+
+    // Group rooms: members only.
+    const group = await call(rita, "POST", "/groups", { name: "call crew", members: ["sven"] });
+    const groupId = group.body.group.id as string;
+    const member = await call(sven, "POST", "/calls/token", { conversation: `group:${groupId}` });
+    assert.equal(member.status, 200);
+    assert.equal(member.body.room, `group:${groupId}`);
+    assert.equal((await call(troy, "POST", "/calls/token", { conversation: `group:${groupId}` })).status, 403);
+  } finally {
+    callsProcess.kill("SIGTERM");
+    rmSync(callsDataDir, { recursive: true, force: true });
+  }
+});

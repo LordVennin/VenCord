@@ -12,6 +12,9 @@ export type GroupTag = { id: string; name: string };
 export type MessagePayload =
   | { v: 1; kind: "text"; text: string; group?: GroupTag }
   | { v: 1; kind: "attachment"; attachment: AttachmentPointer; caption?: string; group?: GroupTag }
+  // Announces that the sender started a voice call in this conversation —
+  // authenticated by the ratchet like any message; the server learns nothing.
+  | { v: 1; kind: "call"; action: "start"; group?: GroupTag }
   // Carries no user content; its prekey envelope makes the receiving client
   // promote a freshly bootstrapped session (automatic session reset).
   | { v: 1; kind: "control"; action: "session-reset" };
@@ -30,7 +33,7 @@ export function decodePayload(plaintext: string): MessagePayload {
       parsed &&
       typeof parsed === "object" &&
       parsed.v === 1 &&
-      (parsed.kind === "text" || parsed.kind === "attachment" || parsed.kind === "control")
+      (parsed.kind === "text" || parsed.kind === "attachment" || parsed.kind === "call" || parsed.kind === "control")
     ) {
       return parsed;
     }

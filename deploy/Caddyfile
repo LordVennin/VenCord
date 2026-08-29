@@ -1,10 +1,20 @@
-# Venpoint edge: TLS termination + reverse proxy to the Node process.
-# Installed to /etc/caddy/Caddyfile by deploy/setup.sh with __DOMAIN__ filled in.
+# Venpoint edge: TLS termination + reverse proxy to the Node process and the
+# LiveKit SFU. Installed to /etc/caddy/Caddyfile by deploy/setup.sh with
+# __DOMAIN__ filled in.
 __DOMAIN__ {
 	encode zstd gzip
-	reverse_proxy 127.0.0.1:3001 {
-		# SSE event stream: forward bytes as they arrive, never buffer.
-		flush_interval -1
+
+	# LiveKit signal websocket: wss://<domain>/livekit -> :7880 (prefix
+	# stripped, so the client's /livekit/rtc lands on LiveKit's /rtc).
+	handle_path /livekit/* {
+		reverse_proxy 127.0.0.1:7880
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:3001 {
+			# SSE event stream: forward bytes as they arrive, never buffer.
+			flush_interval -1
+		}
 	}
 }
 

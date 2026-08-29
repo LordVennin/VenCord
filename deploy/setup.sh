@@ -106,6 +106,60 @@ sed "s|__DOMAIN__|$DOMAIN|g" deploy/Caddyfile > /etc/caddy/Caddyfile
 systemctl enable --now caddy
 systemctl reload caddy
 
+say "LiveKit (voice calls)"
+LIVEKIT_VERSION=1.9.11
+if ! /usr/local/bin/livekit-server --version 2>/dev/null | grep -q "$LIVEKIT_VERSION"; then
+  curl -fsSL -o /tmp/livekit.tar.gz \
+    "https://github.com/livekit/livekit/releases/download/v${LIVEKIT_VERSION}/livekit_${LIVEKIT_VERSION}_linux_amd64.tar.gz"
+  tar -xzf /tmp/livekit.tar.gz -C /usr/local/bin livekit-server
+  rm -f /tmp/livekit.tar.gz
+fi
+/usr/local/bin/livekit-server --version
+
+id livekit >/dev/null 2>&1 || useradd --system --shell /usr/sbin/nologin livekit
+
+if [ ! -f /etc/venpoint/livekit.yaml ]; then
+  LIVEKIT_KEY="lk_$(openssl rand -hex 8)"
+  LIVEKIT_SECRET=$(openssl rand -hex 32)
+  cat > /etc/venpoint/livekit.yaml <<LKEOF
+# Signal/API port: loopback-only via firewall; Caddy proxies /livekit here.
+port: 7880
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 60000
+  # Self-discover the address to advertise in ICE candidates. On Vultr the
+  # public IP is directly on the interface, so this resolves to itself.
+  use_external_ip: true
+keys:
+  $LIVEKIT_KEY: $LIVEKIT_SECRET
+logging:
+  level: info
+LKEOF
+  chown root:livekit /etc/venpoint/livekit.yaml
+  chmod 640 /etc/venpoint/livekit.yaml
+else
+  LIVEKIT_KEY=$(awk '/^keys:/{getline; gsub(/[: ].*$/,""); gsub(/^ +/,""); print; exit}' /etc/venpoint/livekit.yaml)
+  LIVEKIT_SECRET=$(awk '/^keys:/{getline; sub(/^[^:]*: */,""); print; exit}' /etc/venpoint/livekit.yaml)
+  echo "/etc/venpoint/livekit.yaml exists — leaving it untouched."
+fi
+
+# The API mints call tokens with the same key pair; append to an env file
+# created by an earlier run of this script if the vars are missing.
+if ! grep -q '^LIVEKIT_API_KEY=' "$ENV_FILE"; then
+  cat >> "$ENV_FILE" <<ENVEOF
+LIVEKIT_API_KEY=$LIVEKIT_KEY
+LIVEKIT_API_SECRET=$LIVEKIT_SECRET
+LIVEKIT_WS_URL=wss://$DOMAIN/livekit
+ENVEOF
+  echo "Added LiveKit credentials to $ENV_FILE."
+fi
+
+install -m 644 deploy/livekit.service /etc/systemd/system/livekit.service
+systemctl daemon-reload
+systemctl enable --now livekit
+systemctl restart livekit venpoint
+
 say "Firewall"
 ufw allow OpenSSH >/dev/null
 ufw allow 80/tcp >/dev/null            # ACME + redirect to HTTPS

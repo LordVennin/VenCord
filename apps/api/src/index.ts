@@ -28,6 +28,7 @@ import {
   validateSignalBundleInput,
 } from "./models/prekeys.ts";
 import { BlobQuotaError, BlobRepository, MAX_BLOB_BYTES } from "./models/blobs.ts";
+import { loadCallsConfig, mintCallToken, roomForDm, roomForGroup } from "./calls.ts";
 import { PushService, PushValidationError, validatePushSubscription } from "./push.ts";
 import { MuteRepository, MuteValidationError, parseMuteUntil, validateConversationKey } from "./models/mutes.ts";
 import { GroupRepository, GroupValidationError, MAX_GROUP_MEMBERS, validateGroupName } from "./models/groups.ts";
@@ -1095,6 +1096,70 @@ route("DELETE", "/dnd", ({ req, res }) => {
 // has no VAPID keys configured, which the client treats as "push unavailable".
 route("GET", "/push/public-key", ({ res }) => {
   sendJson(res, 200, { publicKey: push.publicKey });
+});
+
+// ---------------------------------------------------------------------------
+// Voice calls (LiveKit): the server's only job is minting a room-scoped token
+// for conversations the caller is allowed into — media never touches this
+// process, it flows through the SFU. Who may join which room reuses the same
+// consent rules as messaging.
+// ---------------------------------------------------------------------------
+
+route("GET", "/calls/config", ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  sendJson(res, 200, { enabled: loadCallsConfig() !== null });
+});
+
+route("POST", "/calls/token", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const config = loadCallsConfig();
+
+  if (!config) {
+    throw new HttpError(503, "CALLS_DISABLED", "Voice calls are not configured on this server.");
+  }
+
+  const body = asRecord(await readJsonBody(req));
+  const conversation = typeof body.conversation === "string" ? body.conversation.trim() : "";
+
+  if (!conversation) {
+    throw new HttpError(400, "BAD_REQUEST", "conversation is required.");
+  }
+
+  let room: string;
+
+  if (conversation.startsWith("group:")) {
+    const groupId = conversation.slice("group:".length);
+    const group = groups.getById(groupId);
+
+    if (!group || !groups.isMember(groupId, session.userId)) {
+      throw new HttpError(403, "NOT_A_MEMBER", "You are not a member of that group.");
+    }
+
+    room = roomForGroup(groupId);
+  } else {
+    // Same answer for "no such user" and "not allowed": no enumeration.
+    const username = normalizeUsername(conversation);
+    const target = username ? users.getByUsername(username) : undefined;
+
+    if (!target || !friends.canContact(session.userId, target.id)) {
+      throw new HttpError(403, "NOT_FRIENDS", "You can only call people you can message.");
+    }
+
+    room = roomForDm(session.username, target.username);
+  }
+
+  const token = mintCallToken(config, room, session.username, session.displayName);
+  sendJson(res, 200, { token, wsUrl: config.wsUrl, room });
 });
 
 route("PUT", "/devices/:deviceId/push-subscription", async ({ req, res, params }) => {

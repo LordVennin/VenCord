@@ -8,6 +8,7 @@ import {
   type AttachmentPointer,
 } from "./attachments.ts";
 import { decodePayload, encodePayload, type MessagePayload } from "./payload.ts";
+import { activeCallKey, initCalls, isAloneInCall, joinCall, leaveCall, renderCallBar, renderCallPill } from "./calls.ts";
 import { SignalService } from "./signal/service.ts";
 import { IndexedDbBackend, SignalProtocolStore } from "./signal/store.ts";
 
@@ -66,6 +67,9 @@ let streamReconnectDelay = STREAM_RECONNECT_MIN_MS;
 const identityAlerts = new Map<string, string>();
 let showSafetyNumbers = false;
 let isAdminUser = false;
+let callsEnabled = false;
+// One-shot error from the last call attempt, shown once in the chat view.
+let callNotice = "";
 let showAdminPanel = false;
 let showSettings = false;
 // Narrow screens show one pane at a time: the contact list, or the open
@@ -651,6 +655,27 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
         if (payload.kind === "control") {
           // Session bookkeeping only (e.g. session-reset ping) — decrypting
           // it already did the work of promoting the fresh session.
+        } else if (payload.kind === "call") {
+          const groupTag = payload.group;
+          const conversationKey = groupTag ? groupKeyFor(groupTag.id) : message.senderUsername;
+
+          if (groupTag && !groupForKey(conversationKey)) {
+            sawUnknownGroup = true;
+          }
+
+          await appendHistory(conversationKey, {
+            direction: "in",
+            text: "📞 started a call",
+            sender: message.senderUsername,
+            at: message.createdAt,
+          });
+          await noteConversationActivity(conversationKey, message.createdAt, !isViewingConversation(conversationKey));
+          notifyBatch.push({
+            key: conversationKey,
+            title: groupTag ? groupTag.name : message.senderUsername,
+            text: groupTag ? `${message.senderUsername}: 📞 started a call` : "📞 started a call",
+            sender: message.senderUsername,
+          });
         } else {
           // The conversation a message belongs to comes from INSIDE the
           // ratchet: a group tag there is authenticated by the sender, so the
@@ -2222,6 +2247,48 @@ async function renderMain(): Promise<void> {
       void renderMain();
     });
 
+    // Voice call: one button per conversation. The server hands out tokens
+    // only for conversations the messaging rules allow, so the click can
+    // simply try and surface whatever comes back.
+    let callButton: HTMLElement | "" = "";
+
+    if (callsEnabled) {
+      const conversationKey = activePeer.username;
+      const inThisCall = activeCallKey() === conversationKey;
+      const button = el(
+        "button",
+        { class: "ghost", title: inThisCall ? "Leave the call" : "Start or join a voice call" },
+        inThisCall ? "Leave call" : "📞 Call"
+      );
+      button.addEventListener("click", () => {
+        button.disabled = true;
+        void (async () => {
+          if (inThisCall) {
+            await leaveCall();
+            return;
+          }
+
+          const grant = await api.getCallToken(conversationKey);
+          await joinCall(conversationKey, grant.wsUrl, grant.token);
+
+          if (isAloneInCall()) {
+            // First one in announces the call through the normal encrypted
+            // path; failure to announce never blocks the call itself.
+            await sendPayloadTo(activePeer!, { v: 1, kind: "call", action: "start" }, { text: "📞 started a call" }).catch(
+              (error) => console.warn("Call announcement failed:", error)
+            );
+          }
+
+          await renderMain();
+        })().catch(async (error) => {
+          console.error("Call failed:", error);
+          callNotice = error instanceof Error ? error.message : "Could not join the call.";
+          await renderMain();
+        });
+      });
+      callButton = button;
+    }
+
     const header = el(
       "header",
       { class: "chat-header" },
@@ -2243,10 +2310,21 @@ async function renderMain(): Promise<void> {
           )
         )
       ),
-      el("span", { class: "chat-actions" }, muteButton, verifyButton)
+      el("span", { class: "chat-actions" }, callButton, muteButton, verifyButton)
     );
 
     const extras: HTMLElement[] = [];
+    const callBar = renderCallBar(activePeer.username);
+
+    if (callBar) {
+      extras.push(callBar);
+    }
+
+    if (callNotice) {
+      extras.push(el("div", { class: "call-error" }, callNotice));
+      callNotice = "";
+    }
+
 
     if (activeGroup && showGroupMembers) {
       const membersPanel = el("div", { class: "safety-panel members-panel" });
@@ -2438,7 +2516,8 @@ async function renderMain(): Promise<void> {
     });
   }
 
-  app.replaceChildren(sidebar, chat);
+  const callPill = renderCallPill(activePeer?.username ?? null);
+  app.replaceChildren(sidebar, chat, ...(callPill ? [callPill] : []));
   // Which pane the phone shows. Wide screens ignore these classes entirely.
   const showingChat = Boolean(activePeer) && mobileShowChat;
   app.classList.toggle("show-chat", showingChat);
@@ -2518,6 +2597,19 @@ async function bootstrapSession(): Promise<void> {
   await refreshGroups();
   await refreshFriends();
   void ensurePushSubscription();
+
+  try {
+    callsEnabled = (await api.getCallsConfig()).enabled;
+  } catch {
+    callsEnabled = false;
+  }
+
+  initCalls({
+    onMajorChange: () => void renderMain(),
+    avatarFor: (username) => avatarEl(username, username, 22),
+    openConversation,
+    labelFor: (key) => (isGroupKey(key) ? groupForKey(key)?.name ?? "group" : key),
+  });
 
   // Admin status is discovered, not stored: the only signal is whether the
   // admin API answers, so a non-admin never sees the panel exists.

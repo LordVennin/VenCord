@@ -57,12 +57,28 @@ GitHub → repo Settings → rename `VenCord` → `venpoint`. Old clone URLs
 redirect, so the server's `git pull` keeps working; update the remote at
 your leisure: `git -C /opt/venpoint/app remote set-url origin https://github.com/LordVennin/venpoint.git`.
 
+## Adding voice calls to an existing server
+
+`setup.sh` is idempotent — voice arrived after the first deploy, so just:
+
+```bash
+cd /opt/venpoint/app && git pull --ff-only
+bash deploy/setup.sh
+```
+
+This installs the pinned LiveKit build, generates its API key/secret into
+`/etc/venpoint/livekit.yaml` (and appends them to `venpoint.env`), starts the
+`livekit` service, and routes `wss://<domain>/livekit` through Caddy. The
+firewall ports (7881/tcp, 50000-60000/udp) were already open from the first
+run. Verify with `systemctl status livekit` and a test call between two
+browsers.
+
 ## Day-2 operations
 
 | Task | Command (as root) |
 |---|---|
 | Ship the latest main | `bash /opt/venpoint/app/deploy/update.sh` |
-| Logs (live) | `journalctl -u venpoint -f` |
+| Logs (live) | `journalctl -u venpoint -f` (app) / `journalctl -u livekit -f` (calls) |
 | Restart app | `systemctl restart venpoint` |
 | Change invite code | edit `/etc/venpoint/venpoint.env`, restart |
 | Backups | nightly 03:17 UTC → `/var/backups/venpoint` (14-day retention) |
