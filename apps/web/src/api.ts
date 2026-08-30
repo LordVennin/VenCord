@@ -202,6 +202,10 @@ export class ApiClient {
     return this.request("POST", "/calls/token", { conversation });
   }
 
+  getActiveCalls(): Promise<{ calls: Array<{ conversation: string; participants: number }> }> {
+    return this.request("GET", "/calls/active");
+  }
+
   muteConversation(key: string, until?: string): Promise<MuteState> {
     return this.request("PUT", `/mutes/${encodeURIComponent(key)}`, { until: until ?? null });
   }

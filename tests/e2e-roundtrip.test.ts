@@ -1432,6 +1432,10 @@ test("call tokens follow the messaging consent rules", async () => {
     // Config reports enabled.
     assert.equal((await call(rita, "GET", "/calls/config")).body.enabled, true);
 
+    // No SFU is actually running here: live-call presence degrades to empty
+    // rather than erroring.
+    assert.deepEqual((await call(rita, "GET", "/calls/active")).body.calls, []);
+
     // Strangers cannot call; unknown users get the same answer (no enumeration).
     assert.equal((await call(rita, "POST", "/calls/token", { conversation: "sven" })).status, 403);
     assert.equal((await call(rita, "POST", "/calls/token", { conversation: "ghost_nobody" })).status, 403);

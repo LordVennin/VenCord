@@ -932,3 +932,63 @@ input:focus {
     max-height: 40vh;
   }
 }
+
+.msg-link {
+  color: #00a8fc;
+  word-break: break-all;
+}
+
+.msg.mine .msg-link {
+  color: #cfe2ff;
+}
+
+.call-live-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  background: rgba(35, 165, 90, 0.15);
+  border-bottom: 1px solid var(--bg);
+  color: #23a55a;
+  font-size: 14px;
+}
+
+.call-live-bar button {
+  background: #23a55a;
+  color: #fff;
+}
+
+.call-mark {
+  color: #23a55a;
+  font-size: 13px;
+}
+
+.call-devices {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 8px 2px 2px;
+}
+
+.call-device {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.call-device select {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--bg);
+  border-radius: 4px;
+  padding: 4px 6px;
+  max-width: 240px;
+  font-size: 13px;
+}
+
+button.ghost.active {
+  color: var(--text);
+  background: var(--panel);
+}

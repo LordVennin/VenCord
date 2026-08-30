@@ -6,6 +6,16 @@ import { Room, RoomEvent, Track } from "livekit-client";
 // call bar patches itself in place, and only join/leave (which change the
 // header button and layout) escalate to a full render via onMajorChange.
 //
+// The bar is split into slots with different lifetimes:
+//   chips + controls  -> rebuilt on every event (cheap, stateless)
+//   device pickers    -> rebuilt only when toggled (an open <select> must
+//                        not be yanked out from under the user)
+//   screen share      -> rebuilt only when the TRACK changes; the <video>
+//                        element is attached exactly once per track, because
+//                        re-attaching forces a wait for the next keyframe —
+//                        that was visible as a black flicker every time the
+//                        speaking indicator updated.
+//
 // Media is DTLS-SRTP encrypted client<->SFU; the server forwards packets and
 // never records. (Full E2EE via insertable streams is a planned follow-up.)
 
@@ -16,11 +26,22 @@ type CallHooks = {
   labelFor: (conversationKey: string) => string;
 };
 
+const MIC_DEVICE_KEY = "venpoint.call.mic";
+const OUTPUT_DEVICE_KEY = "venpoint.call.output";
+
 let hooks: CallHooks | null = null;
 let active: { conversationKey: string; room: Room } | null = null;
 let audioSink: HTMLElement | null = null;
-let mountedBar: HTMLElement | null = null;
 let lastError = "";
+
+let mountedBar: HTMLElement | null = null;
+let chipsSlot: HTMLElement | null = null;
+let controlsSlot: HTMLElement | null = null;
+let devicesSlot: HTMLElement | null = null;
+let shareSlot: HTMLElement | null = null;
+let showDevices = false;
+let shareTrackSid: string | null = null;
+let shareVideo: HTMLMediaElement | null = null;
 
 export function initCalls(callHooks: CallHooks): void {
   hooks = callHooks;
@@ -28,6 +49,26 @@ export function initCalls(callHooks: CallHooks): void {
 
 export function activeCallKey(): string | null {
   return active?.conversationKey ?? null;
+}
+
+function savedDevice(key: string): string | undefined {
+  try {
+    return localStorage.getItem(key) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function rememberDevice(key: string, deviceId: string): void {
+  try {
+    localStorage.setItem(key, deviceId);
+  } catch {
+    // per-browser convenience only
+  }
+}
+
+function canPickOutput(): boolean {
+  return "setSinkId" in HTMLMediaElement.prototype;
 }
 
 function ensureAudioSink(): HTMLElement {
@@ -41,18 +82,17 @@ function ensureAudioSink(): HTMLElement {
   return audioSink;
 }
 
-function refreshBar(): void {
-  if (mountedBar?.isConnected && active) {
-    const rebuilt = buildCallBar();
-    mountedBar.replaceWith(rebuilt);
-    mountedBar = rebuilt;
-  }
-}
-
 function cleanup(): void {
   audioSink?.replaceChildren();
   active = null;
   mountedBar = null;
+  chipsSlot = null;
+  controlsSlot = null;
+  devicesSlot = null;
+  shareSlot = null;
+  showDevices = false;
+  shareTrackSid = null;
+  shareVideo = null;
   hooks?.onMajorChange();
 }
 
@@ -62,7 +102,14 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
   }
 
   lastError = "";
-  const room = new Room({ adaptiveStream: true, dynacast: true });
+  const savedMic = savedDevice(MIC_DEVICE_KEY);
+  const savedOutput = savedDevice(OUTPUT_DEVICE_KEY);
+  const room = new Room({
+    adaptiveStream: true,
+    dynacast: true,
+    ...(savedMic ? { audioCaptureDefaults: { deviceId: savedMic } } : {}),
+    ...(savedOutput && canPickOutput() ? { audioOutput: { deviceId: savedOutput } } : {}),
+  });
 
   room
     .on(RoomEvent.TrackSubscribed, (track) => {
@@ -121,33 +168,6 @@ export function isAloneInCall(): boolean {
   return active !== null && active.room.remoteParticipants.size === 0;
 }
 
-function screenShare(): { element: HTMLElement; identity: string; local: boolean } | null {
-  if (!active) {
-    return null;
-  }
-
-  for (const participant of active.room.remoteParticipants.values()) {
-    const publication = participant.getTrackPublication(Track.Source.ScreenShare);
-
-    if (publication?.track && publication.isSubscribed) {
-      const video = publication.track.attach();
-      video.classList.add("screen-share-video");
-      return { element: video, identity: participant.identity, local: false };
-    }
-  }
-
-  const own = active.room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
-
-  if (own?.track) {
-    const video = own.track.attach();
-    video.classList.add("screen-share-video");
-    video.muted = true; // never monitor our own share audio
-    return { element: video, identity: "you", local: true };
-  }
-
-  return null;
-}
-
 function el(tag: string, className: string, ...children: Array<Node | string>): HTMLElement {
   const node = document.createElement(tag);
 
@@ -159,48 +179,169 @@ function el(tag: string, className: string, ...children: Array<Node | string>): 
   return node;
 }
 
-function buildCallBar(): HTMLElement {
-  const call = active;
+// ---------------------------------------------------------------------------
+// Screen share slot — stable across speaking updates
+// ---------------------------------------------------------------------------
 
-  if (!call || !hooks) {
-    return el("div", "");
+function findShareTrack(): { track: Track; sid: string; identity: string; local: boolean } | null {
+  if (!active) {
+    return null;
   }
 
-  const room = call.room;
-  const bar = el("div", "call-bar");
+  for (const participant of active.room.remoteParticipants.values()) {
+    const publication = participant.getTrackPublication(Track.Source.ScreenShare);
 
-  const everyone = [room.localParticipant, ...room.remoteParticipants.values()];
-  const strip = el("div", "call-participants");
+    if (publication?.track && publication.isSubscribed) {
+      return { track: publication.track, sid: publication.trackSid, identity: participant.identity, local: false };
+    }
+  }
 
-  for (const participant of everyone) {
+  const own = active.room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
+
+  if (own?.track) {
+    return { track: own.track, sid: own.trackSid, identity: "you", local: true };
+  }
+
+  return null;
+}
+
+function syncShareSlot(): void {
+  if (!shareSlot) {
+    return;
+  }
+
+  const share = findShareTrack();
+
+  if ((share?.sid ?? null) === shareTrackSid) {
+    return; // same track (or still none): leave the playing <video> alone
+  }
+
+  shareVideo?.remove();
+  shareVideo = null;
+  shareTrackSid = share?.sid ?? null;
+  shareSlot.replaceChildren();
+
+  if (share) {
+    shareVideo = share.track.attach();
+    shareVideo.classList.add("screen-share-video");
+
+    if (share.local) {
+      shareVideo.muted = true; // never monitor our own share audio
+    }
+
+    shareSlot.append(
+      el(
+        "div",
+        "screen-share-panel",
+        el("div", "meta", share.local ? "You are sharing your screen" : `Watching ${share.identity}'s screen`),
+        shareVideo
+      )
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Device picker slot — stable unless toggled
+// ---------------------------------------------------------------------------
+
+async function rebuildDevicesSlot(): Promise<void> {
+  if (!devicesSlot || !active) {
+    return;
+  }
+
+  if (!showDevices) {
+    devicesSlot.replaceChildren();
+    return;
+  }
+
+  const room = active.room;
+  const row = el("div", "call-devices");
+
+  const addSelect = async (kind: MediaDeviceKind, label: string, storageKey: string) => {
+    const devices = await Room.getLocalDevices(kind, true);
+
+    if (devices.length === 0) {
+      return;
+    }
+
+    const select = document.createElement("select");
+    const activeId = room.getActiveDevice(kind) ?? savedDevice(storageKey);
+
+    for (const device of devices) {
+      const option = document.createElement("option");
+      option.value = device.deviceId;
+      option.textContent = device.label || `${label} ${select.options.length + 1}`;
+      option.selected = device.deviceId === activeId;
+      select.append(option);
+    }
+
+    select.addEventListener("change", () => {
+      rememberDevice(storageKey, select.value);
+      void room.switchActiveDevice(kind, select.value).catch((error) => {
+        console.warn(`Switching ${kind} failed:`, error);
+      });
+    });
+
+    row.append(el("label", "call-device", el("span", "meta", label), select));
+  };
+
+  await addSelect("audioinput", "Microphone", MIC_DEVICE_KEY);
+
+  // Firefox has no setSinkId: output follows the OS default there.
+  if (canPickOutput()) {
+    await addSelect("audiooutput", "Output", OUTPUT_DEVICE_KEY);
+  }
+
+  devicesSlot.replaceChildren(row);
+}
+
+// ---------------------------------------------------------------------------
+// Chips + controls — rebuilt on every event
+// ---------------------------------------------------------------------------
+
+function refreshBar(): void {
+  if (!mountedBar?.isConnected || !active || !chipsSlot || !controlsSlot || !hooks) {
+    return;
+  }
+
+  const room = active.room;
+
+  const chips: HTMLElement[] = [];
+
+  for (const participant of [room.localParticipant, ...room.remoteParticipants.values()]) {
     const isLocal = participant === room.localParticipant;
     const micPublication = participant.getTrackPublication(Track.Source.Microphone);
     const micOff = !micPublication || micPublication.isMuted;
-    const chip = el(
-      "span",
-      `call-chip${participant.isSpeaking ? " speaking" : ""}`,
-      hooks.avatarFor(participant.identity),
-      el("span", "", isLocal ? "you" : participant.identity),
-      micOff ? el("span", "call-mic-off", "🎙️̸") : ""
+    chips.push(
+      el(
+        "span",
+        `call-chip${participant.isSpeaking ? " speaking" : ""}`,
+        hooks.avatarFor(participant.identity),
+        el("span", "", isLocal ? "you" : participant.identity),
+        micOff ? el("span", "call-mic-off", "🎙️̸") : ""
+      )
     );
-    strip.append(chip);
   }
 
-  const controls = el("div", "call-controls");
+  chipsSlot.replaceChildren(...chips);
+
+  const controls: HTMLElement[] = [];
 
   const micOn = room.localParticipant.isMicrophoneEnabled;
-  const muteButton = el("button", "ghost", micOn ? "Mute" : "Unmute") as HTMLButtonElement;
+  const muteButton = el("button", "ghost", micOn ? "Mute" : "Unmute");
   muteButton.addEventListener("click", () => {
-    muteButton.disabled = true;
+    (muteButton as HTMLButtonElement).disabled = true;
     void room.localParticipant.setMicrophoneEnabled(!micOn).then(refreshBar, refreshBar);
   });
-  controls.append(muteButton);
+  controls.push(muteButton);
 
   if (typeof navigator.mediaDevices?.getDisplayMedia === "function") {
     const sharing = room.localParticipant.isScreenShareEnabled;
-    const shareButton = el("button", "ghost", sharing ? "Stop sharing" : "Share screen") as HTMLButtonElement;
+    const shareButton = el("button", "ghost", sharing ? "Stop sharing" : "Share screen");
     shareButton.addEventListener("click", () => {
-      shareButton.disabled = true;
+      (shareButton as HTMLButtonElement).disabled = true;
+      // audio:true asks the browser to include tab/system audio where the
+      // OS supports it (tab shares everywhere; whole-screen on Windows).
       void room.localParticipant
         .setScreenShareEnabled(!sharing, { audio: true })
         .then(refreshBar)
@@ -213,39 +354,30 @@ function buildCallBar(): HTMLElement {
           refreshBar();
         });
     });
-    controls.append(shareButton);
+    controls.push(shareButton);
   }
+
+  const devicesButton = el("button", `ghost${showDevices ? " active" : ""}`, "🎧");
+  devicesButton.setAttribute("title", "Audio devices");
+  devicesButton.addEventListener("click", () => {
+    showDevices = !showDevices;
+    void rebuildDevicesSlot();
+    refreshBar();
+  });
+  controls.push(devicesButton);
 
   if (!room.canPlaybackAudio) {
     const unblock = el("button", "", "Enable audio");
     unblock.addEventListener("click", () => void room.startAudio().then(refreshBar, refreshBar));
-    controls.append(unblock);
+    controls.push(unblock);
   }
 
   const leaveButton = el("button", "danger", "Leave");
   leaveButton.addEventListener("click", () => void leaveCall());
-  controls.append(leaveButton);
+  controls.push(leaveButton);
 
-  bar.append(el("div", "call-top", strip, controls));
-
-  if (lastError) {
-    bar.append(el("div", "call-error", lastError));
-  }
-
-  const share = screenShare();
-
-  if (share) {
-    bar.append(
-      el(
-        "div",
-        "screen-share-panel",
-        el("div", "meta", share.local ? "You are sharing your screen" : `Watching ${share.identity}'s screen`),
-        share.element
-      )
-    );
-  }
-
-  return bar;
+  controlsSlot.replaceChildren(...controls);
+  syncShareSlot();
 }
 
 // Mounted by the chat view when the on-screen conversation has the active
@@ -255,7 +387,28 @@ export function renderCallBar(conversationKey: string): HTMLElement | null {
     return null;
   }
 
-  mountedBar = buildCallBar();
+  chipsSlot = el("div", "call-participants");
+  controlsSlot = el("div", "call-controls");
+  devicesSlot = el("div", "call-devices-slot");
+  shareSlot = el("div", "share-slot");
+  shareTrackSid = null; // full mount: the share panel re-attaches once
+  shareVideo = null;
+
+  mountedBar = el(
+    "div",
+    "call-bar",
+    el("div", "call-top", chipsSlot, controlsSlot),
+    devicesSlot,
+    ...(lastError ? [el("div", "call-error", lastError)] : []),
+    shareSlot
+  );
+
+  // Populate once the bar is in the DOM (refreshBar checks isConnected).
+  queueMicrotask(() => {
+    refreshBar();
+    void rebuildDevicesSlot();
+  });
+
   return mountedBar;
 }
 

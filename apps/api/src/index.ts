@@ -28,7 +28,7 @@ import {
   validateSignalBundleInput,
 } from "./models/prekeys.ts";
 import { BlobQuotaError, BlobRepository, MAX_BLOB_BYTES } from "./models/blobs.ts";
-import { loadCallsConfig, mintCallToken, roomForDm, roomForGroup } from "./calls.ts";
+import { fetchLiveRooms, loadCallsConfig, mintCallToken, roomForDm, roomForGroup, type LiveRoom } from "./calls.ts";
 import { PushService, PushValidationError, validatePushSubscription } from "./push.ts";
 import { MuteRepository, MuteValidationError, parseMuteUntil, validateConversationKey } from "./models/mutes.ts";
 import { GroupRepository, GroupValidationError, MAX_GROUP_MEMBERS, validateGroupName } from "./models/groups.ts";
@@ -1104,6 +1104,55 @@ route("GET", "/push/public-key", ({ res }) => {
 // process, it flows through the SFU. Who may join which room reuses the same
 // consent rules as messaging.
 // ---------------------------------------------------------------------------
+
+// Live rooms are polled by every open client; one 3-second cache keeps that
+// a single LiveKit round-trip regardless of how many clients ask.
+let liveRoomsCache: { at: number; rooms: LiveRoom[] } = { at: 0, rooms: [] };
+
+async function getLiveRooms(): Promise<LiveRoom[]> {
+  const config = loadCallsConfig();
+
+  if (!config) {
+    return [];
+  }
+
+  if (Date.now() - liveRoomsCache.at > 3000) {
+    liveRoomsCache = { at: Date.now(), rooms: await fetchLiveRooms(config) };
+  }
+
+  return liveRoomsCache.rooms;
+}
+
+route("GET", "/calls/active", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  // Only conversations this user belongs to are visible — the same rule as
+  // everything else. A live room they are not part of does not exist to them.
+  const calls: Array<{ conversation: string; participants: number }> = [];
+
+  for (const room of await getLiveRooms()) {
+    if (room.name.startsWith("group:")) {
+      const groupId = room.name.slice("group:".length);
+
+      if (groups.isMember(groupId, session.userId)) {
+        calls.push({ conversation: `group:${groupId}`, participants: room.participants });
+      }
+    } else if (room.name.startsWith("dm:")) {
+      const pair = room.name.slice("dm:".length).split("|");
+
+      if (pair.includes(session.username)) {
+        const other = pair[0] === session.username ? pair[1] : pair[0];
+        calls.push({ conversation: other, participants: room.participants });
+      }
+    }
+  }
+
+  sendJson(res, 200, { calls });
+});
 
 route("GET", "/calls/config", ({ req, res }) => {
   const session = requireActiveSession(req, res);

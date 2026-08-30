@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
-import { mintCallToken, roomForDm, roomForGroup } from "./calls.ts";
+import { mintCallToken, mintRoomListToken, roomForDm, roomForGroup } from "./calls.ts";
 
 const config = { apiKey: "test-key", apiSecret: "test-secret", wsUrl: "ws://127.0.0.1:7880" };
 
@@ -38,4 +38,11 @@ test("dm room name is order-independent; group room is keyed by id", () => {
   assert.equal(roomForDm("zoe", "abe"), roomForDm("abe", "zoe"));
   assert.equal(roomForDm("abe", "zoe"), "dm:abe|zoe");
   assert.equal(roomForGroup("g42"), "group:g42");
+});
+
+test("room-list token grants listing only", () => {
+  const token = mintRoomListToken(config, 1_700_000_000);
+  const claims = decodeSegment(token.split(".")[1]) as Record<string, any>;
+  assert.deepEqual(claims.video, { roomList: true });
+  assert.equal(claims.exp - 1_700_000_000, 60);
 });

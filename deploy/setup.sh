@@ -155,6 +155,11 @@ ENVEOF
   echo "Added LiveKit credentials to $ENV_FILE."
 fi
 
+# Presence queries (which rooms are live) go server-to-server on loopback.
+if ! grep -q '^LIVEKIT_HTTP_URL=' "$ENV_FILE"; then
+  echo 'LIVEKIT_HTTP_URL=http://127.0.0.1:7880' >> "$ENV_FILE"
+fi
+
 install -m 644 deploy/livekit.service /etc/systemd/system/livekit.service
 systemctl daemon-reload
 systemctl enable --now livekit

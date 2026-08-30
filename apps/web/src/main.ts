@@ -70,6 +70,98 @@ let isAdminUser = false;
 let callsEnabled = false;
 // One-shot error from the last call attempt, shown once in the chat view.
 let callNotice = "";
+// conversationKey -> participant count for calls currently live on the SFU.
+let activeCalls: Record<string, number> = {};
+let activeCallsTimer: number | null = null;
+
+async function pollActiveCalls(): Promise<void> {
+  if (!callsEnabled || !api.isAuthenticated) {
+    return;
+  }
+
+  try {
+    const { calls } = await api.getActiveCalls();
+    const next: Record<string, number> = {};
+
+    for (const call of calls) {
+      next[call.conversation] = call.participants;
+    }
+
+    if (JSON.stringify(next) !== JSON.stringify(activeCalls)) {
+      activeCalls = next;
+      await renderMain();
+    }
+  } catch {
+    // presence is best-effort; the next poll retries
+  }
+}
+
+function startActiveCallsPolling(): void {
+  if (activeCallsTimer !== null) {
+    return;
+  }
+
+  activeCallsTimer = window.setInterval(() => {
+    if (!document.hidden) {
+      void pollActiveCalls();
+    }
+  }, 10_000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      void pollActiveCalls();
+    }
+  });
+}
+
+// Two soft beeps for an incoming call — no asset, no loop, and silently
+// nothing if the browser's autoplay policy objects.
+function playRingChime(): void {
+  try {
+    const ctx = new AudioContext();
+    const beep = (frequency: number, at: number, duration: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.frequency.value = frequency;
+      osc.type = "sine";
+      gain.gain.setValueAtTime(0, ctx.currentTime + at);
+      gain.gain.linearRampToValueAtTime(0.12, ctx.currentTime + at + 0.02);
+      gain.gain.linearRampToValueAtTime(0, ctx.currentTime + at + duration);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(ctx.currentTime + at);
+      osc.stop(ctx.currentTime + at + duration + 0.05);
+    };
+    beep(880, 0, 0.18);
+    beep(660, 0.24, 0.3);
+    window.setTimeout(() => void ctx.close(), 1200);
+  } catch {
+    // no audio is fine
+  }
+}
+
+// Shared by the header button and the "call in progress" join bar.
+async function startOrJoinCall(peer: ApiUser): Promise<void> {
+  const conversationKey = peer.username;
+
+  try {
+    const grant = await api.getCallToken(conversationKey);
+    await joinCall(conversationKey, grant.wsUrl, grant.token);
+
+    if (isAloneInCall()) {
+      // First one in announces the call through the normal encrypted path;
+      // failure to announce never blocks the call itself.
+      await sendPayloadTo(peer, { v: 1, kind: "call", action: "start" }, { text: "📞 started a call" }).catch(
+        (error) => console.warn("Call announcement failed:", error)
+      );
+    }
+
+    void pollActiveCalls();
+    await renderMain();
+  } catch (error) {
+    console.error("Call failed:", error);
+    callNotice = error instanceof Error ? error.message : "Could not join the call.";
+    await renderMain();
+  }
+}
 let showAdminPanel = false;
 let showSettings = false;
 // Narrow screens show one pane at a time: the contact list, or the open
@@ -107,6 +199,36 @@ function el<K extends keyof HTMLElementTagNameMap>(
 
   node.append(...children);
   return node;
+}
+
+// Message text is built as DOM text nodes (never HTML), so linkifying only
+// upgrades http(s) substrings into real anchors — the scheme match means a
+// crafted message can never smuggle javascript: or data: URLs into an href.
+const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/g;
+
+function linkifyText(text: string): DocumentFragment {
+  const fragment = document.createDocumentFragment();
+  let last = 0;
+
+  for (const match of text.matchAll(URL_PATTERN)) {
+    const start = match.index ?? 0;
+    fragment.append(text.slice(last, start));
+
+    // Trailing sentence punctuation belongs to the sentence, not the URL.
+    let url = match[0];
+    let trailing = "";
+
+    while (/[),.;:!?\]]$/.test(url)) {
+      trailing = url.slice(-1) + trailing;
+      url = url.slice(0, -1);
+    }
+
+    fragment.append(el("a", { href: url, target: "_blank", rel: "noopener noreferrer", class: "msg-link" }, url), trailing);
+    last = start + match[0].length;
+  }
+
+  fragment.append(text.slice(last));
+  return fragment;
 }
 
 function defaultDeviceName(): string {
@@ -676,6 +798,15 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
             text: groupTag ? `${message.senderUsername}: 📞 started a call` : "📞 started a call",
             sender: message.senderUsername,
           });
+
+          if (!isConversationMuted(conversationKey)) {
+            playRingChime();
+          }
+
+          // Show the live-call bar promptly: once now, once after the SFU
+          // has definitely registered the caller.
+          void pollActiveCalls();
+          window.setTimeout(() => void pollActiveCalls(), 3000);
         } else {
           // The conversation a message belongs to comes from INSIDE the
           // ratchet: a group tag there is authenticated by the sender, so the
@@ -1371,6 +1502,9 @@ async function renderMain(): Promise<void> {
             ),
             ...(status ? [el("span", { class: "contact-status" }, status)] : [])
           ),
+          ...(activeCalls[contact.username]
+            ? [el("span", { class: "call-mark", title: "Call in progress" }, "📞")]
+            : []),
           ...(contactMuted ? [el("span", { class: "muted-mark", title: "Muted" }, "🔕")] : []),
           // A muted conversation still counts unread — muting silences the
           // buzz, not the message — but the badge is dimmed to match.
@@ -1988,7 +2122,7 @@ async function renderMain(): Promise<void> {
       );
 
       if (!entry.attachment) {
-        bubble.append(entry.text);
+        bubble.append(linkifyText(entry.text));
         return bubble;
       }
 
@@ -2262,29 +2396,12 @@ async function renderMain(): Promise<void> {
       );
       button.addEventListener("click", () => {
         button.disabled = true;
-        void (async () => {
-          if (inThisCall) {
-            await leaveCall();
-            return;
-          }
 
-          const grant = await api.getCallToken(conversationKey);
-          await joinCall(conversationKey, grant.wsUrl, grant.token);
-
-          if (isAloneInCall()) {
-            // First one in announces the call through the normal encrypted
-            // path; failure to announce never blocks the call itself.
-            await sendPayloadTo(activePeer!, { v: 1, kind: "call", action: "start" }, { text: "📞 started a call" }).catch(
-              (error) => console.warn("Call announcement failed:", error)
-            );
-          }
-
-          await renderMain();
-        })().catch(async (error) => {
-          console.error("Call failed:", error);
-          callNotice = error instanceof Error ? error.message : "Could not join the call.";
-          await renderMain();
-        });
+        if (inThisCall) {
+          void leaveCall();
+        } else {
+          void startOrJoinCall(activePeer!);
+        }
       });
       callButton = button;
     }
@@ -2318,6 +2435,25 @@ async function renderMain(): Promise<void> {
 
     if (callBar) {
       extras.push(callBar);
+    }
+
+    // A call is live in this conversation and we're not in it: offer to join.
+    const liveHere = activeCalls[activePeer.username];
+
+    if (callsEnabled && liveHere && activeCallKey() !== activePeer.username) {
+      const joinButton = el("button", {}, "Join");
+      joinButton.addEventListener("click", () => {
+        joinButton.disabled = true;
+        void startOrJoinCall(activePeer!);
+      });
+      extras.push(
+        el(
+          "div",
+          { class: "call-live-bar" },
+          el("span", {}, `📞 Call in progress · ${liveHere} in call`),
+          joinButton
+        )
+      );
     }
 
     if (callNotice) {
@@ -2610,6 +2746,11 @@ async function bootstrapSession(): Promise<void> {
     openConversation,
     labelFor: (key) => (isGroupKey(key) ? groupForKey(key)?.name ?? "group" : key),
   });
+
+  if (callsEnabled) {
+    void pollActiveCalls();
+    startActiveCallsPolling();
+  }
 
   // Admin status is discovered, not stored: the only signal is whether the
   // admin API answers, so a non-admin never sees the panel exists.
