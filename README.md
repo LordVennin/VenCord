@@ -311,6 +311,15 @@ Requirements for any host: Node ≥ 22.5 (for `node:sqlite`) if running without 
 persistent disk, and no idle spin-down (sleeping hosts kill the event stream and cold-start
 every conversation). Serverless platforms don't fit this app.
 
+## Desktop app
+
+[`desktop/`](desktop/) holds a thin Electron shell around the hosted web app —
+same server, same accounts. It exists chiefly for **screen sharing with system
+audio**, which browsers cannot do everywhere (never on Firefox or Linux):
+Windows gets OS loopback capture automatically, Linux captures the
+PipeWire/Pulse monitor. It is deliberately not an npm workspace so server
+builds and CI never download Electron; see its [README](desktop/README.md).
+
 ## Tests
 
 ```bash

@@ -1,0 +1,52 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Share your screen</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; background: #1e1f22; color: #dbdee1; font: 14px system-ui, sans-serif; }
+    h1 { font-size: 15px; margin: 14px 16px 6px; }
+    .hint { color: #949ba4; font-size: 12px; margin: 0 16px 10px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; padding: 0 16px 16px; }
+    button.source { background: #2b2d31; border: 2px solid transparent; border-radius: 8px; padding: 8px; cursor: pointer; color: inherit; text-align: left; }
+    button.source:hover, button.source:focus { border-color: #5865f2; outline: none; }
+    .source img { width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #000; border-radius: 4px; }
+    .source .name { display: block; margin-top: 6px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .empty { padding: 24px 16px; color: #949ba4; }
+  </style>
+</head>
+<body>
+  <h1>Share your screen</h1>
+  <p class="hint">Pick a screen or a window. Close this window to cancel.</p>
+  <div class="grid" id="grid"><div class="empty">Loading…</div></div>
+  <script>
+    window.sharePicker.getSources().then((sources) => {
+      const grid = document.getElementById("grid");
+      grid.replaceChildren();
+
+      if (sources.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = "Nothing available to share.";
+        grid.append(empty);
+        return;
+      }
+
+      for (const source of sources) {
+        const button = document.createElement("button");
+        button.className = "source";
+        const img = document.createElement("img");
+        img.src = source.thumbnail;
+        img.alt = "";
+        const name = document.createElement("span");
+        name.className = "name";
+        name.textContent = (source.kind === "screen" ? "🖥️ " : "🪟 ") + source.name;
+        button.append(img, name);
+        button.addEventListener("click", () => window.sharePicker.choose(source.id));
+        grid.append(button);
+      }
+    });
+  </script>
+</body>
+</html>

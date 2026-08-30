@@ -1,0 +1,46 @@
+{
+  "name": "venpoint-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Venpoint desktop app",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist:linux": "electron-builder --linux",
+    "dist:win": "electron-builder --win"
+  },
+  "devDependencies": {
+    "electron": "^44.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "fyi.venpoint.desktop",
+    "productName": "Venpoint",
+    "files": [
+      "main.js",
+      "preload.js",
+      "picker/**"
+    ],
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Network",
+      "icon": "build/icon.png",
+      "syncDesktopName": true
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": true,
+      "deleteAppDataOnUninstall": false
+    },
+    "publish": null
+  },
+  "desktopName": "venpoint.desktop"
+}

@@ -46,6 +46,71 @@ let showDevices = false;
 // which shows as a black flash.
 const sharePanels = new Map<string, { panel: HTMLElement; meta: HTMLElement }>();
 let shareIndex = 0;
+// Linux desktop app: system audio captured from the Pulse/PipeWire monitor
+// device and published alongside the screen share (see maybeAddMonitorAudio).
+let monitorAudioTrack: MediaStreamTrack | null = null;
+
+function desktopPlatform(): string | null {
+  const marker = (window as { venpointDesktop?: { platform?: string } }).venpointDesktop;
+  return typeof marker?.platform === "string" ? marker.platform : null;
+}
+
+// In the desktop shell on Linux, browsers can't attach audio to a display
+// capture — but Pulse/PipeWire expose every output as a recordable
+// "Monitor of …" input. Capture that and publish it as the share's audio.
+// Best-effort by design: no monitor device (odd audio setup) means the
+// share is simply video-only, exactly as before.
+async function maybeAddMonitorAudio(room: Room): Promise<void> {
+  if (desktopPlatform() !== "linux" || monitorAudioTrack) {
+    return;
+  }
+
+  if (room.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio)?.track) {
+    return; // the capture already came with audio
+  }
+
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const monitor = devices.find((device) => device.kind === "audioinput" && /monitor/i.test(device.label));
+
+    if (!monitor) {
+      return;
+    }
+
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        deviceId: { exact: monitor.deviceId },
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+    });
+    const track = stream.getAudioTracks()[0];
+
+    if (!track) {
+      return;
+    }
+
+    monitorAudioTrack = track;
+    await room.localParticipant.publishTrack(track, { source: Track.Source.ScreenShareAudio });
+    refreshBar();
+  } catch (error) {
+    console.warn("Monitor audio capture failed; sharing without sound.", error);
+  }
+}
+
+function dropMonitorAudio(room: Room | null): void {
+  const track = monitorAudioTrack;
+  monitorAudioTrack = null;
+
+  if (track) {
+    track.stop();
+
+    if (room) {
+      void room.localParticipant.unpublishTrack(track).catch(() => {});
+    }
+  }
+}
 
 export function initCalls(callHooks: CallHooks): void {
   hooks = callHooks;
@@ -97,6 +162,7 @@ function cleanup(): void {
   showDevices = false;
   sharePanels.clear();
   shareIndex = 0;
+  dropMonitorAudio(null);
   hooks?.onMajorChange();
 }
 
@@ -136,7 +202,13 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
     .on(RoomEvent.TrackMuted, refreshBar)
     .on(RoomEvent.TrackUnmuted, refreshBar)
     .on(RoomEvent.LocalTrackPublished, refreshBar)
-    .on(RoomEvent.LocalTrackUnpublished, refreshBar)
+    .on(RoomEvent.LocalTrackUnpublished, (publication) => {
+      if (publication.source === Track.Source.ScreenShare) {
+        dropMonitorAudio(room);
+      }
+
+      refreshBar();
+    })
     .on(RoomEvent.AudioPlaybackStatusChanged, refreshBar)
     .on(RoomEvent.Disconnected, cleanup);
 
@@ -218,8 +290,18 @@ function localShareHasAudio(): boolean {
 }
 
 function noAudioHint(): string {
+  const desktop = desktopPlatform();
+
+  if (desktop === "linux") {
+    return "You are sharing without audio — no system audio source was found (is PipeWire or PulseAudio running?)";
+  }
+
+  if (desktop) {
+    return "You are sharing without audio — system audio capture failed on this machine";
+  }
+
   if (navigator.userAgent.includes("Firefox")) {
-    return "You are sharing without audio — Firefox cannot capture screen audio; use Chrome or Edge for shares with sound";
+    return "You are sharing without audio — Firefox cannot capture screen audio; use Chrome or Edge (or the desktop app) for shares with sound";
   }
 
   return "You are sharing without audio — for sound, share a tab (or entire screen on Windows) and tick the share-audio checkbox at the bottom of the picker";
@@ -424,7 +506,15 @@ function refreshBar(): void {
       // OS supports it (tab shares everywhere; whole-screen on Windows).
       void room.localParticipant
         .setScreenShareEnabled(!sharing, { audio: true, systemAudio: "include" })
-        .then(refreshBar)
+        .then(() => {
+          if (sharing) {
+            dropMonitorAudio(room);
+          } else {
+            void maybeAddMonitorAudio(room);
+          }
+
+          refreshBar();
+        })
         .catch((error) => {
           // Cancelling the OS picker is a normal path, not an error state.
           if (!(error instanceof DOMException && error.name === "NotAllowedError")) {

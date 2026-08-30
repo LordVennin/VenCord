@@ -1,0 +1,187 @@
+// Venpoint desktop shell: a thin Electron wrapper around the hosted web app.
+// It exists for the one thing browsers can't do everywhere — capturing
+// system audio with a screen share — plus native niceties (own window,
+// dock/taskbar identity, OS notifications).
+//
+// Security posture: the renderer is the remote site with no Node access
+// (contextIsolation on, nodeIntegration off, sandboxed). The preload exposes
+// exactly one read-only marker object. Navigation is pinned to the app
+// origin; everything else opens in the system browser.
+const { app, BrowserWindow, desktopCapturer, ipcMain, session, shell } = require("electron");
+const path = require("node:path");
+
+const APP_URL = process.env.VENPOINT_URL ?? "https://venpoint.fyi";
+const APP_ORIGIN = new URL(APP_URL).origin;
+
+let mainWindow = null;
+
+// ---------------------------------------------------------------------------
+// Screen-share source picker. Electron has no built-in picker UI, so a small
+// modal lists screens and windows with thumbnails. Resolves to a source id,
+// or null if the user closes it.
+// ---------------------------------------------------------------------------
+// Pull model: the picker's own script asks for the source list when it is
+// ready (ipc invoke), so there is no send-vs-load ordering to get wrong.
+let pickerSources = [];
+let pickerResolve = null;
+
+ipcMain.handle("share-picker:get-sources", () => pickerSources);
+ipcMain.on("share-picker:choose", (_event, sourceId) => {
+  pickerResolve?.(sourceId ?? null);
+});
+
+function pickShareSource(sources) {
+  return new Promise((resolve) => {
+    pickerSources = sources.map((source) => ({
+      id: source.id,
+      name: source.name,
+      kind: source.id.startsWith("screen:") ? "screen" : "window",
+      thumbnail: source.thumbnail.toDataURL(),
+    }));
+
+    const picker = new BrowserWindow({
+      width: 640,
+      height: 480,
+      parent: mainWindow ?? undefined,
+      modal: true,
+      autoHideMenuBar: true,
+      title: "Share your screen",
+      webPreferences: {
+        preload: path.join(__dirname, "picker", "preload.js"),
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+
+    let settled = false;
+
+    pickerResolve = (value) => {
+      if (!settled) {
+        settled = true;
+        pickerResolve = null;
+        resolve(value);
+      }
+
+      if (!picker.isDestroyed()) {
+        picker.close();
+      }
+    };
+
+    picker.on("closed", () => {
+      if (!settled) {
+        settled = true;
+        pickerResolve = null;
+        resolve(null);
+      }
+    });
+
+    void picker.loadFile(path.join(__dirname, "picker", "picker.html"));
+  });
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1280,
+    height: 860,
+    minWidth: 420,
+    minHeight: 520,
+    autoHideMenuBar: true,
+    backgroundColor: "#1e1f22",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  // Stay on the app origin; anything else (linkified URLs, OAuth pages one
+  // day) belongs in the real browser.
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (!url.startsWith(APP_ORIGIN)) {
+      void shell.openExternal(url);
+      return { action: "deny" };
+    }
+
+    return { action: "allow" };
+  });
+  mainWindow.webContents.on("will-navigate", (event, url) => {
+    if (!url.startsWith(APP_ORIGIN)) {
+      event.preventDefault();
+      void shell.openExternal(url);
+    }
+  });
+
+  void mainWindow.loadURL(APP_URL);
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+  });
+}
+
+app.whenReady().then(() => {
+  // Media/notification permissions: the app origin gets them, nobody else.
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    const allowed = ["media", "notifications", "display-capture", "fullscreen", "clipboard-sanitized-write"];
+    callback(webContents.getURL().startsWith(APP_ORIGIN) && allowed.includes(permission));
+  });
+
+  // getDisplayMedia lands here: our picker chooses the surface, and where
+  // the OS supports it Electron attaches loopback system audio — the whole
+  // reason this shell exists. ('loopback' is Windows-only today; other
+  // platforms fall back to video-only and the web app compensates.)
+  // The OS capturer can transiently report nothing (display-server hiccups,
+  // right after login); a few short retries turn that into a non-event.
+  const getShareSources = async () => {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const sources = await desktopCapturer.getSources({
+        types: ["screen", "window"],
+        thumbnailSize: { width: 320, height: 180 },
+      });
+
+      if (sources.length > 0) {
+        return sources;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+
+    return [];
+  };
+
+  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+    try {
+      const sources = await getShareSources();
+      const chosenId = await pickShareSource(sources);
+      const source = sources.find((candidate) => candidate.id === chosenId);
+
+      if (!source) {
+        callback(null);
+        return;
+      }
+
+      const streams = { video: source };
+
+      if (process.platform === "win32") {
+        streams.audio = "loopback";
+      }
+
+      callback(streams);
+    } catch (error) {
+      console.error("Display media request failed:", error);
+      callback(null);
+    }
+  });
+
+  createWindow();
+
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+});
+
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") {
+    app.quit();
+  }
+});
