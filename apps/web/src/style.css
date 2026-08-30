@@ -992,3 +992,8 @@ button.ghost.active {
   color: var(--text);
   background: var(--panel);
 }
+
+/* Several simultaneous shares: shrink each so both stay on screen. */
+.share-slot.multi .screen-share-video {
+  max-height: 32vh;
+}

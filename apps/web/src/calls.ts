@@ -40,8 +40,11 @@ let controlsSlot: HTMLElement | null = null;
 let devicesSlot: HTMLElement | null = null;
 let shareSlot: HTMLElement | null = null;
 let showDevices = false;
-let shareTrackSid: string | null = null;
-let shareVideo: HTMLMediaElement | null = null;
+// One panel per live share track, keyed by track sid. Panels (and their
+// <video> elements) are created once per track and never rebuilt by the
+// per-event refresh — recreating a playing <video> waits for a keyframe,
+// which shows as a black flash.
+const sharePanels = new Map<string, { panel: HTMLElement; meta: HTMLElement }>();
 
 export function initCalls(callHooks: CallHooks): void {
   hooks = callHooks;
@@ -91,8 +94,7 @@ function cleanup(): void {
   devicesSlot = null;
   shareSlot = null;
   showDevices = false;
-  shareTrackSid = null;
-  shareVideo = null;
+  sharePanels.clear();
   hooks?.onMajorChange();
 }
 
@@ -183,26 +185,34 @@ function el(tag: string, className: string, ...children: Array<Node | string>): 
 // Screen share slot — stable across speaking updates
 // ---------------------------------------------------------------------------
 
-function findShareTrack(): { track: Track; sid: string; identity: string; local: boolean } | null {
+function findShareTracks(): Array<{ track: Track; sid: string; identity: string; local: boolean }> {
   if (!active) {
-    return null;
+    return [];
   }
 
-  for (const participant of active.room.remoteParticipants.values()) {
+  const shares: Array<{ track: Track; sid: string; identity: string; local: boolean }> = [];
+
+  const remotes = [...active.room.remoteParticipants.values()].sort((a, b) => a.identity.localeCompare(b.identity));
+
+  for (const participant of remotes) {
     const publication = participant.getTrackPublication(Track.Source.ScreenShare);
 
     if (publication?.track && publication.isSubscribed) {
-      return { track: publication.track, sid: publication.trackSid, identity: participant.identity, local: false };
+      shares.push({ track: publication.track, sid: publication.trackSid, identity: participant.identity, local: false });
     }
   }
 
   const own = active.room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
 
   if (own?.track) {
-    return { track: own.track, sid: own.trackSid, identity: "you", local: true };
+    shares.push({ track: own.track, sid: own.trackSid, identity: "you", local: true });
   }
 
-  return null;
+  return shares;
+}
+
+function localShareHasAudio(): boolean {
+  return Boolean(active?.room.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio)?.track);
 }
 
 function syncShareSlot(): void {
@@ -210,34 +220,44 @@ function syncShareSlot(): void {
     return;
   }
 
-  const share = findShareTrack();
+  const shares = findShareTracks();
+  const liveSids = new Set(shares.map((share) => share.sid));
 
-  if ((share?.sid ?? null) === shareTrackSid) {
-    return; // same track (or still none): leave the playing <video> alone
+  for (const [sid, entry] of sharePanels) {
+    if (!liveSids.has(sid)) {
+      entry.panel.remove();
+      sharePanels.delete(sid);
+    }
   }
 
-  shareVideo?.remove();
-  shareVideo = null;
-  shareTrackSid = share?.sid ?? null;
-  shareSlot.replaceChildren();
+  for (const share of shares) {
+    let entry = sharePanels.get(share.sid);
 
-  if (share) {
-    shareVideo = share.track.attach();
-    shareVideo.classList.add("screen-share-video");
+    if (!entry) {
+      const video = share.track.attach();
+      video.classList.add("screen-share-video");
 
-    if (share.local) {
-      shareVideo.muted = true; // never monitor our own share audio
+      if (share.local) {
+        video.muted = true; // never monitor our own share audio
+      }
+
+      const meta = el("div", "meta");
+      entry = { panel: el("div", "screen-share-panel", meta, video), meta };
+      sharePanels.set(share.sid, entry);
+      shareSlot.append(entry.panel);
     }
 
-    shareSlot.append(
-      el(
-        "div",
-        "screen-share-panel",
-        el("div", "meta", share.local ? "You are sharing your screen" : `Watching ${share.identity}'s screen`),
-        shareVideo
-      )
-    );
+    // The label is cheap to refresh (text only) and, for our own share,
+    // doubles as guidance when the browser gave us video without audio —
+    // a window share never has audio; entire-screen needs the checkbox.
+    entry.meta.textContent = share.local
+      ? localShareHasAudio()
+        ? "You are sharing your screen (with audio)"
+        : "You are sharing without audio — for sound, share a tab (or entire screen on Windows) and tick the share-audio checkbox"
+      : `Watching ${share.identity}'s screen`;
   }
+
+  shareSlot.classList.toggle("multi", sharePanels.size > 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -343,7 +363,7 @@ function refreshBar(): void {
       // audio:true asks the browser to include tab/system audio where the
       // OS supports it (tab shares everywhere; whole-screen on Windows).
       void room.localParticipant
-        .setScreenShareEnabled(!sharing, { audio: true })
+        .setScreenShareEnabled(!sharing, { audio: true, systemAudio: "include" })
         .then(refreshBar)
         .catch((error) => {
           // Cancelling the OS picker is a normal path, not an error state.
@@ -391,8 +411,7 @@ export function renderCallBar(conversationKey: string): HTMLElement | null {
   controlsSlot = el("div", "call-controls");
   devicesSlot = el("div", "call-devices-slot");
   shareSlot = el("div", "share-slot");
-  shareTrackSid = null; // full mount: the share panel re-attaches once
-  shareVideo = null;
+  sharePanels.clear(); // full mount: panels re-attach once each
 
   mountedBar = el(
     "div",
