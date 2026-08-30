@@ -152,6 +152,9 @@ let systemAudioDetail = "";
 // follow the default: route it straight to the real output device, or the
 // call would land in the capture (echo) and the sharer would hear it twice.
 let captureQuirkHint = "";
+// Why the audio half of the last share attempt failed — shown in the share
+// label so packaged-app users can report the real error, not a guess.
+let shareAudioError = "";
 
 async function routeCallAudioToRealDevice(room: Room): Promise<void> {
   const status = await desktopMarker()?.systemAudioStatus?.().catch(() => null);
@@ -457,7 +460,9 @@ function noAudioHint(): string {
   }
 
   if (desktop) {
-    return "You are sharing without audio — system audio capture failed on this machine";
+    return shareAudioError
+      ? `You are sharing without audio — capture failed: ${shareAudioError}`
+      : "You are sharing without audio — system audio capture failed on this machine";
   }
 
   if (navigator.userAgent.includes("Firefox")) {
@@ -776,6 +781,7 @@ function refreshBar(): void {
       };
 
       lastError = "";
+      shareAudioError = "";
       void startShare(true)
         .then(afterShareChange)
         .catch((error) => {
@@ -789,6 +795,7 @@ function refreshBar(): void {
           // (Windows loopback on some drivers): retry once without audio so
           // video still flows, and say so instead of failing silently.
           console.warn("Share with audio failed; retrying video-only:", error);
+          shareAudioError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 
           if (sharing) {
             refreshBar();
