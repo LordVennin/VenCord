@@ -42,5 +42,10 @@
     },
     "publish": null
   },
-  "desktopName": "venpoint.desktop"
+  "desktopName": "venpoint.desktop",
+  "homepage": "https://venpoint.fyi",
+  "author": {
+    "name": "LordVennin",
+    "email": "stonedoughnut5@gmail.com"
+  }
 }
