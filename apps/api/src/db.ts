@@ -185,6 +185,14 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members (user_id);
   `);
 
+  const groupColumns = db.prepare("PRAGMA table_info(groups)").all() as Array<{ name: string }>;
+
+  if (!groupColumns.some((column) => column.name === "avatar")) {
+    db.exec("ALTER TABLE groups ADD COLUMN avatar BLOB;");
+    db.exec("ALTER TABLE groups ADD COLUMN avatar_type TEXT;");
+    db.exec("ALTER TABLE groups ADD COLUMN avatar_updated_at TEXT;");
+  }
+
   // Friendships: the consent layer for who may contact whom. One row per
   // pair (lower user id first); pending = an open request from requested_by.
   db.exec(`

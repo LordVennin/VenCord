@@ -84,6 +84,7 @@ browsers.
 | Backups | nightly 03:17 UTC → `/var/backups/venpoint` (14-day retention) |
 | Restore a backup | stop app; `gunzip -c api-<stamp>.sqlite.gz > /var/lib/venpoint/api.sqlite`; fix ownership `chown venpoint:venpoint`; start app |
 | Disk/memory check | `df -h /` and `free -m` |
+| Security self-audit | `bash /opt/venpoint/app/deploy/audit.sh` |
 
 Secrets live only in `/etc/venpoint/venpoint.env` (mode 600). Never commit
 that file or paste its contents anywhere.

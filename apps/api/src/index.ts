@@ -998,6 +998,111 @@ route("DELETE", "/groups/:groupId/members/:username", ({ req, res, params }) => 
   sendJson(res, 200, { removed: target.username });
 });
 
+// Group identity (name + picture) is communal: any member may change it, and
+// every member's devices get pinged so the new look lands without a reload.
+function requireMembership(groupId: string, userId: string): void {
+  if (!groups.isMember(groupId, userId)) {
+    throw new HttpError(404, "GROUP_NOT_FOUND", "Group not found.");
+  }
+}
+
+function notifyGroupMembers(groupId: string): void {
+  for (const memberId of groups.memberUserIds(groupId)) {
+    for (const device of devices.listActiveByUserId(memberId)) {
+      eventBus.notify(device.id, `group-profile:${groupId}`);
+    }
+  }
+}
+
+route("PUT", "/groups/:groupId/name", async ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+  requireMembership(groupId, session.userId);
+  const body = asRecord(await readJsonBody(req));
+  const name = validateGroupName(body.name);
+  groups.rename(groupId, name);
+  notifyGroupMembers(groupId);
+  sendJson(res, 200, { group: groups.listForUser(session.userId).find((group) => group.id === groupId) });
+});
+
+route("PUT", "/groups/:groupId/avatar", async ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+  requireMembership(groupId, session.userId);
+  takeRateLimit(`avatar:${session.userId}`, AVATAR_UPLOADS_PER_HOUR, 60 * 60 * 1000);
+  const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+
+  if (!AVATAR_MIME_TYPES.has(mimeType)) {
+    throw new HttpError(400, "UNSUPPORTED_AVATAR_TYPE", "Avatars must be PNG, JPEG, or WebP.");
+  }
+
+  const bytes = await readRawBody(req, MAX_AVATAR_BYTES);
+
+  if (bytes.length === 0) {
+    throw new HttpError(400, "EMPTY_AVATAR", "Avatar body is empty.");
+  }
+
+  groups.setAvatar(groupId, bytes, mimeType);
+  notifyGroupMembers(groupId);
+  sendJson(res, 200, { ok: true });
+});
+
+route("DELETE", "/groups/:groupId/avatar", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+  requireMembership(groupId, session.userId);
+  groups.setAvatar(groupId, null, null);
+  notifyGroupMembers(groupId);
+  sendJson(res, 200, { ok: true });
+});
+
+route("GET", "/groups/:groupId/avatar", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+  requireMembership(groupId, session.userId);
+  const avatar = groups.getAvatar(groupId);
+
+  if (!avatar) {
+    throw new HttpError(404, "NO_AVATAR", "No picture set.");
+  }
+
+  const etag = `"${avatar.updatedAt}"`;
+
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, { ETag: etag });
+    res.end();
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": avatar.mimeType,
+    "Content-Length": avatar.bytes.length,
+    ETag: etag,
+    "Cache-Control": "private, no-cache",
+  });
+  res.end(avatar.bytes);
+});
+
 // The fan-out target list: every other member's active, bundled devices in
 // one round trip, so sending to a group is one fetch + N encrypts + one POST.
 route("GET", "/groups/:groupId/recipients", ({ req, res, params }) => {

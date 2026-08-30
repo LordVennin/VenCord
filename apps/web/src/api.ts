@@ -4,6 +4,7 @@ export type ApiGroup = {
   id: string;
   name: string;
   creatorUserId: string;
+  creatorUsername: string;
   createdAt: string;
   members: string[];
 };
@@ -204,6 +205,48 @@ export class ApiClient {
 
   getActiveCalls(): Promise<{ calls: Array<{ conversation: string; participants: number }> }> {
     return this.request("GET", "/calls/active");
+  }
+
+  renameGroup(groupId: string, name: string): Promise<{ group: ApiGroup }> {
+    return this.request("PUT", `/groups/${encodeURIComponent(groupId)}/name`, { name });
+  }
+
+  async setGroupAvatar(groupId: string, bytes: Blob): Promise<void> {
+    const response = await fetch(`/api/groups/${encodeURIComponent(groupId)}/avatar`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": bytes.type || "image/jpeg",
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+      body: bytes,
+    });
+
+    this.absorbRefreshedToken(response);
+
+    if (!response.ok) {
+      const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      throw new ApiError(
+        response.status,
+        typeof payload.code === "string" ? payload.code : "UPLOAD_FAILED",
+        typeof payload.message === "string" ? payload.message : "Could not upload the picture."
+      );
+    }
+  }
+
+  deleteGroupAvatar(groupId: string): Promise<{ ok: boolean }> {
+    return this.request("DELETE", `/groups/${encodeURIComponent(groupId)}/avatar`);
+  }
+
+  async fetchGroupAvatar(groupId: string): Promise<Blob | null> {
+    const response = await fetch(`/api/groups/${encodeURIComponent(groupId)}/avatar`, {
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    return response.blob();
   }
 
   muteConversation(key: string, until?: string): Promise<MuteState> {

@@ -1017,3 +1017,24 @@ button.ghost.active {
   text-align: center;
   margin-top: 6px;
 }
+
+.leader-badge {
+  color: #f0b232;
+  font-size: 11px;
+}
+
+.group-identity-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--bg);
+}
+
+.group-identity-row input[type="text"],
+.group-identity-row input:not([type]) {
+  flex: 1;
+  min-width: 140px;
+}

@@ -1467,3 +1467,53 @@ test("call tokens follow the messaging consent rules", async () => {
     rmSync(callsDataDir, { recursive: true, force: true });
   }
 });
+
+test("group identity: any member renames and re-pictures; outsiders get 404", async () => {
+  const ursula = await createActor("ursula");
+  const vic = await createActor("vic");
+  const wren = await createActor("wren");
+  await befriend(ursula, vic);
+
+  const created = await ursula.api.request("POST", "/groups", { name: "art club", members: ["vic"] });
+  const groupId = (created.group as { id: string }).id;
+
+  // The creator is exposed by username so clients can badge the leader.
+  assert.equal((created.group as { creatorUsername: string }).creatorUsername, "ursula");
+
+  // A member who is NOT the creator can rename...
+  const renamed = await vic.api.request("PUT", `/groups/${groupId}/name`, { name: "sketch club" });
+  assert.equal((renamed.group as { name: string }).name, "sketch club");
+  const ursulaView = await ursula.api.request("GET", "/groups");
+  assert.equal(
+    (ursulaView.groups as Array<{ id: string; name: string }>).find((group) => group.id === groupId)?.name,
+    "sketch club"
+  );
+
+  // ...and set the picture.
+  const pictureBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+  const upload = await fetch(`${API_BASE}/groups/${groupId}/avatar`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${vic.token}`, "Content-Type": "image/png" },
+    body: pictureBytes,
+  });
+  assert.equal(upload.status, 200);
+
+  const fetched = await fetch(`${API_BASE}/groups/${groupId}/avatar`, {
+    headers: { Authorization: `Bearer ${ursula.token}` },
+  });
+  assert.equal(fetched.status, 200);
+  assert.equal(fetched.headers.get("content-type"), "image/png");
+  assert.deepEqual(new Uint8Array(await fetched.arrayBuffer()), pictureBytes);
+
+  // Outsiders get the same 404 as a nonexistent group — no membership oracle.
+  const outsiderRename = await fetch(`${API_BASE}/groups/${groupId}/name`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${wren.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "hijacked" }),
+  });
+  assert.equal(outsiderRename.status, 404);
+  const outsiderAvatar = await fetch(`${API_BASE}/groups/${groupId}/avatar`, {
+    headers: { Authorization: `Bearer ${wren.token}` },
+  });
+  assert.equal(outsiderAvatar.status, 404);
+});

@@ -11,6 +11,7 @@ export type Group = {
   id: string;
   name: string;
   creatorUserId: string;
+  creatorUsername: string;
   createdAt: string;
   members: string[]; // usernames, sorted
 };
@@ -133,13 +134,14 @@ export class GroupRepository {
   listForUser(userId: string): Group[] {
     const rows = this.db
       .prepare(
-        `SELECT g.id, g.name, g.creator_user_id, g.created_at
+        `SELECT g.id, g.name, g.creator_user_id, cu.username AS creator_username, g.created_at
          FROM groups g
          JOIN group_members gm ON gm.group_id = g.id
+         LEFT JOIN users cu ON cu.id = g.creator_user_id
          WHERE gm.user_id = ?
          ORDER BY g.created_at DESC`
       )
-      .all(userId) as Array<{ id: string; name: string; creator_user_id: string; created_at: string }>;
+      .all(userId) as Array<{ id: string; name: string; creator_user_id: string; creator_username: string | null; created_at: string }>;
 
     const memberStatement = this.db.prepare(
       `SELECT u.username
@@ -153,8 +155,34 @@ export class GroupRepository {
       id: row.id,
       name: row.name,
       creatorUserId: row.creator_user_id,
+      creatorUsername: row.creator_username ?? "",
       createdAt: row.created_at,
       members: (memberStatement.all(row.id) as Array<{ username: string }>).map((member) => member.username),
     }));
+  }
+
+  rename(groupId: string, name: string): boolean {
+    return this.db.prepare("UPDATE groups SET name = ? WHERE id = ?").run(name, groupId.trim()).changes > 0;
+  }
+
+  // Group pictures follow the same rules as user avatars: small, plain
+  // server-side metadata visible to members. Any member may change them —
+  // a shared space is decorated by whoever lives in it.
+  setAvatar(groupId: string, bytes: Buffer | null, mimeType: string | null, now = new Date()): void {
+    this.db
+      .prepare("UPDATE groups SET avatar = ?, avatar_type = ?, avatar_updated_at = ? WHERE id = ?")
+      .run(bytes, mimeType, bytes ? now.toISOString() : null, groupId.trim());
+  }
+
+  getAvatar(groupId: string): { bytes: Buffer; mimeType: string; updatedAt: string } | null {
+    const row = this.db
+      .prepare("SELECT avatar, avatar_type, avatar_updated_at FROM groups WHERE id = ?")
+      .get(groupId.trim()) as { avatar: Uint8Array | null; avatar_type: string | null; avatar_updated_at: string | null } | undefined;
+
+    if (!row?.avatar || !row.avatar_type || !row.avatar_updated_at) {
+      return null;
+    }
+
+    return { bytes: Buffer.from(row.avatar), mimeType: row.avatar_type, updatedAt: row.avatar_updated_at };
   }
 }

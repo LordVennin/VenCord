@@ -316,8 +316,10 @@ function avatarUrlFor(username: string): Promise<string | null> {
   let pending = avatarFetches.get(username);
 
   if (!pending) {
-    pending = api
-      .fetchAvatar(username)
+    pending = (isGroupKey(username)
+      ? api.fetchGroupAvatar(username.slice("group:".length))
+      : api.fetchAvatar(username)
+    )
       .then((blob) => (blob ? URL.createObjectURL(blob) : null))
       .catch(() => null);
     avatarFetches.set(username, pending);
@@ -354,17 +356,15 @@ function avatarEl(username: string, displayName: string, size: number, isGroup =
   });
   wrap.textContent = isGroup ? "👥" : (displayName.trim()[0] ?? "?").toUpperCase();
 
-  if (!isGroup) {
-    // No connectivity guard here: on re-renders the cached URL resolves
-    // before the new DOM is attached, and skipping the insert then would
-    // leave the fallback initial in place (which is exactly the bug it
-    // caused). Inserting into a briefly-detached node is harmless.
-    void avatarUrlFor(username).then((url) => {
-      if (url) {
-        wrap.replaceChildren(el("img", { src: url, alt: "" }));
-      }
-    });
-  }
+  // No connectivity guard here: on re-renders the cached URL resolves
+  // before the new DOM is attached, and skipping the insert then would
+  // leave the fallback initial in place (which is exactly the bug it
+  // caused). Inserting into a briefly-detached node is harmless.
+  void avatarUrlFor(username).then((url) => {
+    if (url) {
+      wrap.replaceChildren(el("img", { src: url, alt: "" }));
+    }
+  });
 
   return wrap;
 }
@@ -1049,6 +1049,14 @@ function startEventStream(): void {
             if (profilePing) {
               invalidateAvatar(profilePing[1]);
               void refreshFriends().then(() => renderMain());
+            }
+
+            // A member changed the group's name or picture.
+            const groupPing = /"group-profile:([0-9a-f-]+)"/.exec(chunk);
+
+            if (groupPing) {
+              invalidateAvatar(groupKeyFor(groupPing[1]));
+              void refreshGroups().then(() => renderMain());
             }
           }
         }
@@ -2493,7 +2501,13 @@ async function renderMain(): Promise<void> {
             "span",
             { class: "member-label" },
             avatarEl(member, member, 22),
-            el("span", {}, `@${member}`, member === me?.username ? el("small", { class: "meta" }, " (you)") : "")
+            el(
+              "span",
+              {},
+              `@${member}`,
+              member === activeGroup.creatorUsername ? el("small", { class: "leader-badge" }, " ★ leader") : "",
+              member === me?.username ? el("small", { class: "meta" }, " (you)") : ""
+            )
           )
         );
 
@@ -2518,6 +2532,66 @@ async function renderMain(): Promise<void> {
 
         return row;
       });
+
+      // Group identity is communal: any member can rename or re-picture it.
+      const renameInput = el("input", { placeholder: "group name" });
+      renameInput.value = activeGroup.name;
+      const renameStatus = el("span", { class: "meta" });
+      const renameButton = el("button", { class: "ghost" }, "Rename");
+      renameButton.addEventListener("click", () => {
+        renameStatus.textContent = "";
+        void api
+          .renameGroup(activeGroup.id, renameInput.value.trim())
+          .then(() => refreshGroups())
+          .then(() => renderMain())
+          .catch((error) => {
+            renameStatus.textContent = error instanceof Error ? error.message : "Rename failed.";
+          });
+      });
+
+      const pictureInput = el("input", { type: "file", accept: "image/*", style: "display:none" });
+      const pictureButton = el("button", { class: "ghost" }, "Change picture");
+      pictureButton.addEventListener("click", () => pictureInput.click());
+      pictureInput.addEventListener("change", () => {
+        const file = pictureInput.files?.[0];
+        pictureInput.value = "";
+
+        if (!file) {
+          return;
+        }
+
+        void resizeAvatar(file)
+          .then((blob) => api.setGroupAvatar(activeGroup.id, blob))
+          .then(() => {
+            invalidateAvatar(activeGroup ? groupKeyFor(activeGroup.id) : "");
+            return renderMain();
+          })
+          .catch((error) => {
+            renameStatus.textContent = error instanceof Error ? error.message : "Picture upload failed.";
+          });
+      });
+      const pictureRemove = el("button", { class: "ghost" }, "Remove picture");
+      pictureRemove.addEventListener("click", () => {
+        void api
+          .deleteGroupAvatar(activeGroup.id)
+          .then(() => {
+            invalidateAvatar(activeGroup ? groupKeyFor(activeGroup.id) : "");
+            return renderMain();
+          })
+          .catch((error) => {
+            renameStatus.textContent = error instanceof Error ? error.message : "Could not remove the picture.";
+          });
+      });
+      const identityRow = el(
+        "div",
+        { class: "group-identity-row" },
+        renameInput,
+        renameButton,
+        pictureButton,
+        pictureInput,
+        pictureRemove,
+        renameStatus
+      );
 
       const addInput = el("input", { placeholder: "add member: your friend, exact username" });
       const addStatus = el("div", { class: "meta" });
@@ -2547,6 +2621,7 @@ async function renderMain(): Promise<void> {
       });
 
       membersPanel.append(
+        identityRow,
         ...memberRows,
         el("div", { class: "member-add" }, addInput, addButton),
         addStatus,
