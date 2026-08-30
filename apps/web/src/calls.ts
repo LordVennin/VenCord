@@ -53,9 +53,42 @@ let shareIndex = 0;
 // device and published alongside the screen share (see maybeAddMonitorAudio).
 let monitorAudioTrack: MediaStreamTrack | null = null;
 
+type DesktopMarker = {
+  platform?: string;
+  systemAudioStatus?: () => Promise<{ state: string; detail: string; appVersion: string }>;
+};
+
+function desktopMarker(): DesktopMarker | null {
+  const marker = (window as { venpointDesktop?: DesktopMarker }).venpointDesktop;
+  return marker ?? null;
+}
+
 function desktopPlatform(): string | null {
-  const marker = (window as { venpointDesktop?: { platform?: string } }).venpointDesktop;
-  return typeof marker?.platform === "string" ? marker.platform : null;
+  const platform = desktopMarker()?.platform;
+  return typeof platform === "string" ? platform : null;
+}
+
+// Fetched whenever a share ends up silent on Linux desktop, so the hint can
+// state the sound server actual complaint instead of guessing.
+let systemAudioDetail = "";
+
+function refreshSystemAudioDetail(): void {
+  const query = desktopMarker()?.systemAudioStatus;
+
+  if (!query || desktopPlatform() !== "linux") {
+    return;
+  }
+
+  void query()
+    .then((status) => {
+      const next = status.state === "ok" ? "" : status.detail + " (app v" + status.appVersion + ")";
+
+      if (next !== systemAudioDetail) {
+        systemAudioDetail = next;
+        refreshBar();
+      }
+    })
+    .catch(() => {});
 }
 
 // In the desktop shell on Linux, browsers can't attach audio to a display
@@ -83,6 +116,7 @@ async function maybeAddMonitorAudio(room: Room): Promise<void> {
       inputs.find((device) => /monitor/i.test(device.label));
 
     if (!monitor) {
+      refreshSystemAudioDetail();
       return;
     }
 
@@ -302,7 +336,9 @@ function noAudioHint(): string {
   const desktop = desktopPlatform();
 
   if (desktop === "linux") {
-    return "You are sharing without audio — no system audio source was found (is PipeWire or PulseAudio running?)";
+    return systemAudioDetail
+      ? "You are sharing without audio — system audio failed: " + systemAudioDetail
+      : "You are sharing without audio — no system audio source was found (is PipeWire or PulseAudio running?)";
   }
 
   if (desktop) {

@@ -30,6 +30,30 @@ let mainWindow = null;
 // ---------------------------------------------------------------------------
 const SYSTEM_AUDIO_SOURCE = "venpoint_system_audio";
 let systemAudioModuleId = null;
+// Last outcome, served to the renderer so the share hint can say what
+// actually went wrong instead of guessing.
+let systemAudioStatus = { state: "pending", detail: "not attempted yet" };
+
+async function defaultSinkName() {
+  try {
+    const name = (await run("pactl", ["get-default-sink"])).stdout.trim();
+
+    if (name) {
+      return name;
+    }
+  } catch {
+    // older PulseAudio (< 15) has no get-default-sink — fall through
+  }
+
+  const info = (await run("pactl", ["info"])).stdout;
+  const match = /^Default Sink:\s*(.+)$/m.exec(info);
+
+  if (!match) {
+    throw new Error("pactl reported no default sink");
+  }
+
+  return match[1].trim();
+}
 
 async function ensureSystemAudioSource() {
   if (process.platform !== "linux") {
@@ -40,12 +64,13 @@ async function ensureSystemAudioSource() {
     const { stdout } = await run("pactl", ["list", "short", "modules"]);
 
     if (stdout.includes(`source_name=${SYSTEM_AUDIO_SOURCE}`)) {
+      systemAudioStatus = { state: "ok", detail: "source present" };
       return; // left over from a previous run (crash) — reuse it
     }
 
     // Resolve the default sink to its literal name: token forms like
     // @DEFAULT_SINK@.monitor are not valid module arguments.
-    const sink = (await run("pactl", ["get-default-sink"])).stdout.trim();
+    const sink = await defaultSinkName();
     const load = await run("pactl", [
       "load-module",
       "module-remap-source",
@@ -54,8 +79,12 @@ async function ensureSystemAudioSource() {
       "source_properties=device.description=Venpoint-System-Audio",
     ]);
     systemAudioModuleId = load.stdout.trim();
+    systemAudioStatus = { state: "ok", detail: `capturing monitor of '${sink}'` };
   } catch (error) {
-    console.warn("System-audio source unavailable (no PulseAudio/PipeWire?):", error.message);
+    const raw = (error.stderr || error.message || String(error)).trim();
+    const detail = raw.replace(/\s+/g, " ").slice(0, 200);
+    systemAudioStatus = { state: "failed", detail };
+    console.warn("System-audio source unavailable:", detail);
   }
 }
 
@@ -67,6 +96,8 @@ function removeSystemAudioSource() {
     execFile("pactl", ["unload-module", moduleId], () => {});
   }
 }
+
+ipcMain.handle("system-audio:status", () => ({ ...systemAudioStatus, appVersion: app.getVersion() }));
 
 // ---------------------------------------------------------------------------
 // Screen-share source picker. Electron has no built-in picker UI, so a small
@@ -204,6 +235,10 @@ app.whenReady().then(() => {
 
   session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
     try {
+      // Re-check the system-audio source per share: the sound server may not
+      // have been ready at app launch, and a leaked-but-valid source is
+      // simply reused. Cheap (two pactl calls) and fixes itself over time.
+      await ensureSystemAudioSource();
       const sources = await getShareSources();
       const chosenId = await pickShareSource(sources);
       const source = sources.find((candidate) => candidate.id === chosenId);
