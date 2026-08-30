@@ -45,6 +45,7 @@ let showDevices = false;
 // per-event refresh — recreating a playing <video> waits for a keyframe,
 // which shows as a black flash.
 const sharePanels = new Map<string, { panel: HTMLElement; meta: HTMLElement }>();
+let shareIndex = 0;
 
 export function initCalls(callHooks: CallHooks): void {
   hooks = callHooks;
@@ -95,6 +96,7 @@ function cleanup(): void {
   shareSlot = null;
   showDevices = false;
   sharePanels.clear();
+  shareIndex = 0;
   hooks?.onMajorChange();
 }
 
@@ -215,6 +217,14 @@ function localShareHasAudio(): boolean {
   return Boolean(active?.room.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio)?.track);
 }
 
+function noAudioHint(): string {
+  if (navigator.userAgent.includes("Firefox")) {
+    return "You are sharing without audio — Firefox cannot capture screen audio; use Chrome or Edge for shares with sound";
+  }
+
+  return "You are sharing without audio — for sound, share a tab (or entire screen on Windows) and tick the share-audio checkbox at the bottom of the picker";
+}
+
 function syncShareSlot(): void {
   if (!shareSlot) {
     return;
@@ -253,11 +263,61 @@ function syncShareSlot(): void {
     entry.meta.textContent = share.local
       ? localShareHasAudio()
         ? "You are sharing your screen (with audio)"
-        : "You are sharing without audio — for sound, share a tab (or entire screen on Windows) and tick the share-audio checkbox"
+        : noAudioHint()
       : `Watching ${share.identity}'s screen`;
   }
 
-  shareSlot.classList.toggle("multi", sharePanels.size > 1);
+  // Several shares: show one at a time behind \u2039 \u203a arrows. All elements stay
+  // mounted (hidden), so the streams stay subscribed; adaptiveStream pauses
+  // hidden videos and resumes on reveal with at most a brief keyframe wait.
+  const nav = shareSlot.querySelector(".share-nav");
+  nav?.remove();
+  shareSlot.classList.toggle("multi", shares.length > 1);
+
+  if (shares.length <= 1) {
+    shareIndex = 0;
+
+    for (const entry of sharePanels.values()) {
+      entry.panel.hidden = false;
+    }
+
+    return;
+  }
+
+  shareIndex = ((shareIndex % shares.length) + shares.length) % shares.length;
+  const current = shares[shareIndex];
+
+  shares.forEach((share, position) => {
+    const entry = sharePanels.get(share.sid);
+
+    if (entry) {
+      entry.panel.hidden = position !== shareIndex;
+    }
+  });
+
+  const prev = el("button", "ghost share-arrow", "\u2039");
+  const next = el("button", "ghost share-arrow", "\u203a");
+  prev.addEventListener("click", () => {
+    shareIndex -= 1;
+    syncShareSlot();
+  });
+  next.addEventListener("click", () => {
+    shareIndex += 1;
+    syncShareSlot();
+  });
+  shareSlot.prepend(
+    el(
+      "div",
+      "share-nav",
+      prev,
+      el(
+        "span",
+        "meta",
+        `${shareIndex + 1}/${shares.length} · ${current.local ? "your screen" : `${current.identity}'s screen`}`
+      ),
+      next
+    )
+  );
 }
 
 // ---------------------------------------------------------------------------
