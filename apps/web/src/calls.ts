@@ -1,4 +1,4 @@
-import { RemoteAudioTrack, Room, RoomEvent, Track } from "livekit-client";
+import { RemoteAudioTrack, Room, RoomEvent, ScreenSharePresets, Track } from "livekit-client";
 
 // Voice calls through the LiveKit SFU. This module owns all call state and
 // renders its own DOM subtree: speaking indicators and track changes update
@@ -533,7 +533,32 @@ function syncShareSlot(): void {
       const meta = el("div", "meta");
       const volume = el("div", "share-volume");
       const hint = el("div", "meta capture-quirk-hint");
-      entry = { panel: el("div", "screen-share-panel", el("div", "share-panel-top", meta, volume), hint, video), meta, volume, hint };
+      const viewControls = el("div", "share-view-controls");
+
+      const fullscreenButton = el("button", "ghost share-view-btn", "\u26f6");
+      fullscreenButton.setAttribute("title", "Fullscreen (double-click the video works too)");
+      fullscreenButton.addEventListener("click", () => void video.requestFullscreen().catch(() => {}));
+      video.addEventListener("dblclick", () => void video.requestFullscreen().catch(() => {}));
+      viewControls.append(fullscreenButton);
+
+      if (document.pictureInPictureEnabled && video instanceof HTMLVideoElement) {
+        const popOutButton = el("button", "ghost share-view-btn", "\u29c9");
+        popOutButton.setAttribute("title", "Pop out (picture-in-picture)");
+        popOutButton.addEventListener("click", () => {
+          void (document.pictureInPictureElement === video
+            ? document.exitPictureInPicture()
+            : video.requestPictureInPicture()
+          ).catch(() => {});
+        });
+        viewControls.append(popOutButton);
+      }
+
+      entry = {
+        panel: el("div", "screen-share-panel", el("div", "share-panel-top", meta, el("div", "share-top-right", volume, viewControls)), hint, video),
+        meta,
+        volume,
+        hint,
+      };
       sharePanels.set(share.sid, entry);
       shareSlot.append(entry.panel);
     }
@@ -720,8 +745,15 @@ function refreshBar(): void {
       (shareButton as HTMLButtonElement).disabled = true;
       // audio:true asks the browser to include tab/system audio where the
       // OS supports it (tab shares everywhere; whole-screen on Windows).
+      // Motion profile: the default share encoding favors static detail and
+      // collapses to a slideshow under movement; 1080p30 with a real bitrate
+      // keeps games and video watchable.
       void room.localParticipant
-        .setScreenShareEnabled(!sharing, { audio: true, systemAudio: "include" })
+        .setScreenShareEnabled(
+          !sharing,
+          { audio: true, systemAudio: "include", contentHint: "motion", resolution: ScreenSharePresets.h1080fps30.resolution },
+          { screenShareEncoding: ScreenSharePresets.h1080fps30.encoding }
+        )
         .then(() => {
           if (sharing) {
             dropMonitorAudio(room);

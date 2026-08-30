@@ -1114,3 +1114,25 @@ button.ghost.active {
   width: 160px;
   accent-color: var(--accent);
 }
+
+.share-top-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.share-view-controls {
+  display: flex;
+  gap: 4px;
+}
+
+.share-view-btn {
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 8px;
+}
+
+.screen-share-video:fullscreen {
+  object-fit: contain;
+  background: #000;
+}
