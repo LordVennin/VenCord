@@ -187,7 +187,29 @@ function removeSystemAudioSource() {
   audioModuleIds = [];
 }
 
-ipcMain.handle("system-audio:status", () => ({ ...systemAudioStatus, appVersion: app.getVersion() }));
+// Known capture quirk: Cinnamon "unredirects" fullscreen windows, so the
+// X11 capturer sees the wallpaper flash through whenever something goes
+// fullscreen. Detect the combination and let the share panel print the fix.
+let captureHint = "";
+
+async function detectCaptureQuirks() {
+  if (process.platform !== "linux" || !/cinnamon/i.test(process.env.XDG_CURRENT_DESKTOP ?? "")) {
+    return;
+  }
+
+  try {
+    const value = (await run("gsettings", ["get", "org.cinnamon.muffin", "unredirect-fullscreen-windows"])).stdout.trim();
+
+    if (value === "true") {
+      captureHint =
+        "Wallpaper flashing in your share? Cinnamon unredirects fullscreen windows past the capturer. Fix: gsettings set org.cinnamon.muffin unredirect-fullscreen-windows false (or share a window instead of the screen).";
+    }
+  } catch {
+    // no gsettings / different desktop: nothing to warn about
+  }
+}
+
+ipcMain.handle("system-audio:status", () => ({ ...systemAudioStatus, captureHint, appVersion: app.getVersion() }));
 
 // ---------------------------------------------------------------------------
 // Screen-share source picker. Electron has no built-in picker UI, so a small
@@ -293,6 +315,7 @@ function createWindow() {
 
 app.whenReady().then(() => {
   void ensureSystemAudioSource();
+  void detectCaptureQuirks();
 
   // Media/notification permissions: the app origin gets them, nobody else.
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {

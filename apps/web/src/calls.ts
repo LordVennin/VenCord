@@ -44,7 +44,7 @@ let showDevices = false;
 // <video> elements) are created once per track and never rebuilt by the
 // per-event refresh — recreating a playing <video> waits for a keyframe,
 // which shows as a black flash.
-const sharePanels = new Map<string, { panel: HTMLElement; meta: HTMLElement; volume: HTMLElement }>();
+const sharePanels = new Map<string, { panel: HTMLElement; meta: HTMLElement; volume: HTMLElement; hint: HTMLElement }>();
 // Chosen share volume per participant identity, kept for the whole call so a
 // re-share comes back at the level the viewer already picked.
 const shareVolumes = new Map<string, number>();
@@ -55,7 +55,7 @@ let monitorAudioTrack: MediaStreamTrack | null = null;
 
 type DesktopMarker = {
   platform?: string;
-  systemAudioStatus?: () => Promise<{ state: string; detail: string; appVersion: string; realSinkDescription?: string }>;
+  systemAudioStatus?: () => Promise<{ state: string; detail: string; appVersion: string; realSinkDescription?: string; captureHint?: string }>;
 };
 
 function desktopMarker(): DesktopMarker | null {
@@ -76,8 +76,11 @@ let systemAudioDetail = "";
 // can record every app EXCEPT the call — which means OUR audio must not
 // follow the default: route it straight to the real output device, or the
 // call would land in the capture (echo) and the sharer would hear it twice.
+let captureQuirkHint = "";
+
 async function routeCallAudioToRealDevice(room: Room): Promise<void> {
   const status = await desktopMarker()?.systemAudioStatus?.().catch(() => null);
+  captureQuirkHint = status?.captureHint ?? "";
   const description = status && status.state === "ok" ? status.realSinkDescription : "";
 
   if (!description) {
@@ -446,7 +449,8 @@ function syncShareSlot(): void {
 
       const meta = el("div", "meta");
       const volume = el("div", "share-volume");
-      entry = { panel: el("div", "screen-share-panel", el("div", "share-panel-top", meta, volume), video), meta, volume };
+      const hint = el("div", "meta capture-quirk-hint");
+      entry = { panel: el("div", "screen-share-panel", el("div", "share-panel-top", meta, volume), hint, video), meta, volume, hint };
       sharePanels.set(share.sid, entry);
       shareSlot.append(entry.panel);
     }
@@ -459,6 +463,8 @@ function syncShareSlot(): void {
         ? "You are sharing your screen (with audio)"
         : noAudioHint()
       : `Watching ${share.identity}'s screen`;
+
+    entry.hint.textContent = share.local ? captureQuirkHint : "";
 
     if (!share.local) {
       syncShareVolume(entry, share.identity);

@@ -1087,3 +1087,12 @@ button.ghost.active {
   border-radius: 6px;
   box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6);
 }
+
+.capture-quirk-hint {
+  color: #f0b232;
+  margin-bottom: 4px;
+}
+
+.capture-quirk-hint:empty {
+  display: none;
+}
