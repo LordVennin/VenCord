@@ -1,4 +1,4 @@
-import { Room, RoomEvent, Track } from "livekit-client";
+import { RemoteAudioTrack, Room, RoomEvent, Track } from "livekit-client";
 
 // Voice calls through the LiveKit SFU. This module owns all call state and
 // renders its own DOM subtree: speaking indicators and track changes update
@@ -44,7 +44,10 @@ let showDevices = false;
 // <video> elements) are created once per track and never rebuilt by the
 // per-event refresh — recreating a playing <video> waits for a keyframe,
 // which shows as a black flash.
-const sharePanels = new Map<string, { panel: HTMLElement; meta: HTMLElement }>();
+const sharePanels = new Map<string, { panel: HTMLElement; meta: HTMLElement; volume: HTMLElement }>();
+// Chosen share volume per participant identity, kept for the whole call so a
+// re-share comes back at the level the viewer already picked.
+const shareVolumes = new Map<string, number>();
 let shareIndex = 0;
 // Linux desktop app: system audio captured from the Pulse/PipeWire monitor
 // device and published alongside the screen share (see maybeAddMonitorAudio).
@@ -307,6 +310,44 @@ function noAudioHint(): string {
   return "You are sharing without audio — for sound, share a tab (or entire screen on Windows) and tick the share-audio checkbox at the bottom of the picker";
 }
 
+// The share's sound arrives as a separate ScreenShareAudio track; the slider
+// drives RemoteAudioTrack.setVolume so the level applies no matter which
+// hidden element plays it. Mounted once per panel (a rebuilt slider would
+// jump out from under a drag) as soon as the audio track exists.
+function syncShareVolume(entry: { volume: HTMLElement }, identity: string): void {
+  if (!active || entry.volume.childElementCount > 0) {
+    return;
+  }
+
+  const participant = [...active.room.remoteParticipants.values()].find(
+    (candidate) => candidate.identity === identity
+  );
+  const audioTrack = participant?.getTrackPublication(Track.Source.ScreenShareAudio)?.track;
+
+  if (!(audioTrack instanceof RemoteAudioTrack)) {
+    return; // silent share (or audio not arrived yet) — synced again on the next event
+  }
+
+  const initial = shareVolumes.get(identity) ?? 1;
+  audioTrack.setVolume(initial);
+
+  const slider = document.createElement("input");
+  slider.type = "range";
+  slider.min = "0";
+  slider.max = "100";
+  slider.value = String(Math.round(initial * 100));
+  slider.title = "Stream volume";
+  const label = el("span", "meta share-volume-value", `${Math.round(initial * 100)}%`);
+  slider.addEventListener("input", () => {
+    const volume = Number(slider.value) / 100;
+    shareVolumes.set(identity, volume);
+    audioTrack.setVolume(volume);
+    label.textContent = `${slider.value}%`;
+  });
+
+  entry.volume.append(el("span", "", "🔊"), slider, label);
+}
+
 function syncShareSlot(): void {
   if (!shareSlot) {
     return;
@@ -334,7 +375,8 @@ function syncShareSlot(): void {
       }
 
       const meta = el("div", "meta");
-      entry = { panel: el("div", "screen-share-panel", meta, video), meta };
+      const volume = el("div", "share-volume");
+      entry = { panel: el("div", "screen-share-panel", el("div", "share-panel-top", meta, volume), video), meta, volume };
       sharePanels.set(share.sid, entry);
       shareSlot.append(entry.panel);
     }
@@ -347,6 +389,10 @@ function syncShareSlot(): void {
         ? "You are sharing your screen (with audio)"
         : noAudioHint()
       : `Watching ${share.identity}'s screen`;
+
+    if (!share.local) {
+      syncShareVolume(entry, share.identity);
+    }
   }
 
   // Several shares: show one at a time behind \u2039 \u203a arrows. All elements stay

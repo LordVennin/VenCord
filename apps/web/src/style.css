@@ -1038,3 +1038,28 @@ button.ghost.active {
   flex: 1;
   min-width: 140px;
 }
+
+.share-panel-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.share-volume {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.share-volume input[type="range"] {
+  width: 110px;
+  accent-color: var(--accent);
+}
+
+.share-volume-value {
+  min-width: 38px;
+  text-align: right;
+}
