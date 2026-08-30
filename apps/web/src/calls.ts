@@ -603,6 +603,18 @@ export function renderCallBar(conversationKey: string): HTMLElement | null {
     return null;
   }
 
+  // App-wide re-renders (a message arriving, a toggle) happen constantly
+  // during a call. Reuse the live bar instead of rebuilding it: the playing
+  // share <video> is never re-attached, so it keeps its size and playback —
+  // rebuilding it left a zero-height video at scroll-restore time, and the
+  // chat viewport jumped by the video's height once frames arrived.
+  if (mountedBar) {
+    // Chips may be stale if the bar spent time detached (user visited
+    // another conversation); resync once it is back in the DOM.
+    queueMicrotask(refreshBar);
+    return mountedBar;
+  }
+
   chipsSlot = el("div", "call-participants");
   controlsSlot = el("div", "call-controls");
   devicesSlot = el("div", "call-devices-slot");

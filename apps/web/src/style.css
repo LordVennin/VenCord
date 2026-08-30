@@ -901,6 +901,10 @@ input:focus {
 
 .screen-share-video {
   width: 100%;
+  /* Reserve the box before the first frame arrives: without an intrinsic
+     size the panel starts at zero height and inflates a moment later,
+     shoving the chat's scroll position off the bottom. */
+  aspect-ratio: 16 / 9;
   max-height: 55vh;
   background: #000;
   border-radius: 6px;
