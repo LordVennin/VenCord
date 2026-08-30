@@ -29,20 +29,21 @@ const APP_ORIGIN = new URL(APP_URL).origin;
 
 let mainWindow = null;
 
-// Echo-free capture architecture. Capturing the real output monitor sends
-// the CALL itself back to everyone (they hear themselves). Instead:
+// Echo-free capture, third iteration. The capture sink is a COMBINE sink
+// slaved to the real output: PulseAudio plays whatever lands there straight
+// through to the hardware (no loopback module — the earlier loopback design
+// went silent on some machines and its timer-clocked null sink fed static
+// underruns into the stream), while its monitor is what shares capture.
 //
-//   apps (movie, browser, ...) --> venpoint_apps (null sink, made default)
-//        |-- module-loopback --> real sink        (sharer still hears apps)
-//        '-- monitor --> venpoint_system_audio    (what the share captures)
-//   call audio --> real sink DIRECTLY             (renderer routes output)
+//   apps --> venpoint_apps (combine sink, default) --> real device (heard)
+//                        '-- monitor --> venpoint_system_audio (captured)
+//   call audio --> real device directly (never captured => no echo)
 //
-// So the captured mix contains every app EXCEPT the call. Everything is
-// restored on quit: default sink back, modules unloaded (PulseAudio then
-// rescues app streams onto the restored default automatically).
+// ensureSystemAudioSource CONVERGES rather than trusts: any existing
+// venpoint plumbing (this version's or leftovers from older designs) that
+// does not exactly match is unloaded and rebuilt.
 const SYSTEM_AUDIO_SOURCE = "venpoint_system_audio";
 const APPS_SINK = "venpoint_apps";
-let audioModuleIds = [];
 let originalDefaultSink = null;
 let systemAudioStatus = { state: "pending", detail: "not attempted yet" };
 
@@ -78,9 +79,12 @@ async function sinkDescription(sinkName) {
   return match ? match[1].trim() : sinkName;
 }
 
-// Streams already playing keep their sink when the default changes; move
-// them into the capture sink so a movie started before the call is heard.
-// The loopback's own stream and this app's audio must stay put.
+function venpointModuleLines(modulesShort) {
+  return modulesShort
+    .split("\n")
+    .filter((line) => line.includes(APPS_SINK) || line.includes(SYSTEM_AUDIO_SOURCE));
+}
+
 // Chromium plays audio from a child utility process, so "is this stream
 // ours?" must consider the whole process tree, not just the main pid.
 function ourPids() {
@@ -118,17 +122,20 @@ function ourPids() {
   return mine;
 }
 
+// Streams already playing keep their sink when the default changes; move
+// them into the capture sink so a movie started before the call is heard.
+// Our own audio must stay put (it goes to the real device).
 async function moveForeignStreamsTo(sink) {
   const mine = ourPids();
   const listing = await pactlOut(["list", "sink-inputs"]);
 
   for (const block of listing.split(/^Sink Input #/m).slice(1)) {
     const index = /^(\d+)/.exec(block)?.[1];
-    const isLoopback = /module-loopback/.test(block);
     const pid = /application\.process\.id = "(\d+)"/.exec(block)?.[1];
     const ours = pid !== undefined && mine.has(Number(pid));
+    const isCombine = /module-combine-sink/.test(block);
 
-    if (index && !isLoopback && !ours) {
+    if (index && !ours && !isCombine) {
       await run("pactl", ["move-sink-input", index, sink]).catch(() => {});
     }
   }
@@ -140,101 +147,96 @@ async function ensureSystemAudioSource() {
   }
 
   try {
-    const sinks = await pactlOut(["list", "short", "sinks"]);
-    const sources = await pactlOut(["list", "short", "sources"]);
+    const modulesShort = await pactlOut(["list", "short", "modules"]);
     const current = await defaultSinkName();
 
     if (!originalDefaultSink && current !== APPS_SINK) {
       originalDefaultSink = current;
     }
 
-    // A capture source left by an older version records the REAL output
-    // (the echo bug). Only trust one that provably remaps the apps sink.
-    if (sources.includes(SYSTEM_AUDIO_SOURCE)) {
-      const modules = await pactlOut(["list", "short", "modules"]);
-      const staleLine = modules
+    let real = originalDefaultSink;
+
+    // A crashed session can leave the capture sink as the default, hiding
+    // the real device. Recover it from the existing combine module's own
+    // config, or fall back to the first sink that is not ours.
+    if (!real) {
+      const combineLine = modulesShort
         .split("\n")
-        .find(
-          (line) =>
-            line.includes(`source_name=${SYSTEM_AUDIO_SOURCE}`) && !line.includes(`master=${APPS_SINK}.monitor`)
-        );
-
-      if (staleLine) {
-        await run("pactl", ["unload-module", staleLine.split("\t")[0]]).catch(() => {});
-      }
+        .find((line) => line.includes("module-combine-sink") && line.includes(`sink_name=${APPS_SINK}`));
+      real = /slaves=([^\s]+)/.exec(combineLine ?? "")?.[1] ?? null;
     }
 
-    const sourcesNow = await pactlOut(["list", "short", "sources"]);
-
-    if (sinks.includes(APPS_SINK) && sourcesNow.includes(SYSTEM_AUDIO_SOURCE) && current === APPS_SINK) {
-      systemAudioStatus = {
-        state: "ok",
-        detail: "capture sink active",
-        realSinkDescription: originalDefaultSink ? await sinkDescription(originalDefaultSink) : "",
-      };
-      startSinkEnforcement();
-      return; // already set up (this run or a crashed previous one)
+    if (!real) {
+      const sinksShort = await pactlOut(["list", "short", "sinks"]);
+      real =
+        sinksShort
+          .split("\n")
+          .map((line) => line.split("\t")[1])
+          .find((name) => name && !name.includes("venpoint")) ?? null;
     }
-
-    const real = originalDefaultSink;
 
     if (!real) {
       throw new Error("could not determine the real output device");
     }
 
-    if (!sinks.includes(APPS_SINK)) {
-      audioModuleIds.push(
-        (await pactlOut([
-          "load-module",
-          "module-null-sink",
-          `sink_name=${APPS_SINK}`,
-          "sink_properties=device.description=Venpoint-Share-Capture",
-        ])).trim()
-      );
-      audioModuleIds.push(
-        (await pactlOut([
-          "load-module",
-          "module-loopback",
-          `source=${APPS_SINK}.monitor`,
-          `sink=${real}`,
-          "latency_msec=40",
-        ])).trim()
-      );
+    originalDefaultSink = real;
+
+    const existing = venpointModuleLines(modulesShort);
+    const combineOk = existing.some(
+      (line) =>
+        line.includes("module-combine-sink") && line.includes(`sink_name=${APPS_SINK}`) && line.includes(`slaves=${real}`)
+    );
+    const remapOk = existing.some(
+      (line) =>
+        line.includes("module-remap-source") &&
+        line.includes(`source_name=${SYSTEM_AUDIO_SOURCE}`) &&
+        line.includes(`master=${APPS_SINK}.monitor`)
+    );
+
+    if (combineOk && remapOk && existing.length === 2 && current === APPS_SINK) {
+      systemAudioStatus = { state: "ok", detail: "capture sink active", realSinkDescription: await sinkDescription(real) };
+      startSinkEnforcement();
+      return;
     }
 
-    if (!sourcesNow.includes(SYSTEM_AUDIO_SOURCE)) {
-      audioModuleIds.push(
-        (await pactlOut([
-          "load-module",
-          "module-remap-source",
-          `master=${APPS_SINK}.monitor`,
-          `source_name=${SYSTEM_AUDIO_SOURCE}`,
-          "source_properties=device.description=Venpoint-System-Audio",
-        ])).trim()
-      );
+    // Converge: tear down whatever exists (old loopback/null-sink designs
+    // included) and build the exact structure from scratch.
+    await run("pactl", ["set-default-sink", real]).catch(() => {});
+
+    for (const line of existing) {
+      await run("pactl", ["unload-module", line.split("\t")[0]]).catch(() => {});
     }
 
+    await pactlOut([
+      "load-module",
+      "module-combine-sink",
+      `sink_name=${APPS_SINK}`,
+      `slaves=${real}`,
+      "sink_properties=device.description=Venpoint-Share-Capture",
+    ]);
+    await pactlOut([
+      "load-module",
+      "module-remap-source",
+      `master=${APPS_SINK}.monitor`,
+      `source_name=${SYSTEM_AUDIO_SOURCE}`,
+      "source_properties=device.description=Venpoint-System-Audio",
+    ]);
     await run("pactl", ["set-default-sink", APPS_SINK]);
     await moveForeignStreamsTo(APPS_SINK);
 
-    systemAudioStatus = {
-      state: "ok",
-      detail: "capture sink active",
-      realSinkDescription: await sinkDescription(real),
-    };
+    systemAudioStatus = { state: "ok", detail: "capture sink active", realSinkDescription: await sinkDescription(real) };
     startSinkEnforcement();
   } catch (error) {
     const raw = (error.stderr || error.message || String(error)).trim();
     systemAudioStatus = { state: "failed", detail: raw.replace(/\s+/g, " ").slice(0, 200) };
     console.warn("System-audio setup failed:", systemAudioStatus.detail);
-    removeSystemAudioSource(); // tear down any half-built pieces
+    removeSystemAudioSource();
   }
 }
 
 // The last line of defense against echo: every few seconds, any of OUR
 // streams found on the capture sink is moved to the real device at the
-// PulseAudio level. Renderer-side output routing does this politely; the
-// enforcer guarantees it even where per-element sink selection is flaky.
+// PulseAudio level, independent of renderer-side output selection.
 let enforceTimer = null;
 
 async function enforceCallAudioOffCaptureSink() {
@@ -287,13 +289,15 @@ function removeSystemAudioSource() {
     execFile("pactl", ["set-default-sink", originalDefaultSink], () => {});
   }
 
-  // Unloading the null sink makes PulseAudio rescue its streams onto the
+  // Unloading the combine sink makes PulseAudio rescue its streams onto the
   // (just restored) default, so apps keep playing without our help.
-  for (const moduleId of audioModuleIds.reverse()) {
-    execFile("pactl", ["unload-module", moduleId], () => {});
-  }
-
-  audioModuleIds = [];
+  execFile("pactl", ["list", "short", "modules"], (error, stdout) => {
+    if (!error) {
+      for (const line of venpointModuleLines(stdout)) {
+        execFile("pactl", ["unload-module", line.split("\t")[0]], () => {});
+      }
+    }
+  });
 }
 
 // Known capture quirk: Cinnamon "unredirects" fullscreen windows, so the

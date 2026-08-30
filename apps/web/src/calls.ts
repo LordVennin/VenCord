@@ -45,6 +45,80 @@ let showDevices = false;
 // per-event refresh — recreating a playing <video> waits for a keyframe,
 // which shows as a black flash.
 const sharePanels = new Map<string, { panel: HTMLElement; meta: HTMLElement; volume: HTMLElement; hint: HTMLElement }>();
+// Per-user VOICE volume, set by right-clicking a participant chip. Persisted
+// per username across calls and applied automatically when their mic track
+// arrives.
+const USER_VOLUMES_KEY = "venpoint.call.uservolumes";
+
+function loadUserVolumes(): Record<string, number> {
+  try {
+    return JSON.parse(localStorage.getItem(USER_VOLUMES_KEY) ?? "{}") as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+
+function saveUserVolume(username: string, volume: number): void {
+  try {
+    const all = loadUserVolumes();
+    all[username] = volume;
+    localStorage.setItem(USER_VOLUMES_KEY, JSON.stringify(all));
+  } catch {
+    // per-browser convenience only
+  }
+}
+
+function micTrackFor(identity: string): RemoteAudioTrack | null {
+  if (!active) {
+    return null;
+  }
+
+  const participant = [...active.room.remoteParticipants.values()].find((candidate) => candidate.identity === identity);
+  const track = participant?.getTrackPublication(Track.Source.Microphone)?.track;
+  return track instanceof RemoteAudioTrack ? track : null;
+}
+
+let volumePopover: HTMLElement | null = null;
+
+function closeVolumePopover(): void {
+  volumePopover?.remove();
+  volumePopover = null;
+}
+
+document.addEventListener("click", (event) => {
+  if (volumePopover && !volumePopover.contains(event.target as Node)) {
+    closeVolumePopover();
+  }
+});
+
+function openUserVolumePopover(identity: string, anchor: DOMRect): void {
+  closeVolumePopover();
+  const track = micTrackFor(identity);
+
+  if (!track) {
+    return;
+  }
+
+  const current = loadUserVolumes()[identity] ?? 1;
+  const label = el("div", "meta", `${identity}: ${Math.round(current * 100)}%`);
+  const slider = document.createElement("input");
+  slider.type = "range";
+  slider.min = "0";
+  slider.max = "100";
+  slider.value = String(Math.round(current * 100));
+  slider.addEventListener("input", () => {
+    const volume = Number(slider.value) / 100;
+    track.setVolume(volume);
+    saveUserVolume(identity, volume);
+    label.textContent = `${identity}: ${slider.value}%`;
+  });
+
+  volumePopover = el("div", "user-volume-popover", label, slider);
+  volumePopover.style.left = `${Math.min(anchor.left, window.innerWidth - 190)}px`;
+  volumePopover.style.top = `${anchor.bottom + 6}px`;
+  document.body.append(volumePopover);
+}
+
 // Chosen share volume per participant identity, kept for the whole call so a
 // re-share comes back at the level the viewer already picked.
 const shareVolumes = new Map<string, number>();
@@ -222,6 +296,7 @@ function ensureAudioSink(): HTMLElement {
 }
 
 function cleanup(): void {
+  closeVolumePopover();
   audioSink?.replaceChildren();
   active = null;
   mountedBar = null;
@@ -252,9 +327,17 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
   });
 
   room
-    .on(RoomEvent.TrackSubscribed, (track) => {
+    .on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
       if (track.kind === Track.Kind.Audio) {
         ensureAudioSink().append(track.attach());
+      }
+
+      if (publication.source === Track.Source.Microphone && track instanceof RemoteAudioTrack) {
+        const saved = loadUserVolumes()[participant.identity];
+
+        if (saved !== undefined) {
+          track.setVolume(saved);
+        }
       }
 
       refreshBar();
@@ -599,15 +682,23 @@ function refreshBar(): void {
     const isLocal = participant === room.localParticipant;
     const micPublication = participant.getTrackPublication(Track.Source.Microphone);
     const micOff = !micPublication || micPublication.isMuted;
-    chips.push(
-      el(
-        "span",
-        `call-chip${participant.isSpeaking ? " speaking" : ""}`,
-        hooks.avatarFor(participant.identity),
-        el("span", "", isLocal ? "you" : participant.identity),
-        micOff ? el("span", "call-mic-off", "🎙️̸") : ""
-      )
+    const chip = el(
+      "span",
+      `call-chip${participant.isSpeaking ? " speaking" : ""}`,
+      hooks.avatarFor(participant.identity),
+      el("span", "", isLocal ? "you" : participant.identity),
+      micOff ? el("span", "call-mic-off", "🎙️̸") : ""
     );
+
+    if (!isLocal) {
+      chip.setAttribute("title", "Right-click: adjust their volume");
+      chip.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        openUserVolumePopover(participant.identity, chip.getBoundingClientRect());
+      });
+    }
+
+    chips.push(chip);
   }
 
   chipsSlot.replaceChildren(...chips);

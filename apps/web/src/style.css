@@ -1096,3 +1096,21 @@ button.ghost.active {
 .capture-quirk-hint:empty {
   display: none;
 }
+
+.user-volume-popover {
+  position: fixed;
+  z-index: 130;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--panel-raised);
+  border: 1px solid var(--bg);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+
+.user-volume-popover input[type="range"] {
+  width: 160px;
+  accent-color: var(--accent);
+}
