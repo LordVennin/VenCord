@@ -331,6 +331,8 @@ ipcMain.handle("system-audio:status", () => ({ ...systemAudioStatus, captureHint
 // ---------------------------------------------------------------------------
 // Pull model: the picker's own script asks for the source list when it is
 // ready (ipc invoke), so there is no send-vs-load ordering to get wrong.
+let lastPickedSourceId = null;
+let lastPickedAt = 0;
 let pickerSources = [];
 let pickerResolve = null;
 
@@ -467,8 +469,24 @@ app.whenReady().then(() => {
       await ensureSystemAudioSource();
       const sources = await getShareSources();
       // Under the PipeWire portal the OS dialog already made the choice;
-      // showing our picker again would be a second, redundant prompt.
-      const chosenId = USE_PIPEWIRE_CAPTURE && sources.length > 0 ? sources[0].id : await pickShareSource(sources);
+      // showing our picker again would be a second, redundant prompt. The
+      // same applies to the renderer's failure retry moments after a pick:
+      // reuse the source the user just chose instead of asking twice.
+      let chosenId;
+
+      if (USE_PIPEWIRE_CAPTURE && sources.length > 0) {
+        chosenId = sources[0].id;
+      } else if (lastPickedSourceId && Date.now() - lastPickedAt < 8000 && sources.some((c) => c.id === lastPickedSourceId)) {
+        chosenId = lastPickedSourceId;
+      } else {
+        chosenId = await pickShareSource(sources);
+
+        if (chosenId) {
+          lastPickedSourceId = chosenId;
+          lastPickedAt = Date.now();
+        }
+      }
+
       const source = sources.find((candidate) => candidate.id === chosenId);
 
       if (!source) {
@@ -478,10 +496,12 @@ app.whenReady().then(() => {
 
       const streams = { video: source };
 
-      // Loopback only when the page actually asked for audio: on machines
-      // where loopback initialization fails, an unconditional attach killed
-      // the whole capture — the renderer retries audio-less through here.
-      if (process.platform === "win32" && request.audioRequested) {
+      // Attach loopback unless audio was EXPLICITLY declined. Gating on a
+      // truthy audioRequested regressed Windows audio entirely when the
+      // property did not behave as typed at runtime — fail toward the
+      // behavior that shipped working. The renderer's audio-less retry
+      // passes audio:false, the only case that must skip loopback.
+      if (process.platform === "win32" && request.audioRequested !== false) {
         streams.audio = "loopback";
       }
 

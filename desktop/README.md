@@ -32,7 +32,14 @@ VENPOINT_PIPEWIRE=1 npm start
 If it works better for you, keep using it; it needs
 `xdg-desktop-portal` (present on any modern Mint/Ubuntu).
 
-## Build installers
+## Get installers (the easy way)
+
+Push a tag like `desktop-v0.1.1` (or run the **desktop-release** workflow
+from the Actions tab) and GitHub builds the Windows installer and Linux
+AppImage/deb on its own runners, attached to a Release. Hand testers the
+Release link — no more one-off builds drifting out of date.
+
+## Build installers locally
 
 ```bash
 npm run dist:linux   # AppImage + .deb into desktop/dist/
