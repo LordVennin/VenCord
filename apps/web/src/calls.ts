@@ -55,7 +55,7 @@ let monitorAudioTrack: MediaStreamTrack | null = null;
 
 type DesktopMarker = {
   platform?: string;
-  systemAudioStatus?: () => Promise<{ state: string; detail: string; appVersion: string }>;
+  systemAudioStatus?: () => Promise<{ state: string; detail: string; appVersion: string; realSinkDescription?: string }>;
 };
 
 function desktopMarker(): DesktopMarker | null {
@@ -71,6 +71,30 @@ function desktopPlatform(): string | null {
 // Fetched whenever a share ends up silent on Linux desktop, so the hint can
 // state the sound server actual complaint instead of guessing.
 let systemAudioDetail = "";
+
+// On Linux desktop the app makes a capture sink the system default so shares
+// can record every app EXCEPT the call — which means OUR audio must not
+// follow the default: route it straight to the real output device, or the
+// call would land in the capture (echo) and the sharer would hear it twice.
+async function routeCallAudioToRealDevice(room: Room): Promise<void> {
+  const status = await desktopMarker()?.systemAudioStatus?.().catch(() => null);
+  const description = status && status.state === "ok" ? status.realSinkDescription : "";
+
+  if (!description) {
+    return;
+  }
+
+  try {
+    const devices = await Room.getLocalDevices("audiooutput", true);
+    const real = devices.find((device) => device.label.includes(description));
+
+    if (real) {
+      await room.switchActiveDevice("audiooutput", real.deviceId);
+    }
+  } catch (error) {
+    console.warn("Could not route call audio to the real output:", error);
+  }
+}
 
 function refreshSystemAudioDetail(): void {
   const query = desktopMarker()?.systemAudioStatus;
@@ -257,6 +281,10 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
 
   await room.connect(wsUrl, token);
   active = { conversationKey, room };
+
+  if (desktopPlatform() === "linux") {
+    void routeCallAudioToRealDevice(room);
+  }
 
   try {
     // Inside the click gesture: mic permission + autoplay unlock together.
@@ -508,7 +536,10 @@ async function rebuildDevicesSlot(): Promise<void> {
   const row = el("div", "call-devices");
 
   const addSelect = async (kind: MediaDeviceKind, label: string, storageKey: string) => {
-    const devices = await Room.getLocalDevices(kind, true);
+    const allDevices = await Room.getLocalDevices(kind, true);
+    // The capture sink is plumbing, not a speaker: sending call audio there
+    // would put the call back into the share (echo).
+    const devices = allDevices.filter((device) => !/venpoint.share.capture/i.test(device.label));
 
     if (devices.length === 0) {
       return;
@@ -598,6 +629,10 @@ function refreshBar(): void {
           if (sharing) {
             dropMonitorAudio(room);
           } else {
+            if (desktopPlatform() === "linux") {
+              void routeCallAudioToRealDevice(room);
+            }
+
             void maybeAddMonitorAudio(room);
           }
 

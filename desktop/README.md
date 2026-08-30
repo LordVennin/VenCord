@@ -19,6 +19,19 @@ npm start                              # loads venpoint.fyi
 VENPOINT_URL=http://127.0.0.1:3000 npm start   # against a local dev stack
 ```
 
+## Screen capture glitches (wallpaper bleed-through)?
+
+X11 screen capture under a compositor glitches on some setups (Discord's
+does too). Try the PipeWire capturer instead — the system portal dialog
+replaces the in-app picker:
+
+```bash
+VENPOINT_PIPEWIRE=1 npm start
+```
+
+If it works better for you, keep using it; it needs
+`xdg-desktop-portal` (present on any modern Mint/Ubuntu).
+
 ## Build installers
 
 ```bash

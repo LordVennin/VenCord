@@ -15,28 +15,44 @@ const { promisify } = require("node:util");
 const run = promisify(execFile);
 
 const APP_URL = process.env.VENPOINT_URL ?? "https://venpoint.fyi";
+
+// Experimental, opt-in: capture screens through the PipeWire portal instead
+// of the X11 capturer. On compositors where X11 capture glitches (wallpaper
+// bleed-through), this is the modern fix; the system portal dialog replaces
+// our picker. Enable with VENPOINT_PIPEWIRE=1.
+const USE_PIPEWIRE_CAPTURE = process.platform === "linux" && process.env.VENPOINT_PIPEWIRE === "1";
+
+if (USE_PIPEWIRE_CAPTURE) {
+  app.commandLine.appendSwitch("enable-features", "WebRTCPipeWireCapturer");
+}
 const APP_ORIGIN = new URL(APP_URL).origin;
 
 let mainWindow = null;
 
-// ---------------------------------------------------------------------------
-// Linux system audio. Chromium deliberately hides PulseAudio/PipeWire
-// "monitor" sources from pages, so the renderer can never capture system
-// audio directly — but the main process can ask the sound server to remap
-// the default output's monitor into an ordinary source, which Chromium then
-// lists like any microphone. Works on PulseAudio and PipeWire (pipewire-
-// pulse speaks pactl). Best-effort: no sound server just means shares stay
-// video-only, and the web app's hint explains it.
-// ---------------------------------------------------------------------------
+// Echo-free capture architecture. Capturing the real output monitor sends
+// the CALL itself back to everyone (they hear themselves). Instead:
+//
+//   apps (movie, browser, ...) --> venpoint_apps (null sink, made default)
+//        |-- module-loopback --> real sink        (sharer still hears apps)
+//        '-- monitor --> venpoint_system_audio    (what the share captures)
+//   call audio --> real sink DIRECTLY             (renderer routes output)
+//
+// So the captured mix contains every app EXCEPT the call. Everything is
+// restored on quit: default sink back, modules unloaded (PulseAudio then
+// rescues app streams onto the restored default automatically).
 const SYSTEM_AUDIO_SOURCE = "venpoint_system_audio";
-let systemAudioModuleId = null;
-// Last outcome, served to the renderer so the share hint can say what
-// actually went wrong instead of guessing.
+const APPS_SINK = "venpoint_apps";
+let audioModuleIds = [];
+let originalDefaultSink = null;
 let systemAudioStatus = { state: "pending", detail: "not attempted yet" };
+
+async function pactlOut(args) {
+  return (await run("pactl", args)).stdout;
+}
 
 async function defaultSinkName() {
   try {
-    const name = (await run("pactl", ["get-default-sink"])).stdout.trim();
+    const name = (await pactlOut(["get-default-sink"])).trim();
 
     if (name) {
       return name;
@@ -45,7 +61,7 @@ async function defaultSinkName() {
     // older PulseAudio (< 15) has no get-default-sink — fall through
   }
 
-  const info = (await run("pactl", ["info"])).stdout;
+  const info = await pactlOut(["info"]);
   const match = /^Default Sink:\s*(.+)$/m.exec(info);
 
   if (!match) {
@@ -55,46 +71,120 @@ async function defaultSinkName() {
   return match[1].trim();
 }
 
+async function sinkDescription(sinkName) {
+  const listing = await pactlOut(["list", "sinks"]);
+  const block = listing.split(/^Sink #/m).find((chunk) => chunk.includes(`Name: ${sinkName}`));
+  const match = block && /Description:\s*(.+)/.exec(block);
+  return match ? match[1].trim() : sinkName;
+}
+
+// Streams already playing keep their sink when the default changes; move
+// them into the capture sink so a movie started before the call is heard.
+// The loopback's own stream and this app's audio must stay put.
+async function moveForeignStreamsTo(sink) {
+  const listing = await pactlOut(["list", "sink-inputs"]);
+
+  for (const block of listing.split(/^Sink Input #/m).slice(1)) {
+    const index = /^(\d+)/.exec(block)?.[1];
+    const isLoopback = /module-loopback/.test(block);
+    const pid = /application\.process\.id = "(\d+)"/.exec(block)?.[1];
+    const ours = pid !== undefined && Number(pid) === process.pid;
+
+    if (index && !isLoopback && !ours) {
+      await run("pactl", ["move-sink-input", index, sink]).catch(() => {});
+    }
+  }
+}
+
 async function ensureSystemAudioSource() {
   if (process.platform !== "linux") {
     return;
   }
 
   try {
-    const { stdout } = await run("pactl", ["list", "short", "modules"]);
+    const sinks = await pactlOut(["list", "short", "sinks"]);
+    const sources = await pactlOut(["list", "short", "sources"]);
+    const current = await defaultSinkName();
 
-    if (stdout.includes(`source_name=${SYSTEM_AUDIO_SOURCE}`)) {
-      systemAudioStatus = { state: "ok", detail: "source present" };
-      return; // left over from a previous run (crash) — reuse it
+    if (!originalDefaultSink && current !== APPS_SINK) {
+      originalDefaultSink = current;
     }
 
-    // Resolve the default sink to its literal name: token forms like
-    // @DEFAULT_SINK@.monitor are not valid module arguments.
-    const sink = await defaultSinkName();
-    const load = await run("pactl", [
-      "load-module",
-      "module-remap-source",
-      `master=${sink}.monitor`,
-      `source_name=${SYSTEM_AUDIO_SOURCE}`,
-      "source_properties=device.description=Venpoint-System-Audio",
-    ]);
-    systemAudioModuleId = load.stdout.trim();
-    systemAudioStatus = { state: "ok", detail: `capturing monitor of '${sink}'` };
+    if (sinks.includes(APPS_SINK) && sources.includes(SYSTEM_AUDIO_SOURCE) && current === APPS_SINK) {
+      systemAudioStatus = {
+        state: "ok",
+        detail: "capture sink active",
+        realSinkDescription: originalDefaultSink ? await sinkDescription(originalDefaultSink) : "",
+      };
+      return; // already set up (this run or a crashed previous one)
+    }
+
+    const real = originalDefaultSink;
+
+    if (!real) {
+      throw new Error("could not determine the real output device");
+    }
+
+    if (!sinks.includes(APPS_SINK)) {
+      audioModuleIds.push(
+        (await pactlOut([
+          "load-module",
+          "module-null-sink",
+          `sink_name=${APPS_SINK}`,
+          "sink_properties=device.description=Venpoint-Share-Capture",
+        ])).trim()
+      );
+      audioModuleIds.push(
+        (await pactlOut([
+          "load-module",
+          "module-loopback",
+          `source=${APPS_SINK}.monitor`,
+          `sink=${real}`,
+          "latency_msec=40",
+        ])).trim()
+      );
+    }
+
+    if (!sources.includes(SYSTEM_AUDIO_SOURCE)) {
+      audioModuleIds.push(
+        (await pactlOut([
+          "load-module",
+          "module-remap-source",
+          `master=${APPS_SINK}.monitor`,
+          `source_name=${SYSTEM_AUDIO_SOURCE}`,
+          "source_properties=device.description=Venpoint-System-Audio",
+        ])).trim()
+      );
+    }
+
+    await run("pactl", ["set-default-sink", APPS_SINK]);
+    await moveForeignStreamsTo(APPS_SINK);
+
+    systemAudioStatus = {
+      state: "ok",
+      detail: "capture sink active",
+      realSinkDescription: await sinkDescription(real),
+    };
   } catch (error) {
     const raw = (error.stderr || error.message || String(error)).trim();
-    const detail = raw.replace(/\s+/g, " ").slice(0, 200);
-    systemAudioStatus = { state: "failed", detail };
-    console.warn("System-audio source unavailable:", detail);
+    systemAudioStatus = { state: "failed", detail: raw.replace(/\s+/g, " ").slice(0, 200) };
+    console.warn("System-audio setup failed:", systemAudioStatus.detail);
+    removeSystemAudioSource(); // tear down any half-built pieces
   }
 }
 
 function removeSystemAudioSource() {
-  if (systemAudioModuleId) {
-    const moduleId = systemAudioModuleId;
-    systemAudioModuleId = null;
-    // Fire and forget on quit; a leak is reused (not duplicated) next start.
+  if (originalDefaultSink) {
+    execFile("pactl", ["set-default-sink", originalDefaultSink], () => {});
+  }
+
+  // Unloading the null sink makes PulseAudio rescue its streams onto the
+  // (just restored) default, so apps keep playing without our help.
+  for (const moduleId of audioModuleIds.reverse()) {
     execFile("pactl", ["unload-module", moduleId], () => {});
   }
+
+  audioModuleIds = [];
 }
 
 ipcMain.handle("system-audio:status", () => ({ ...systemAudioStatus, appVersion: app.getVersion() }));
@@ -240,7 +330,9 @@ app.whenReady().then(() => {
       // simply reused. Cheap (two pactl calls) and fixes itself over time.
       await ensureSystemAudioSource();
       const sources = await getShareSources();
-      const chosenId = await pickShareSource(sources);
+      // Under the PipeWire portal the OS dialog already made the choice;
+      // showing our picker again would be a second, redundant prompt.
+      const chosenId = USE_PIPEWIRE_CAPTURE && sources.length > 0 ? sources[0].id : await pickShareSource(sources);
       const source = sources.find((candidate) => candidate.id === chosenId);
 
       if (!source) {

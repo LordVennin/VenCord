@@ -825,10 +825,11 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
             playRingChime();
           }
 
-          // Show the live-call bar promptly: once now, once after the SFU
-          // has definitely registered the caller.
-          void pollActiveCalls();
-          window.setTimeout(() => void pollActiveCalls(), 3000);
+          // Show the live-call bar promptly: staged polls straddle the
+          // server's cache window and the SFU registering the caller.
+          window.setTimeout(() => void pollActiveCalls(), 800);
+          window.setTimeout(() => void pollActiveCalls(), 2500);
+          window.setTimeout(() => void pollActiveCalls(), 5000);
         } else {
           // The conversation a message belongs to comes from INSIDE the
           // ratchet: a group tag there is authenticated by the sender, so the

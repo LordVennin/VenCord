@@ -1313,6 +1313,12 @@ route("POST", "/calls/token", async ({ req, res }) => {
   }
 
   const token = mintCallToken(config, room, session.username, session.displayName);
+  // A token means a join is imminent: drop the live-rooms cache once the SFU
+  // has had a moment to register it, so callees' polls see the call in ~1s
+  // instead of riding out a stale cached "no rooms".
+  setTimeout(() => {
+    liveRoomsCache.at = 0;
+  }, 1200);
   sendJson(res, 200, { token, wsUrl: config.wsUrl, room });
 });
 
