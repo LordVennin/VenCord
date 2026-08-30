@@ -81,14 +81,52 @@ async function sinkDescription(sinkName) {
 // Streams already playing keep their sink when the default changes; move
 // them into the capture sink so a movie started before the call is heard.
 // The loopback's own stream and this app's audio must stay put.
+// Chromium plays audio from a child utility process, so "is this stream
+// ours?" must consider the whole process tree, not just the main pid.
+function ourPids() {
+  const fs = require("node:fs");
+  const byParent = new Map();
+
+  for (const entry of fs.readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) {
+      continue;
+    }
+
+    try {
+      const stat = fs.readFileSync(`/proc/${entry}/stat`, "utf8");
+      const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+      const list = byParent.get(ppid) ?? [];
+      list.push(Number(entry));
+      byParent.set(ppid, list);
+    } catch {
+      // process vanished mid-walk
+    }
+  }
+
+  const mine = new Set([process.pid]);
+  const queue = [process.pid];
+
+  while (queue.length > 0) {
+    for (const child of byParent.get(queue.shift()) ?? []) {
+      if (!mine.has(child)) {
+        mine.add(child);
+        queue.push(child);
+      }
+    }
+  }
+
+  return mine;
+}
+
 async function moveForeignStreamsTo(sink) {
+  const mine = ourPids();
   const listing = await pactlOut(["list", "sink-inputs"]);
 
   for (const block of listing.split(/^Sink Input #/m).slice(1)) {
     const index = /^(\d+)/.exec(block)?.[1];
     const isLoopback = /module-loopback/.test(block);
     const pid = /application\.process\.id = "(\d+)"/.exec(block)?.[1];
-    const ours = pid !== undefined && Number(pid) === process.pid;
+    const ours = pid !== undefined && mine.has(Number(pid));
 
     if (index && !isLoopback && !ours) {
       await run("pactl", ["move-sink-input", index, sink]).catch(() => {});
@@ -110,12 +148,31 @@ async function ensureSystemAudioSource() {
       originalDefaultSink = current;
     }
 
-    if (sinks.includes(APPS_SINK) && sources.includes(SYSTEM_AUDIO_SOURCE) && current === APPS_SINK) {
+    // A capture source left by an older version records the REAL output
+    // (the echo bug). Only trust one that provably remaps the apps sink.
+    if (sources.includes(SYSTEM_AUDIO_SOURCE)) {
+      const modules = await pactlOut(["list", "short", "modules"]);
+      const staleLine = modules
+        .split("\n")
+        .find(
+          (line) =>
+            line.includes(`source_name=${SYSTEM_AUDIO_SOURCE}`) && !line.includes(`master=${APPS_SINK}.monitor`)
+        );
+
+      if (staleLine) {
+        await run("pactl", ["unload-module", staleLine.split("\t")[0]]).catch(() => {});
+      }
+    }
+
+    const sourcesNow = await pactlOut(["list", "short", "sources"]);
+
+    if (sinks.includes(APPS_SINK) && sourcesNow.includes(SYSTEM_AUDIO_SOURCE) && current === APPS_SINK) {
       systemAudioStatus = {
         state: "ok",
         detail: "capture sink active",
         realSinkDescription: originalDefaultSink ? await sinkDescription(originalDefaultSink) : "",
       };
+      startSinkEnforcement();
       return; // already set up (this run or a crashed previous one)
     }
 
@@ -145,7 +202,7 @@ async function ensureSystemAudioSource() {
       );
     }
 
-    if (!sources.includes(SYSTEM_AUDIO_SOURCE)) {
+    if (!sourcesNow.includes(SYSTEM_AUDIO_SOURCE)) {
       audioModuleIds.push(
         (await pactlOut([
           "load-module",
@@ -165,6 +222,7 @@ async function ensureSystemAudioSource() {
       detail: "capture sink active",
       realSinkDescription: await sinkDescription(real),
     };
+    startSinkEnforcement();
   } catch (error) {
     const raw = (error.stderr || error.message || String(error)).trim();
     systemAudioStatus = { state: "failed", detail: raw.replace(/\s+/g, " ").slice(0, 200) };
@@ -173,7 +231,58 @@ async function ensureSystemAudioSource() {
   }
 }
 
+// The last line of defense against echo: every few seconds, any of OUR
+// streams found on the capture sink is moved to the real device at the
+// PulseAudio level. Renderer-side output routing does this politely; the
+// enforcer guarantees it even where per-element sink selection is flaky.
+let enforceTimer = null;
+
+async function enforceCallAudioOffCaptureSink() {
+  if (!originalDefaultSink || systemAudioStatus.state !== "ok") {
+    return;
+  }
+
+  try {
+    const mine = ourPids();
+    const sinksShort = await pactlOut(["list", "short", "sinks"]);
+    const captureIndex = sinksShort
+      .split("\n")
+      .find((line) => line.includes(APPS_SINK))
+      ?.split("\t")[0];
+
+    if (!captureIndex) {
+      return;
+    }
+
+    const listing = await pactlOut(["list", "sink-inputs"]);
+
+    for (const block of listing.split(/^Sink Input #/m).slice(1)) {
+      const index = /^(\d+)/.exec(block)?.[1];
+      const pid = /application\.process\.id = "(\d+)"/.exec(block)?.[1];
+      const sinkMatch = /Sink:\s*(\d+)/.exec(block)?.[1];
+      const ours = pid !== undefined && mine.has(Number(pid));
+
+      if (index && ours && sinkMatch === captureIndex) {
+        await run("pactl", ["move-sink-input", index, originalDefaultSink]).catch(() => {});
+      }
+    }
+  } catch {
+    // best effort; next tick retries
+  }
+}
+
+function startSinkEnforcement() {
+  if (enforceTimer === null) {
+    enforceTimer = setInterval(() => void enforceCallAudioOffCaptureSink(), 3000);
+  }
+}
+
 function removeSystemAudioSource() {
+  if (enforceTimer !== null) {
+    clearInterval(enforceTimer);
+    enforceTimer = null;
+  }
+
   if (originalDefaultSink) {
     execFile("pactl", ["set-default-sink", originalDefaultSink], () => {});
   }
