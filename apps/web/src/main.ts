@@ -1352,20 +1352,25 @@ async function getPreviewUrl(pointer: AttachmentPointer): Promise<string> {
 // Views
 // ---------------------------------------------------------------------------
 
-function renderAuth(initialError = ""): void {
+function renderAuth(initialError = "", mode: "login" | "register" = "login"): void {
   stopSync();
 
+  const registering = mode === "register";
   const errorLine = el("div", { class: "error" }, initialError);
   const username = el("input", { placeholder: "username", autocomplete: "username" });
-  const displayName = el("input", { placeholder: "display name (register only)" });
+  const displayName = el("input", { placeholder: "display name" });
   const inviteCodeInput = el("input", { placeholder: "invite code (if required)" });
-  const password = el("input", { placeholder: "password", type: "password", autocomplete: "current-password" });
+  const password = el("input", {
+    placeholder: "password",
+    type: "password",
+    autocomplete: registering ? "new-password" : "current-password",
+  });
 
-  const submit = async (register: boolean) => {
+  const submit = async () => {
     errorLine.textContent = "";
 
     try {
-      if (register) {
+      if (registering) {
         await api.register(username.value.trim(), displayName.value.trim(), password.value, inviteCodeInput.value.trim() || undefined);
       }
 
@@ -1376,29 +1381,33 @@ function renderAuth(initialError = ""): void {
     }
   };
 
-  const loginButton = el("button", {}, "Log in");
-  loginButton.addEventListener("click", () => void submit(false));
-  const registerButton = el("button", { class: "ghost" }, "Register & log in");
-  registerButton.addEventListener("click", () => void submit(true));
-  password.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      void submit(false);
-    }
-  });
+  const submitButton = el("button", {}, registering ? "Create account" : "Log in");
+  submitButton.addEventListener("click", () => void submit());
+  const switchButton = el("button", { class: "ghost" }, registering ? "Back to log in" : "Create account");
+  switchButton.addEventListener("click", () => renderAuth("", registering ? "login" : "register"));
+
+  for (const field of [username, displayName, password, inviteCodeInput]) {
+    field.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        void submit();
+      }
+    });
+  }
 
   app.replaceChildren(
     el(
       "div",
       { class: "auth-wrap" },
       el("h1", {}, "Venpoint"),
-      el("div", { class: "sub" }, "End-to-end encrypted messaging (Signal protocol)"),
+      el("div", { class: "sub" }, registering ? "Create your account" : "End-to-end encrypted messaging (Signal protocol)"),
       username,
-      displayName,
-      inviteCodeInput,
+      ...(registering ? [displayName] : []),
       password,
+      ...(registering ? [inviteCodeInput] : []),
       errorLine,
-      loginButton,
-      registerButton
+      submitButton,
+      el("div", { class: "auth-divider" }, registering ? "already have an account?" : "new here?"),
+      switchButton
     )
   );
 }
@@ -2234,11 +2243,22 @@ async function renderMain(): Promise<void> {
         lastDayLabel = label;
       }
 
-      // In groups, inbound bubbles carry the sender's avatar so a glance
-      // tells who is talking. Own messages sit right-aligned as before.
-      if (activeGroup && entry.direction === "in" && entry.sender) {
+      // Every bubble carries its author's avatar — inbound on the left,
+      // own messages on the right — in DMs and groups alike.
+      const me = api.currentUser;
+
+      if (entry.direction === "out" && me) {
         withDaySeparators.push(
-          el("div", { class: "msg-row" }, avatarEl(entry.sender, entry.sender, 26), renderEntry(entry))
+          el("div", { class: "msg-row mine-row" }, renderEntry(entry), avatarEl(me.username, me.displayName, 26))
+        );
+      } else if (entry.direction === "in") {
+        // Legacy group entries predating sender tracking have no name to
+        // resolve an avatar from; they render bare rather than mislabeled.
+        const sender = entry.sender ?? (activeGroup ? "" : activePeer!.username);
+        withDaySeparators.push(
+          sender
+            ? el("div", { class: "msg-row" }, avatarEl(sender, sender, 26), renderEntry(entry))
+            : renderEntry(entry)
         );
       } else {
         withDaySeparators.push(renderEntry(entry));
