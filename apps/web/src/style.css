@@ -1136,3 +1136,7 @@ button.ghost.active {
   object-fit: contain;
   background: #000;
 }
+
+.call-bar .call-error:empty {
+  display: none;
+}

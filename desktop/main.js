@@ -459,7 +459,7 @@ app.whenReady().then(() => {
     return [];
   };
 
-  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+  session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
     try {
       // Re-check the system-audio source per share: the sound server may not
       // have been ready at app launch, and a leaked-but-valid source is
@@ -478,7 +478,10 @@ app.whenReady().then(() => {
 
       const streams = { video: source };
 
-      if (process.platform === "win32") {
+      // Loopback only when the page actually asked for audio: on machines
+      // where loopback initialization fails, an unconditional attach killed
+      // the whole capture — the renderer retries audio-less through here.
+      if (process.platform === "win32" && request.audioRequested) {
         streams.audio = "loopback";
       }
 

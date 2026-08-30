@@ -35,6 +35,7 @@ let audioSink: HTMLElement | null = null;
 let lastError = "";
 
 let mountedBar: HTMLElement | null = null;
+let errorSlot: HTMLElement | null = null;
 let chipsSlot: HTMLElement | null = null;
 let controlsSlot: HTMLElement | null = null;
 let devicesSlot: HTMLElement | null = null;
@@ -748,32 +749,61 @@ function refreshBar(): void {
       // Motion profile: the default share encoding favors static detail and
       // collapses to a slideshow under movement; 1080p30 with a real bitrate
       // keeps games and video watchable.
-      void room.localParticipant
-        .setScreenShareEnabled(
+      const startShare = (withAudio: boolean) =>
+        room.localParticipant.setScreenShareEnabled(
           !sharing,
-          { audio: true, systemAudio: "include", contentHint: "motion", resolution: ScreenSharePresets.h1080fps30.resolution },
+          {
+            audio: withAudio,
+            ...(withAudio ? { systemAudio: "include" as const } : {}),
+            contentHint: "motion",
+            resolution: ScreenSharePresets.h1080fps30.resolution,
+          },
           { screenShareEncoding: ScreenSharePresets.h1080fps30.encoding }
-        )
-        .then(() => {
-          if (sharing) {
-            dropMonitorAudio(room);
-          } else {
-            if (desktopPlatform() === "linux") {
-              void routeCallAudioToRealDevice(room);
-            }
+        );
 
-            void maybeAddMonitorAudio(room);
+      const afterShareChange = () => {
+        if (sharing) {
+          dropMonitorAudio(room);
+        } else {
+          if (desktopPlatform() === "linux") {
+            void routeCallAudioToRealDevice(room);
           }
 
-          refreshBar();
-        })
+          void maybeAddMonitorAudio(room);
+        }
+
+        refreshBar();
+      };
+
+      lastError = "";
+      void startShare(true)
+        .then(afterShareChange)
         .catch((error) => {
           // Cancelling the OS picker is a normal path, not an error state.
-          if (!(error instanceof DOMException && error.name === "NotAllowedError")) {
-            console.warn("Screen share failed:", error);
+          if (error instanceof DOMException && error.name === "NotAllowedError") {
+            refreshBar();
+            return;
           }
 
-          refreshBar();
+          // Anything else is likely the audio half of the capture dying
+          // (Windows loopback on some drivers): retry once without audio so
+          // video still flows, and say so instead of failing silently.
+          console.warn("Share with audio failed; retrying video-only:", error);
+
+          if (sharing) {
+            refreshBar();
+            return;
+          }
+
+          void startShare(false)
+            .then(afterShareChange)
+            .catch((secondError) => {
+              lastError = `Screen share failed: ${
+                secondError instanceof Error ? secondError.message : String(secondError)
+              }`;
+              console.error("Screen share failed:", secondError);
+              refreshBar();
+            });
         });
     });
     controls.push(shareButton);
@@ -799,6 +829,11 @@ function refreshBar(): void {
   controls.push(leaveButton);
 
   controlsSlot.replaceChildren(...controls);
+
+  if (errorSlot) {
+    errorSlot.textContent = lastError;
+  }
+
   syncShareSlot();
 }
 
@@ -827,12 +862,14 @@ export function renderCallBar(conversationKey: string): HTMLElement | null {
   shareSlot = el("div", "share-slot");
   sharePanels.clear(); // full mount: panels re-attach once each
 
+  errorSlot = el("div", "call-error");
+  errorSlot.textContent = lastError;
   mountedBar = el(
     "div",
     "call-bar",
     el("div", "call-top", chipsSlot, controlsSlot),
     devicesSlot,
-    ...(lastError ? [el("div", "call-error", lastError)] : []),
+    errorSlot,
     shareSlot
   );
 
