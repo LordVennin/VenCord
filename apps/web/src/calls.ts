@@ -74,7 +74,13 @@ async function maybeAddMonitorAudio(room: Room): Promise<void> {
 
   try {
     const devices = await navigator.mediaDevices.enumerateDevices();
-    const monitor = devices.find((device) => device.kind === "audioinput" && /monitor/i.test(device.label));
+    const inputs = devices.filter((device) => device.kind === "audioinput");
+    // The desktop shell remaps the default output monitor into this named
+    // source (Chromium hides raw monitors); match it first, with a plain
+    // monitor label as fallback for exotic setups.
+    const monitor =
+      inputs.find((device) => /venpoint.system.audio/i.test(device.label)) ??
+      inputs.find((device) => /monitor/i.test(device.label));
 
     if (!monitor) {
       return;

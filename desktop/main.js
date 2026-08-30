@@ -8,12 +8,65 @@
 // exactly one read-only marker object. Navigation is pinned to the app
 // origin; everything else opens in the system browser.
 const { app, BrowserWindow, desktopCapturer, ipcMain, session, shell } = require("electron");
+const { execFile } = require("node:child_process");
 const path = require("node:path");
+const { promisify } = require("node:util");
+
+const run = promisify(execFile);
 
 const APP_URL = process.env.VENPOINT_URL ?? "https://venpoint.fyi";
 const APP_ORIGIN = new URL(APP_URL).origin;
 
 let mainWindow = null;
+
+// ---------------------------------------------------------------------------
+// Linux system audio. Chromium deliberately hides PulseAudio/PipeWire
+// "monitor" sources from pages, so the renderer can never capture system
+// audio directly — but the main process can ask the sound server to remap
+// the default output's monitor into an ordinary source, which Chromium then
+// lists like any microphone. Works on PulseAudio and PipeWire (pipewire-
+// pulse speaks pactl). Best-effort: no sound server just means shares stay
+// video-only, and the web app's hint explains it.
+// ---------------------------------------------------------------------------
+const SYSTEM_AUDIO_SOURCE = "venpoint_system_audio";
+let systemAudioModuleId = null;
+
+async function ensureSystemAudioSource() {
+  if (process.platform !== "linux") {
+    return;
+  }
+
+  try {
+    const { stdout } = await run("pactl", ["list", "short", "modules"]);
+
+    if (stdout.includes(`source_name=${SYSTEM_AUDIO_SOURCE}`)) {
+      return; // left over from a previous run (crash) — reuse it
+    }
+
+    // Resolve the default sink to its literal name: token forms like
+    // @DEFAULT_SINK@.monitor are not valid module arguments.
+    const sink = (await run("pactl", ["get-default-sink"])).stdout.trim();
+    const load = await run("pactl", [
+      "load-module",
+      "module-remap-source",
+      `master=${sink}.monitor`,
+      `source_name=${SYSTEM_AUDIO_SOURCE}`,
+      "source_properties=device.description=Venpoint-System-Audio",
+    ]);
+    systemAudioModuleId = load.stdout.trim();
+  } catch (error) {
+    console.warn("System-audio source unavailable (no PulseAudio/PipeWire?):", error.message);
+  }
+}
+
+function removeSystemAudioSource() {
+  if (systemAudioModuleId) {
+    const moduleId = systemAudioModuleId;
+    systemAudioModuleId = null;
+    // Fire and forget on quit; a leak is reused (not duplicated) next start.
+    execFile("pactl", ["unload-module", moduleId], () => {});
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Screen-share source picker. Electron has no built-in picker UI, so a small
@@ -118,6 +171,8 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  void ensureSystemAudioSource();
+
   // Media/notification permissions: the app origin gets them, nobody else.
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
     const allowed = ["media", "notifications", "display-capture", "fullscreen", "clipboard-sanitized-write"];
@@ -179,6 +234,8 @@ app.whenReady().then(() => {
     }
   });
 });
+
+app.on("will-quit", removeSystemAudioSource);
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {

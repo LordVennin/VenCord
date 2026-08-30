@@ -204,6 +204,28 @@ function el<K extends keyof HTMLElementTagNameMap>(
 // Message text is built as DOM text nodes (never HTML), so linkifying only
 // upgrades http(s) substrings into real anchors — the scheme match means a
 // crafted message can never smuggle javascript: or data: URLs into an href.
+// Full-size image viewer: centered over a blurred backdrop, closed by a
+// click anywhere or Escape. (New-tab viewing broke inside the desktop
+// shell, whose window policy rightly refuses blob: popups.)
+function openLightbox(src: string, alt: string): void {
+  const overlay = el("div", { class: "lightbox" });
+  overlay.append(el("img", { src, alt }));
+
+  const close = () => {
+    overlay.remove();
+    document.removeEventListener("keydown", onKey);
+  };
+  const onKey = (event: KeyboardEvent) => {
+    if (event.key === "Escape") {
+      close();
+    }
+  };
+
+  overlay.addEventListener("click", close);
+  document.addEventListener("keydown", onKey);
+  document.body.append(overlay);
+}
+
 const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/g;
 
 function linkifyText(text: string): DocumentFragment {
@@ -2200,7 +2222,7 @@ async function renderMain(): Promise<void> {
 
         preview.addEventListener("click", () => {
           if (preview.src) {
-            window.open(preview.src, "_blank");
+            openLightbox(preview.src, pointer.name);
           }
         });
         // Only dimension-less legacy images can shift layout on load; keep
