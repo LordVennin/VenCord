@@ -70,6 +70,39 @@ let isAdminUser = false;
 let callsEnabled = false;
 // One-shot error from the last call attempt, shown once in the chat view.
 let callNotice = "";
+// Usernames currently online (friends + group co-members), refreshed ~30s.
+let onlineUsers = new Set<string>();
+let presenceTimer: number | null = null;
+
+async function pollPresence(): Promise<void> {
+  if (!api.isAuthenticated) {
+    return;
+  }
+
+  try {
+    const { online } = await api.getPresence();
+    const next = new Set(online);
+
+    if (JSON.stringify([...next].sort()) !== JSON.stringify([...onlineUsers].sort())) {
+      onlineUsers = next;
+      await renderMain();
+    }
+  } catch {
+    // best effort; next poll retries
+  }
+}
+
+function startPresencePolling(): void {
+  if (presenceTimer !== null) {
+    return;
+  }
+
+  presenceTimer = window.setInterval(() => {
+    if (!document.hidden) {
+      void pollPresence();
+    }
+  }, 30_000);
+}
 // conversationKey -> participant count for calls currently live on the SFU.
 let activeCalls: Record<string, number> = {};
 let activeCallsTimer: number | null = null;
@@ -228,6 +261,14 @@ function openLightbox(src: string, alt: string): void {
 
 const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/g;
 
+function extractYouTubeId(url: string): string | null {
+  const match =
+    /^https?:\/\/(?:www\.)?youtube\.com\/watch\?(?:.*&)?v=([\w-]{6,20})/.exec(url) ??
+    /^https?:\/\/(?:www\.)?youtube\.com\/shorts\/([\w-]{6,20})/.exec(url) ??
+    /^https?:\/\/youtu\.be\/([\w-]{6,20})/.exec(url);
+  return match ? match[1] : null;
+}
+
 function linkifyText(text: string): DocumentFragment {
   const fragment = document.createDocumentFragment();
   let last = 0;
@@ -246,6 +287,26 @@ function linkifyText(text: string): DocumentFragment {
     }
 
     fragment.append(el("a", { href: url, target: "_blank", rel: "noopener noreferrer", class: "msg-link" }, url), trailing);
+
+    // YouTube links get a click-to-load embed: nothing is fetched from
+    // Google until the reader opts in, and the iframe uses the no-cookie
+    // domain.
+    const videoId = extractYouTubeId(url);
+
+    if (videoId) {
+      const embedButton = el("button", { class: "ghost yt-embed-btn" }, "\u25b6 Load embed");
+      embedButton.addEventListener("click", () => {
+        const frame = el("iframe", {
+          class: "yt-embed",
+          src: `https://www.youtube-nocookie.com/embed/${videoId}`,
+          allow: "fullscreen; picture-in-picture; encrypted-media",
+          allowfullscreen: "",
+        });
+        embedButton.replaceWith(frame);
+      });
+      fragment.append(embedButton);
+    }
+
     last = start + match[0].length;
   }
 
@@ -1063,6 +1124,13 @@ function startEventStream(): void {
             // re-render so the request inbox appears without a reload.
             if (chunk.includes("friends")) {
               void refreshFriends().then(() => renderMain());
+              void pollPresence();
+            }
+
+            // The server nudges everyone who could join a freshly-started
+            // call; poll immediately instead of waiting out the interval.
+            if (chunk.includes("call-activity")) {
+              void pollActiveCalls();
             }
 
             // A friend changed their status or avatar: drop the cached
@@ -1220,7 +1288,7 @@ async function attemptSessionRecovery(peerUsername: string, senderDeviceId: stri
 // Outbound queue: submitting captures text/files and clears the composer
 // instantly; this drain loop sends strictly in order. Rapid submissions can
 // neither race each other nor double-read the composer.
-type OutboundItem = { peer: ApiUser; kind: "text"; text: string } | { peer: ApiUser; kind: "file"; file: File };
+type OutboundItem = { peer: ApiUser; kind: "text"; text: string } | { peer: ApiUser; kind: "file"; file: File; spoiler: boolean };
 
 const outboundQueue: OutboundItem[] = [];
 let drainingOutbound = false;
@@ -1245,7 +1313,7 @@ async function drainOutbound(): Promise<void> {
         if (item.kind === "text") {
           await sendPayloadTo(item.peer, { v: 1, kind: "text", text: item.text }, { text: item.text });
         } else {
-          await sendFileTo(item.peer, item.file);
+          await sendFileTo(item.peer, item.file, item.spoiler);
         }
 
         outboundQueue.shift();
@@ -1272,7 +1340,7 @@ async function drainOutbound(): Promise<void> {
 // as removable chips above the composer; nothing uploads until Send/Enter.
 // ---------------------------------------------------------------------------
 
-type StagedAttachment = { id: string; file: File; thumbUrl: string | null };
+type StagedAttachment = { id: string; file: File; thumbUrl: string | null; spoiler: boolean };
 
 let stagedAttachments: StagedAttachment[] = [];
 
@@ -1294,6 +1362,7 @@ function stageFiles(files: Iterable<File>): string | null {
       id: crypto.randomUUID(),
       file,
       thumbUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
+      spoiler: false,
     });
   }
 
@@ -1310,7 +1379,7 @@ function clearStagedAttachments(): void {
   stagedAttachments = [];
 }
 
-async function sendFileTo(peer: ApiUser, file: File): Promise<void> {
+async function sendFileTo(peer: ApiUser, file: File, spoiler = false): Promise<void> {
   if (file.size > MAX_ATTACHMENT_BYTES) {
     throw new Error(`Files are limited to ${formatFileSize(MAX_ATTACHMENT_BYTES)} for now (${file.name} is ${formatFileSize(file.size)}).`);
   }
@@ -1332,6 +1401,7 @@ async function sendFileTo(peer: ApiUser, file: File): Promise<void> {
     size: file.size,
     expiresAt: uploaded.expiresAt,
     ...(dimensions ?? {}),
+    ...(spoiler ? { spoiler: true } : {}),
   };
 
   // Cache our own plaintext locally so the preview works without a refetch.
@@ -1531,7 +1601,12 @@ async function renderMain(): Promise<void> {
         const item = el(
           "div",
           { class: `contact${activePeer?.username === contact.username ? " active" : ""}${unread > 0 ? " unread" : ""}` },
-          avatarEl(contact.username, contact.displayName, 26, isGroup),
+          el(
+            "span",
+            { class: "avatar-wrap" },
+            avatarEl(contact.username, contact.displayName, 26, isGroup),
+            !isGroup && onlineUsers.has(contact.username) ? el("span", { class: "online-dot", title: "Online" }) : ""
+          ),
           el(
             "span",
             { class: "contact-text" },
@@ -2221,7 +2296,17 @@ async function renderMain(): Promise<void> {
           preview.addEventListener("load", () => preview.removeAttribute("style"), { once: true });
         }
 
+        if (pointer.spoiler) {
+          preview.classList.add("spoiler-hidden");
+        }
+
         preview.addEventListener("click", () => {
+          // First click on a spoiler reveals; the next opens the lightbox.
+          if (preview.classList.contains("spoiler-hidden")) {
+            preview.classList.remove("spoiler-hidden");
+            return;
+          }
+
           if (preview.src) {
             openLightbox(preview.src, pointer.name);
           }
@@ -2318,11 +2403,11 @@ async function renderMain(): Promise<void> {
 
       input.value = "";
       errorLine.textContent = "";
-      const files = stagedAttachments.map((staged) => staged.file);
+      const files = stagedAttachments.map((staged) => ({ file: staged.file, spoiler: staged.spoiler }));
       clearStagedAttachments();
 
-      for (const file of files) {
-        enqueueSend({ peer, kind: "file", file });
+      for (const item of files) {
+        enqueueSend({ peer, kind: "file", file: item.file, spoiler: item.spoiler });
       }
 
       if (text) {
@@ -2523,7 +2608,12 @@ async function renderMain(): Promise<void> {
           el(
             "span",
             { class: "member-label" },
-            avatarEl(member, member, 22),
+            el(
+              "span",
+              { class: "avatar-wrap" },
+              avatarEl(member, member, 22),
+              onlineUsers.has(member) ? el("span", { class: "online-dot", title: "Online" }) : ""
+            ),
             el(
               "span",
               {},
@@ -2722,13 +2812,42 @@ async function renderMain(): Promise<void> {
         void renderMain();
       });
 
+      const spoilerToggle = el(
+        "button",
+        { class: `ghost chip-spoiler${staged.spoiler ? " active" : ""}`, title: staged.spoiler ? "Sending as spoiler — click to unmark" : "Mark as spoiler (blurred until clicked)" },
+        staged.spoiler ? "🙈 spoiler" : "🙈"
+      );
+      spoilerToggle.addEventListener("click", () => {
+        staged.spoiler = !staged.spoiler;
+        void renderMain();
+      });
+
       return el(
         "div",
-        { class: "attachment-chip" },
+        { class: `attachment-chip${staged.spoiler ? " spoiler-marked" : ""}` },
         staged.thumbUrl ? el("img", { src: staged.thumbUrl, alt: staged.file.name }) : el("span", { class: "chip-icon" }, "📄"),
         el("span", { class: "chip-name" }, staged.file.name || "pasted image", el("small", {}, ` ${formatFileSize(staged.file.size)}`)),
+        spoilerToggle,
         removeButton
       );
+    });
+
+    chat.addEventListener("dragover", (event) => {
+      if (event.dataTransfer?.types.includes("Files")) {
+        event.preventDefault();
+        chat.classList.add("drop-target");
+      }
+    });
+    chat.addEventListener("dragleave", () => chat.classList.remove("drop-target"));
+    chat.addEventListener("drop", (event) => {
+      const files = [...(event.dataTransfer?.files ?? [])];
+
+      if (files.length > 0) {
+        event.preventDefault();
+        chat.classList.remove("drop-target");
+        errorLine.textContent = stageFiles(files) ?? "";
+        void renderMain();
+      }
     });
 
     chat.append(
@@ -2869,6 +2988,9 @@ async function bootstrapSession(): Promise<void> {
     void pollActiveCalls();
     startActiveCallsPolling();
   }
+
+  void pollPresence();
+  startPresencePolling();
 
   // Admin status is discovered, not stored: the only signal is whether the
   // admin API answers, so a non-admin never sees the panel exists.

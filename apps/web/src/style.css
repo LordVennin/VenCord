@@ -900,12 +900,10 @@ input:focus {
 }
 
 .screen-share-video {
+  /* The resizable box owns the size (fixed height = stable layout before
+     the first frame, no scroll shove); the video just fills it. */
   width: 100%;
-  /* Reserve the box before the first frame arrives: without an intrinsic
-     size the panel starts at zero height and inflates a moment later,
-     shoving the chat's scroll position off the bottom. */
-  aspect-ratio: 16 / 9;
-  max-height: 55vh;
+  height: 100%;
   background: #000;
   border-radius: 6px;
   object-fit: contain;
@@ -914,7 +912,8 @@ input:focus {
 .call-pill {
   position: fixed;
   right: 14px;
-  bottom: 14px;
+  /* Above the composer, so it never covers the Send button. */
+  bottom: 84px;
   z-index: 40;
   border-radius: 999px;
   padding: 10px 16px;
@@ -1139,4 +1138,86 @@ button.ghost.active {
 
 .call-bar .call-error:empty {
   display: none;
+}
+
+/* ---------------------------------------------------------------------------
+   QoL batch: presence, spoilers, embeds, stream controls, drop targets
+--------------------------------------------------------------------------- */
+
+.avatar-wrap {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.online-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #23a55a;
+  border: 2px solid var(--panel);
+}
+
+.spoiler-hidden {
+  filter: blur(22px);
+  cursor: pointer;
+}
+
+.chip-spoiler.active {
+  color: #f0b232;
+}
+
+.attachment-chip.spoiler-marked img {
+  filter: blur(6px);
+}
+
+.yt-embed-btn {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+}
+
+.yt-embed {
+  display: block;
+  width: 100%;
+  max-width: 480px;
+  aspect-ratio: 16 / 9;
+  border: 0;
+  border-radius: 6px;
+  margin-top: 6px;
+  background: #000;
+}
+
+.chat.drop-target {
+  outline: 2px dashed var(--accent);
+  outline-offset: -6px;
+}
+
+.share-video-box {
+  resize: vertical;
+  overflow: hidden;
+  height: 42vh;
+  min-height: 140px;
+  max-height: 85vh;
+}
+
+.hidden-shares {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.hidden-share-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--panel);
+  font-size: 13px;
+  color: var(--text-muted);
 }

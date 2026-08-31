@@ -1259,6 +1259,42 @@ route("GET", "/calls/active", async ({ req, res }) => {
   sendJson(res, 200, { calls });
 });
 
+// Presence, deliberately minimal: a boolean per visible user (friends and
+// group co-members), derived from live event-stream connections. No last-seen
+// timestamps, no history — nothing to mine.
+route("GET", "/presence", ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const visibleIds = new Set<string>(friends.friendUserIds(session.userId));
+
+  for (const group of groups.listForUser(session.userId)) {
+    for (const memberId of groups.memberUserIds(group.id)) {
+      visibleIds.add(memberId);
+    }
+  }
+
+  visibleIds.delete(session.userId);
+  const online: string[] = [];
+
+  for (const userId of visibleIds) {
+    const connected = devices.listActiveByUserId(userId).some((device) => eventBus.isConnected(device.id));
+
+    if (connected) {
+      const user = users.getById(userId);
+
+      if (user) {
+        online.push(user.username);
+      }
+    }
+  }
+
+  sendJson(res, 200, { online });
+});
+
 route("GET", "/calls/config", ({ req, res }) => {
   const session = requireActiveSession(req, res);
 
@@ -1316,8 +1352,21 @@ route("POST", "/calls/token", async ({ req, res }) => {
   // A token means a join is imminent: drop the live-rooms cache once the SFU
   // has had a moment to register it, so callees' polls see the call in ~1s
   // instead of riding out a stale cached "no rooms".
+  // Everyone who could join gets a nudge once the SFU has the room, so the
+  // green join bar appears from a push instead of a lucky poll.
+  const nudgeUserIds = conversation.startsWith("group:")
+    ? groups.memberUserIds(conversation.slice("group:".length))
+    : [session.userId, users.getByUsername(normalizeUsername(conversation))?.id].filter(
+        (value): value is string => Boolean(value)
+      );
   setTimeout(() => {
     liveRoomsCache.at = 0;
+
+    for (const userId of nudgeUserIds) {
+      for (const device of devices.listActiveByUserId(userId)) {
+        eventBus.notify(device.id, "call-activity");
+      }
+    }
   }, 1200);
   sendJson(res, 200, { token, wsUrl: config.wsUrl, room });
 });

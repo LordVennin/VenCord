@@ -86,6 +86,23 @@ function closeVolumePopover(): void {
   volumePopover = null;
 }
 
+// Chromium pauses off-screen/occluded videos; on some setups they fail to
+// resume when the window comes back. Nudge every share video on focus.
+function nudgeShareVideos(): void {
+  for (const video of document.querySelectorAll<HTMLVideoElement>(".screen-share-video")) {
+    if (video.paused) {
+      void video.play().catch(() => {});
+    }
+  }
+}
+
+window.addEventListener("focus", nudgeShareVideos);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    nudgeShareVideos();
+  }
+});
+
 document.addEventListener("click", (event) => {
   if (volumePopover && !volumePopover.contains(event.target as Node)) {
     closeVolumePopover();
@@ -123,6 +140,9 @@ function openUserVolumePopover(identity: string, anchor: DOMRect): void {
 // Chosen share volume per participant identity, kept for the whole call so a
 // re-share comes back at the level the viewer already picked.
 const shareVolumes = new Map<string, number>();
+// Streams this viewer opted out of watching: video unsubscribed entirely
+// (saves the bandwidth, not just the pixels); voice and share audio stay.
+const hiddenShares = new Set<string>();
 let shareIndex = 0;
 // Linux desktop app: system audio captured from the Pulse/PipeWire monitor
 // device and published alongside the screen share (see maybeAddMonitorAudio).
@@ -300,6 +320,7 @@ function ensureAudioSink(): HTMLElement {
 }
 
 function cleanup(): void {
+  hiddenShares.clear();
   closeVolumePopover();
   audioSink?.replaceChildren();
   active = null;
@@ -515,8 +536,37 @@ function syncShareSlot(): void {
     return;
   }
 
-  const shares = findShareTracks();
+  const shares = findShareTracks().filter((share) => share.local || !hiddenShares.has(share.identity));
   const liveSids = new Set(shares.map((share) => share.sid));
+
+  // Streams the viewer hid: a small chip row with a way back. A hidden
+  // stream whose sharer stopped just disappears.
+  shareSlot.querySelector(".hidden-shares")?.remove();
+  const hiddenRowEntries: HTMLElement[] = [];
+
+  for (const identity of hiddenShares) {
+    const participant = [...(active?.room.remoteParticipants.values() ?? [])].find(
+      (candidate) => candidate.identity === identity
+    );
+    const publication = participant?.getTrackPublication(Track.Source.ScreenShare);
+
+    if (!publication) {
+      hiddenShares.delete(identity);
+      continue;
+    }
+
+    const showButton = el("button", "ghost", "Show");
+    showButton.addEventListener("click", () => {
+      hiddenShares.delete(identity);
+      void publication.setSubscribed(true);
+      syncShareSlot();
+    });
+    hiddenRowEntries.push(el("span", "hidden-share-chip", `\ud83d\ude48 ${identity}'s stream hidden`, showButton));
+  }
+
+  if (hiddenRowEntries.length > 0) {
+    shareSlot.prepend(el("div", "hidden-shares", ...hiddenRowEntries));
+  }
 
   for (const [sid, entry] of sharePanels) {
     if (!liveSids.has(sid)) {
@@ -541,6 +591,21 @@ function syncShareSlot(): void {
       const hint = el("div", "meta capture-quirk-hint");
       const viewControls = el("div", "share-view-controls");
 
+      if (!share.local) {
+        const hideButton = el("button", "ghost share-view-btn", "\ud83d\ude48");
+        hideButton.setAttribute("title", "Hide this stream (stops downloading it)");
+        const identity = share.identity;
+        hideButton.addEventListener("click", () => {
+          hiddenShares.add(identity);
+          const publication = [...(active?.room.remoteParticipants.values() ?? [])]
+            .find((candidate) => candidate.identity === identity)
+            ?.getTrackPublication(Track.Source.ScreenShare);
+          void publication?.setSubscribed(false);
+          syncShareSlot();
+        });
+        viewControls.append(hideButton);
+      }
+
       const fullscreenButton = el("button", "ghost share-view-btn", "\u26f6");
       fullscreenButton.setAttribute("title", "Fullscreen (double-click the video works too)");
       fullscreenButton.addEventListener("click", () => void video.requestFullscreen().catch(() => {}));
@@ -560,7 +625,13 @@ function syncShareSlot(): void {
       }
 
       entry = {
-        panel: el("div", "screen-share-panel", el("div", "share-panel-top", meta, el("div", "share-top-right", volume, viewControls)), hint, video),
+        panel: el(
+          "div",
+          "screen-share-panel",
+          el("div", "share-panel-top", meta, el("div", "share-top-right", volume, viewControls)),
+          hint,
+          el("div", "share-video-box", video)
+        ),
         meta,
         volume,
         hint,
@@ -763,7 +834,12 @@ function refreshBar(): void {
             contentHint: "motion",
             resolution: ScreenSharePresets.h1080fps30.resolution,
           },
-          { screenShareEncoding: ScreenSharePresets.h1080fps30.encoding }
+          {
+            screenShareEncoding: ScreenSharePresets.h1080fps30.encoding,
+            // A lower simulcast layer lets viewers on weak connections drop
+            // to 720p instead of stuttering at full rate.
+            screenShareSimulcastLayers: [ScreenSharePresets.h720fps30],
+          }
         );
 
       const afterShareChange = () => {

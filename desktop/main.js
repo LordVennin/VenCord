@@ -22,6 +22,11 @@ const APP_URL = process.env.VENPOINT_URL ?? "https://venpoint.fyi";
 // our picker. Enable with VENPOINT_PIPEWIRE=1.
 const USE_PIPEWIRE_CAPTURE = process.platform === "linux" && process.env.VENPOINT_PIPEWIRE === "1";
 
+// Windows occlusion detection marks a fully-covered window as hidden, which
+// pauses its videos — and on some setups they never resume. Streams matter
+// more than the throttling savings here.
+app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
+
 if (USE_PIPEWIRE_CAPTURE) {
   app.commandLine.appendSwitch("enable-features", "WebRTCPipeWireCapturer");
 }
@@ -402,6 +407,7 @@ function createWindow() {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: false,
     },
   });
 

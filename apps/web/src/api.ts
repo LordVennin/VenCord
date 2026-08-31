@@ -207,6 +207,10 @@ export class ApiClient {
     return this.request("GET", "/calls/active");
   }
 
+  getPresence(): Promise<{ online: string[] }> {
+    return this.request("GET", "/presence");
+  }
+
   renameGroup(groupId: string, name: string): Promise<{ group: ApiGroup }> {
     return this.request("PUT", `/groups/${encodeURIComponent(groupId)}/name`, { name });
   }

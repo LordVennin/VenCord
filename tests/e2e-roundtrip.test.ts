@@ -1517,3 +1517,41 @@ test("group identity: any member renames and re-pictures; outsiders get 404", as
   });
   assert.equal(outsiderAvatar.status, 404);
 });
+
+test("presence: online means a live event stream, visible to friends only", async () => {
+  const xandra = await createActor("xandra");
+  const yusuf = await createActor("yusuf");
+  const zed = await createActor("zed");
+  await befriend(xandra, yusuf);
+
+  // Nobody is connected yet: everyone reads as offline.
+  const before = await xandra.api.request("GET", "/presence");
+  assert.deepEqual(before.online, []);
+
+  // Yusuf opens a real event stream (what the browser keeps open).
+  const controller = new AbortController();
+  const stream = await fetch(`${API_BASE}/devices/${yusuf.deviceId}/events`, {
+    headers: { Authorization: `Bearer ${yusuf.token}` },
+    signal: controller.signal,
+  });
+  assert.equal(stream.status, 200);
+  const reader = stream.body!.getReader();
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
+
+  try {
+    // The friend sees yusuf online...
+    const during = await xandra.api.request("GET", "/presence");
+    assert.deepEqual(during.online, ["yusuf"]);
+
+    // ...but a stranger sees nothing at all.
+    const strangerView = await zed.api.request("GET", "/presence");
+    assert.deepEqual(strangerView.online, []);
+  } finally {
+    controller.abort();
+    await reader.cancel().catch(() => {});
+  }
+
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
+  const after = await xandra.api.request("GET", "/presence");
+  assert.deepEqual(after.online, []);
+});

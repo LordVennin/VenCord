@@ -22,6 +22,8 @@ export type AttachmentPointer = {
   // loads reflow the conversation and destroy the scroll position.
   width?: number;
   height?: number;
+  // Sender marked this as a spoiler: render blurred until clicked.
+  spoiler?: boolean;
 };
 
 export async function readImageDimensions(file: Blob): Promise<{ width: number; height: number } | null> {
