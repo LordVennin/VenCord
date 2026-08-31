@@ -146,6 +146,22 @@ const hiddenShares = new Set<string>();
 // The sharer can collapse their own preview (UI only — nothing unsubscribes).
 let ownShareHidden = false;
 
+// Document picture-in-picture windows by share sid: app-owned floating
+// windows (video + volume, no native media chrome), unlike classic PiP.
+type DocPipWindow = Window & { close: () => void };
+const pipWindows = new Map<string, DocPipWindow>();
+
+function docPipApi(): { requestWindow: (options: { width: number; height: number }) => Promise<DocPipWindow> } | null {
+  const api = (window as unknown as { documentPictureInPicture?: { requestWindow: (options: { width: number; height: number }) => Promise<DocPipWindow> } })
+    .documentPictureInPicture;
+  return api ?? null;
+}
+
+function closePipFor(sid: string): void {
+  pipWindows.get(sid)?.close();
+  pipWindows.delete(sid);
+}
+
 // Sharer-chosen quality, persisted: capping at 720p halves the bandwidth a
 // share eats, which matters when several people stream at once.
 const SHARE_QUALITY_KEY = "venpoint.call.sharequality";
@@ -346,6 +362,10 @@ function ensureAudioSink(): HTMLElement {
 }
 
 function cleanup(): void {
+  for (const sid of [...pipWindows.keys()]) {
+    closePipFor(sid);
+  }
+
   stopAloneWatch();
   hiddenShares.clear();
   ownShareHidden = false;
@@ -670,6 +690,7 @@ function syncShareSlot(): void {
 
   for (const [sid, entry] of sharePanels) {
     if (!liveSids.has(sid)) {
+      closePipFor(sid);
       entry.panel.remove();
       sharePanels.delete(sid);
     }
@@ -722,14 +743,85 @@ function syncShareSlot(): void {
       fullscreenButton.setAttribute("title", "Fullscreen (double-click the video works too)");
       viewControls.append(fullscreenButton);
 
-      if (document.pictureInPictureEnabled && video instanceof HTMLVideoElement) {
+      if ((docPipApi() || document.pictureInPictureEnabled) && video instanceof HTMLVideoElement) {
         const popOutButton = el("button", "ghost share-view-btn", "\u29c9");
-        popOutButton.setAttribute("title", "Pop out (picture-in-picture)");
+        popOutButton.setAttribute("title", "Pop out (floating window)");
+        const shareSid = share.sid;
+        const shareIdentity = share.identity;
         popOutButton.addEventListener("click", () => {
-          void (document.pictureInPictureElement === video
-            ? document.exitPictureInPicture()
-            : video.requestPictureInPicture()
-          ).catch(() => {});
+          const api = docPipApi();
+
+          if (!api) {
+            // Older engines: classic PiP (no controls of ours, but works).
+            void (document.pictureInPictureElement === video
+              ? document.exitPictureInPicture()
+              : video.requestPictureInPicture()
+            ).catch(() => {});
+            return;
+          }
+
+          if (pipWindows.has(shareSid)) {
+            closePipFor(shareSid);
+            return;
+          }
+
+          void (async () => {
+            const pipWindow = await api.requestWindow({ width: 640, height: 400 });
+            pipWindows.set(shareSid, pipWindow);
+            const pipDocument = pipWindow.document;
+            pipDocument.addEventListener("contextmenu", (event) => event.preventDefault());
+
+            for (const sheet of document.styleSheets) {
+              try {
+                const style = pipDocument.createElement("style");
+                style.textContent = [...sheet.cssRules].map((rule) => rule.cssText).join("");
+                pipDocument.head.append(style);
+              } catch {
+                // cross-origin sheet; none of ours are
+              }
+            }
+
+            const pipVolume = document.createElement("input");
+            pipVolume.type = "range";
+            pipVolume.min = "0";
+            pipVolume.max = "100";
+            const currentVolume = shareVolumes.get(shareIdentity) ?? 1;
+            pipVolume.value = String(Math.round(currentVolume * 100));
+            const pipLabel = el("span", "meta share-volume-value", `${Math.round(currentVolume * 100)}%`);
+            pipVolume.addEventListener("input", () => {
+              const level = Number(pipVolume.value) / 100;
+              shareVolumes.set(shareIdentity, level);
+              const audioTrack = [...(active?.room.remoteParticipants.values() ?? [])]
+                .find((candidate) => candidate.identity === shareIdentity)
+                ?.getTrackPublication(Track.Source.ScreenShareAudio)?.track;
+
+              if (audioTrack instanceof RemoteAudioTrack) {
+                audioTrack.setVolume(level);
+              }
+
+              pipLabel.textContent = `${pipVolume.value}%`;
+            });
+
+            const shell = el(
+              "div",
+              "pip-shell",
+              el("div", "pip-bar", el("span", "meta", `${shareIdentity === "you" ? "Your" : `${shareIdentity}'s`} stream`), el("span", "share-volume", el("span", "", "\ud83d\udd0a"), pipVolume, pipLabel))
+            );
+            const placeholder = el("div", "pip-placeholder", "Popped out \u2014 close the floating window to bring it back");
+            video.replaceWith(placeholder);
+            shell.append(video);
+            pipDocument.body.append(shell);
+
+            pipWindow.addEventListener("pagehide", () => {
+              pipWindows.delete(shareSid);
+              placeholder.replaceWith(video);
+              void video.play().catch(() => {});
+              refreshBar();
+            });
+          })().catch((error) => {
+            console.warn("Pop-out failed:", error);
+            pipWindows.delete(shareSid);
+          });
         });
         viewControls.append(popOutButton);
       }
