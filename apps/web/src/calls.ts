@@ -434,7 +434,12 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
   const savedMic = savedDevice(MIC_DEVICE_KEY);
   const savedOutput = savedDevice(OUTPUT_DEVICE_KEY);
   const room = new Room({
-    adaptiveStream: true,
+    // adaptiveStream pauses videos it judges invisible (detached while the
+    // user reads another chat, occluded windows) and resume is flaky —
+    // every "stream frozen until I minimize/restore" report traced here.
+    // Streams now keep decoding regardless of visibility; deliberate
+    // bandwidth saving is the Hide button's job (a real unsubscribe).
+    adaptiveStream: false,
     dynacast: true,
     ...(savedMic ? { audioCaptureDefaults: { deviceId: savedMic } } : {}),
     ...(savedOutput && canPickOutput() ? { audioOutput: { deviceId: savedOutput } } : {}),
@@ -1221,13 +1226,68 @@ export function renderCallBar(conversationKey: string): HTMLElement | null {
 }
 
 // Small fixed pill shown while in a call but viewing another conversation.
+// Draggable: release snaps it to the nearest corner, remembered per browser.
+const PILL_CORNER_KEY = "venpoint.call.pillcorner";
+const PILL_CORNERS = ["tl", "tr", "bl", "br"] as const;
+type PillCorner = (typeof PILL_CORNERS)[number];
+
+function pillCorner(): PillCorner {
+  const saved = savedDevice(PILL_CORNER_KEY);
+  return (PILL_CORNERS as readonly string[]).includes(saved ?? "") ? (saved as PillCorner) : "tl";
+}
+
 export function renderCallPill(currentKey: string | null): HTMLElement | null {
   if (!active || !hooks || active.conversationKey === currentKey) {
     return null;
   }
 
   const key = active.conversationKey;
-  const pill = el("button", "call-pill", `📞 In call · ${hooks.labelFor(key)}`);
-  pill.addEventListener("click", () => hooks?.openConversation(key));
+  const pill = el("button", `call-pill pill-${pillCorner()}`, `📞 In call · ${hooks.labelFor(key)}`);
+
+  pill.addEventListener("pointerdown", (downEvent) => {
+    downEvent.preventDefault();
+    const startX = downEvent.clientX;
+    const startY = downEvent.clientY;
+    let dragging = false;
+
+    const onMove = (moveEvent: PointerEvent) => {
+      if (!dragging && Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) > 6) {
+        dragging = true;
+        pill.classList.add("dragging");
+      }
+
+      if (dragging) {
+        pill.style.left = `${moveEvent.clientX - pill.offsetWidth / 2}px`;
+        pill.style.top = `${moveEvent.clientY - pill.offsetHeight / 2}px`;
+        pill.style.right = "auto";
+        pill.style.bottom = "auto";
+      }
+    };
+
+    const onUp = (upEvent: PointerEvent) => {
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onUp);
+
+      if (!dragging) {
+        hooks?.openConversation(key);
+        return;
+      }
+
+      const corner: PillCorner = `${upEvent.clientY < window.innerHeight / 2 ? "t" : "b"}${
+        upEvent.clientX < window.innerWidth / 2 ? "l" : "r"
+      }` as PillCorner;
+      rememberDevice(PILL_CORNER_KEY, corner);
+      pill.classList.remove("dragging", ...PILL_CORNERS.map((name) => `pill-${name}`));
+      pill.classList.add(`pill-${corner}`);
+      pill.style.left = "";
+      pill.style.top = "";
+      pill.style.right = "";
+      pill.style.bottom = "";
+    };
+
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onUp);
+  });
+
   return pill;
 }

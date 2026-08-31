@@ -14,6 +14,12 @@ const { promisify } = require("node:util");
 
 const run = promisify(execFile);
 
+// A separate profile directory (tests use a throwaway one; a dev shell can
+// run beside the real one without sharing sessions).
+if (process.env.VENPOINT_USER_DATA) {
+  app.setPath("userData", process.env.VENPOINT_USER_DATA);
+}
+
 const APP_URL = process.env.VENPOINT_URL ?? "https://venpoint.fyi";
 
 // Experimental, opt-in: capture screens through the PipeWire portal instead

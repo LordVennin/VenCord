@@ -911,9 +911,8 @@ input:focus {
 
 .call-pill {
   position: fixed;
-  right: 14px;
-  /* Above the composer, so it never covers the Send button. */
-  bottom: 84px;
+  touch-action: none;
+  cursor: grab;
   z-index: 40;
   border-radius: 999px;
   padding: 10px 16px;
@@ -1304,3 +1303,15 @@ button.ghost.active {
   font-size: 13px;
   background: var(--panel);
 }
+
+
+.call-pill.dragging {
+  cursor: grabbing;
+  opacity: 0.85;
+}
+
+/* Snap corners; bottom corners sit above the composer. */
+.call-pill.pill-tl { top: 14px; left: 14px; }
+.call-pill.pill-tr { top: 14px; right: 14px; }
+.call-pill.pill-bl { bottom: 84px; left: 14px; }
+.call-pill.pill-br { bottom: 84px; right: 14px; }

@@ -864,7 +864,9 @@ async function maybeNotify(
     data: { username: conversationKey },
   };
 
-  if (swRegistration) {
+  const inDesktopShell = Boolean((window as { venpointDesktop?: unknown }).venpointDesktop);
+
+  if (swRegistration && !inDesktopShell) {
     try {
       await swRegistration.showNotification(title, options);
       return;
