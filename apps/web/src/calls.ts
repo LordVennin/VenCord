@@ -143,6 +143,16 @@ const shareVolumes = new Map<string, number>();
 // Streams this viewer opted out of watching: video unsubscribed entirely
 // (saves the bandwidth, not just the pixels); voice and share audio stay.
 const hiddenShares = new Set<string>();
+// The sharer can collapse their own preview (UI only — nothing unsubscribes).
+let ownShareHidden = false;
+
+// Sharer-chosen quality, persisted: capping at 720p halves the bandwidth a
+// share eats, which matters when several people stream at once.
+const SHARE_QUALITY_KEY = "venpoint.call.sharequality";
+
+function shareQuality(): "1080" | "720" {
+  return savedDevice(SHARE_QUALITY_KEY) === "720" ? "720" : "1080";
+}
 let shareIndex = 0;
 // Linux desktop app: system audio captured from the Pulse/PipeWire monitor
 // device and published alongside the screen share (see maybeAddMonitorAudio).
@@ -280,6 +290,22 @@ function dropMonitorAudio(room: Room | null): void {
   }
 }
 
+// Test/debug hook: publication states of every remote participant.
+(window as unknown as Record<string, unknown>).__venpointDebugPubs = () => {
+  if (!active) {
+    return null;
+  }
+
+  return [...active.room.remoteParticipants.values()].map((participant) => ({
+    identity: participant.identity,
+    pubs: [...participant.trackPublications.values()].map((publication) => ({
+      source: publication.source,
+      subscribed: publication.isSubscribed,
+      hasTrack: Boolean(publication.track),
+    })),
+  }));
+};
+
 export function initCalls(callHooks: CallHooks): void {
   hooks = callHooks;
 }
@@ -320,7 +346,9 @@ function ensureAudioSink(): HTMLElement {
 }
 
 function cleanup(): void {
+  stopAloneWatch();
   hiddenShares.clear();
+  ownShareHidden = false;
   closeVolumePopover();
   audioSink?.replaceChildren();
   active = null;
@@ -334,6 +362,47 @@ function cleanup(): void {
   shareIndex = 0;
   dropMonitorAudio(null);
   hooks?.onMajorChange();
+}
+
+// Sitting alone in a call for minutes just burns the server's bandwidth
+// budget; leave automatically. Tests can shrink the limit via the window
+// override.
+let aloneSince: number | null = null;
+let aloneTimer: number | null = null;
+
+function aloneLimitMs(): number {
+  const override = (window as { __venpointAloneLimitMs?: number }).__venpointAloneLimitMs;
+  return typeof override === "number" ? override : 3 * 60 * 1000;
+}
+
+function startAloneWatch(): void {
+  stopAloneWatch();
+  aloneTimer = window.setInterval(() => {
+    if (!active) {
+      return;
+    }
+
+    if (active.room.remoteParticipants.size > 0) {
+      aloneSince = null;
+      return;
+    }
+
+    aloneSince ??= Date.now();
+
+    if (Date.now() - aloneSince > aloneLimitMs()) {
+      lastError = "Left the call after being alone for a while.";
+      void leaveCall();
+    }
+  }, 5000);
+}
+
+function stopAloneWatch(): void {
+  if (aloneTimer !== null) {
+    clearInterval(aloneTimer);
+    aloneTimer = null;
+  }
+
+  aloneSince = null;
 }
 
 export async function joinCall(conversationKey: string, wsUrl: string, token: string): Promise<void> {
@@ -370,6 +439,17 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
     .on(RoomEvent.TrackUnsubscribed, (track) => {
       for (const element of track.detach()) {
         element.remove();
+      }
+
+      // Belt and suspenders: detach() only knows elements the CURRENT track
+      // object attached; re-subscribe cycles can orphan older ones. Sweep
+      // anything in the sink whose stream has no live tracks left.
+      for (const element of ensureAudioSink().querySelectorAll("audio")) {
+        const stream = element.srcObject;
+
+        if (!(stream instanceof MediaStream) || stream.getTracks().every((t) => t.readyState === "ended")) {
+          element.remove();
+        }
       }
 
       refreshBar();
@@ -409,6 +489,7 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
     console.warn("Mic setup failed:", error);
   }
 
+  startAloneWatch();
   hooks?.onMajorChange();
 }
 
@@ -536,7 +617,9 @@ function syncShareSlot(): void {
     return;
   }
 
-  const shares = findShareTracks().filter((share) => share.local || !hiddenShares.has(share.identity));
+  const shares = findShareTracks().filter((share) =>
+    share.local ? !ownShareHidden : !hiddenShares.has(share.identity)
+  );
   const liveSids = new Set(shares.map((share) => share.sid));
 
   // Streams the viewer hid: a small chip row with a way back. A hidden
@@ -558,10 +641,27 @@ function syncShareSlot(): void {
     const showButton = el("button", "ghost", "Show");
     showButton.addEventListener("click", () => {
       hiddenShares.delete(identity);
-      void publication.setSubscribed(true);
+
+      for (const source of [Track.Source.ScreenShare, Track.Source.ScreenShareAudio]) {
+        void participant?.getTrackPublication(source)?.setSubscribed(true);
+      }
+
       syncShareSlot();
     });
     hiddenRowEntries.push(el("span", "hidden-share-chip", `\ud83d\ude48 ${identity}'s stream hidden`, showButton));
+  }
+
+  if (ownShareHidden) {
+    if (active?.room.localParticipant.getTrackPublication(Track.Source.ScreenShare)?.track) {
+      const showOwn = el("button", "ghost", "Show");
+      showOwn.addEventListener("click", () => {
+        ownShareHidden = false;
+        syncShareSlot();
+      });
+      hiddenRowEntries.push(el("span", "hidden-share-chip", "\ud83d\ude48 your preview hidden", showOwn));
+    } else {
+      ownShareHidden = false; // share ended while collapsed
+    }
   }
 
   if (hiddenRowEntries.length > 0) {
@@ -591,25 +691,35 @@ function syncShareSlot(): void {
       const hint = el("div", "meta capture-quirk-hint");
       const viewControls = el("div", "share-view-controls");
 
-      if (!share.local) {
-        const hideButton = el("button", "ghost share-view-btn", "\ud83d\ude48");
-        hideButton.setAttribute("title", "Hide this stream (stops downloading it)");
-        const identity = share.identity;
-        hideButton.addEventListener("click", () => {
-          hiddenShares.add(identity);
-          const publication = [...(active?.room.remoteParticipants.values() ?? [])]
-            .find((candidate) => candidate.identity === identity)
-            ?.getTrackPublication(Track.Source.ScreenShare);
-          void publication?.setSubscribed(false);
+      const hideButton = el("button", "ghost share-view-btn", "\ud83d\ude48");
+      hideButton.setAttribute(
+        "title",
+        share.local ? "Hide your own preview" : "Hide this stream (stops downloading it, audio included)"
+      );
+      const identity = share.identity;
+      const isLocalShare = share.local;
+      hideButton.addEventListener("click", () => {
+        if (isLocalShare) {
+          ownShareHidden = true;
           syncShareSlot();
-        });
-        viewControls.append(hideButton);
-      }
+          return;
+        }
+
+        hiddenShares.add(identity);
+        const participant = [...(active?.room.remoteParticipants.values() ?? [])].find(
+          (candidate) => candidate.identity === identity
+        );
+
+        for (const source of [Track.Source.ScreenShare, Track.Source.ScreenShareAudio]) {
+          void participant?.getTrackPublication(source)?.setSubscribed(false);
+        }
+
+        syncShareSlot();
+      });
+      viewControls.append(hideButton);
 
       const fullscreenButton = el("button", "ghost share-view-btn", "\u26f6");
       fullscreenButton.setAttribute("title", "Fullscreen (double-click the video works too)");
-      fullscreenButton.addEventListener("click", () => void video.requestFullscreen().catch(() => {}));
-      video.addEventListener("dblclick", () => void video.requestFullscreen().catch(() => {}));
       viewControls.append(fullscreenButton);
 
       if (document.pictureInPictureEnabled && video instanceof HTMLVideoElement) {
@@ -624,14 +734,52 @@ function syncShareSlot(): void {
         viewControls.append(popOutButton);
       }
 
+      const videoBox = el("div", "share-video-box", video);
+      const resizeHandle = el("div", "share-resize-handle");
+      resizeHandle.setAttribute("title", "Drag to resize");
+      let dragStartY = 0;
+      let dragStartHeight = 0;
+      resizeHandle.addEventListener("pointerdown", (event) => {
+        dragStartY = event.clientY;
+        dragStartHeight = videoBox.offsetHeight;
+        resizeHandle.setPointerCapture(event.pointerId);
+      });
+      resizeHandle.addEventListener("pointermove", (event) => {
+        if (resizeHandle.hasPointerCapture(event.pointerId)) {
+          const next = Math.min(Math.max(dragStartHeight + event.clientY - dragStartY, 140), window.innerHeight * 0.85);
+          videoBox.style.height = `${Math.round(next)}px`;
+        }
+      });
+
+      const panel = el(
+        "div",
+        "screen-share-panel",
+        el("div", "share-panel-top", meta, el("div", "share-top-right", volume, viewControls)),
+        hint,
+        videoBox,
+        resizeHandle
+      );
+
+      // Fullscreen wraps the PANEL, so the volume slider and buttons stay
+      // available — and the video is no longer the fullscreen element, which
+      // is what summoned Chromium's native controls and their click-to-pause.
+      // In fullscreen, a click on the video simply exits.
+      fullscreenButton.addEventListener("click", () => void panel.requestFullscreen().catch(() => {}));
+      video.addEventListener("dblclick", () => {
+        if (document.fullscreenElement === panel) {
+          void document.exitFullscreen().catch(() => {});
+        } else {
+          void panel.requestFullscreen().catch(() => {});
+        }
+      });
+      video.addEventListener("click", () => {
+        if (document.fullscreenElement === panel) {
+          void document.exitFullscreen().catch(() => {});
+        }
+      });
+
       entry = {
-        panel: el(
-          "div",
-          "screen-share-panel",
-          el("div", "share-panel-top", meta, el("div", "share-top-right", volume, viewControls)),
-          hint,
-          el("div", "share-video-box", video)
-        ),
+        panel,
         meta,
         volume,
         hint,
@@ -764,6 +912,20 @@ async function rebuildDevicesSlot(): Promise<void> {
     await addSelect("audiooutput", "Output", OUTPUT_DEVICE_KEY);
   }
 
+  // Share quality: applies to the NEXT share you start.
+  const qualitySelect = document.createElement("select");
+
+  for (const [value, label] of [["1080", "1080p 30fps"], ["720", "720p 30fps (half the bandwidth)"]] as const) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    option.selected = shareQuality() === value;
+    qualitySelect.append(option);
+  }
+
+  qualitySelect.addEventListener("change", () => rememberDevice(SHARE_QUALITY_KEY, qualitySelect.value));
+  row.append(el("label", "call-device", el("span", "meta", "Share quality"), qualitySelect));
+
   devicesSlot.replaceChildren(row);
 }
 
@@ -825,6 +987,7 @@ function refreshBar(): void {
       // Motion profile: the default share encoding favors static detail and
       // collapses to a slideshow under movement; 1080p30 with a real bitrate
       // keeps games and video watchable.
+      const preset = shareQuality() === "720" ? ScreenSharePresets.h720fps30 : ScreenSharePresets.h1080fps30;
       const startShare = (withAudio: boolean) =>
         room.localParticipant.setScreenShareEnabled(
           !sharing,
@@ -832,13 +995,13 @@ function refreshBar(): void {
             audio: withAudio,
             ...(withAudio ? { systemAudio: "include" as const } : {}),
             contentHint: "motion",
-            resolution: ScreenSharePresets.h1080fps30.resolution,
+            resolution: preset.resolution,
           },
           {
-            screenShareEncoding: ScreenSharePresets.h1080fps30.encoding,
-            // A lower simulcast layer lets viewers on weak connections drop
-            // to 720p instead of stuttering at full rate.
-            screenShareSimulcastLayers: [ScreenSharePresets.h720fps30],
+            screenShareEncoding: preset.encoding,
+            // At 1080p, a lower simulcast layer lets weak viewers drop to
+            // 720p instead of stuttering; a 720p share is already the floor.
+            ...(shareQuality() === "1080" ? { screenShareSimulcastLayers: [ScreenSharePresets.h720fps30] } : {}),
           }
         );
 

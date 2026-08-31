@@ -240,6 +240,90 @@ function el<K extends keyof HTMLElementTagNameMap>(
 // Full-size image viewer: centered over a blurred backdrop, closed by a
 // click anywhere or Escape. (New-tab viewing broke inside the desktop
 // shell, whose window policy rightly refuses blob: popups.)
+let imageMenu: HTMLElement | null = null;
+
+function closeImageMenu(): void {
+  imageMenu?.remove();
+  imageMenu = null;
+}
+
+document.addEventListener("click", (event) => {
+  if (imageMenu && !imageMenu.contains(event.target as Node)) {
+    closeImageMenu();
+  }
+});
+
+// Clipboard only accepts PNG; transcode whatever the attachment is.
+async function blobAsPng(bytes: ArrayBuffer, mimeType: string): Promise<Blob> {
+  const source = new Blob([bytes], { type: mimeType });
+
+  if (mimeType === "image/png") {
+    return source;
+  }
+
+  const bitmap = await createImageBitmap(source);
+  const canvas = document.createElement("canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  canvas.getContext("2d")!.drawImage(bitmap, 0, 0);
+  bitmap.close();
+  const png = await new Promise<Blob | null>((resolvePromise) => canvas.toBlob(resolvePromise, "image/png"));
+
+  if (!png) {
+    throw new Error("Could not convert the image.");
+  }
+
+  return png;
+}
+
+function openImageMenu(pointer: AttachmentPointer, preview: HTMLImageElement, x: number, y: number): void {
+  closeImageMenu();
+  const status = el("div", { class: "meta" });
+
+  const item = (label: string, action: () => Promise<void> | void) => {
+    const button = el("button", { class: "ghost" }, label);
+    button.addEventListener("click", () => {
+      void (async () => {
+        try {
+          await action();
+          closeImageMenu();
+        } catch (error) {
+          status.textContent = error instanceof Error ? error.message : "That did not work.";
+        }
+      })();
+    });
+    return button;
+  };
+
+  imageMenu = el(
+    "div",
+    { class: "image-menu" },
+    item("Copy image", async () => {
+      const bytes = await getAttachmentBytes(pointer);
+      const png = await blobAsPng(bytes, pointer.mimeType);
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+    }),
+    item("Open", () => {
+      if (preview.src) {
+        openLightbox(preview.src, pointer.name);
+      }
+    }),
+    item("Save", async () => {
+      const bytes = await getAttachmentBytes(pointer);
+      const url = URL.createObjectURL(new Blob([bytes], { type: pointer.mimeType }));
+      const anchor = el("a", { href: url, download: pointer.name });
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    }),
+    status
+  );
+  imageMenu.style.left = `${Math.min(x, window.innerWidth - 180)}px`;
+  imageMenu.style.top = `${Math.min(y, window.innerHeight - 140)}px`;
+  document.body.append(imageMenu);
+}
+
 function openLightbox(src: string, alt: string): void {
   const overlay = el("div", { class: "lightbox" });
   overlay.append(el("img", { src, alt }));
@@ -1557,7 +1641,24 @@ function captureUiState() {
   };
 }
 
+let renderDeferredByFullscreen = false;
+
+document.addEventListener("fullscreenchange", () => {
+  if (!document.fullscreenElement && renderDeferredByFullscreen) {
+    renderDeferredByFullscreen = false;
+    void renderMain();
+  }
+});
+
 async function renderMain(): Promise<void> {
+  // A fullscreened stream must not be yanked out of fullscreen by an
+  // unrelated re-render (a message, a status change, a presence tick):
+  // moving the fullscreen element exits fullscreen. Defer until exit.
+  if (document.fullscreenElement) {
+    renderDeferredByFullscreen = true;
+    return;
+  }
+
   const user = api.currentUser;
 
   if (!user || !myDevice) {
@@ -1604,7 +1705,7 @@ async function renderMain(): Promise<void> {
           el(
             "span",
             { class: "avatar-wrap" },
-            avatarEl(contact.username, contact.displayName, 26, isGroup),
+            avatarEl(contact.username, contact.displayName, 34, isGroup),
             !isGroup && onlineUsers.has(contact.username) ? el("span", { class: "online-dot", title: "Online" }) : ""
           ),
           el(
@@ -1651,7 +1752,7 @@ async function renderMain(): Promise<void> {
         const row = el(
           "div",
           { class: "contact" },
-          avatarEl(person.username, person.displayName, 26),
+          avatarEl(person.username, person.displayName, 34),
           el("span", { class: "contact-name" }, `${person.displayName} (@${person.username})`)
         );
 
@@ -2300,6 +2401,13 @@ async function renderMain(): Promise<void> {
           preview.classList.add("spoiler-hidden");
         }
 
+        preview.addEventListener("contextmenu", (event) => {
+          if (!preview.classList.contains("spoiler-hidden")) {
+            event.preventDefault();
+            openImageMenu(pointer, preview, event.clientX, event.clientY);
+          }
+        });
+
         preview.addEventListener("click", () => {
           // First click on a spoiler reveals; the next opens the lightbox.
           if (preview.classList.contains("spoiler-hidden")) {
@@ -2365,7 +2473,7 @@ async function renderMain(): Promise<void> {
 
       if (entry.direction === "out" && me) {
         withDaySeparators.push(
-          el("div", { class: "msg-row mine-row" }, renderEntry(entry), avatarEl(me.username, me.displayName, 26))
+          el("div", { class: "msg-row mine-row" }, renderEntry(entry), avatarEl(me.username, me.displayName, 30))
         );
       } else if (entry.direction === "in") {
         // Legacy group entries predating sender tracking have no name to
@@ -2373,7 +2481,7 @@ async function renderMain(): Promise<void> {
         const sender = entry.sender ?? (activeGroup ? "" : activePeer!.username);
         withDaySeparators.push(
           sender
-            ? el("div", { class: "msg-row" }, avatarEl(sender, sender, 26), renderEntry(entry))
+            ? el("div", { class: "msg-row" }, avatarEl(sender, sender, 30), renderEntry(entry))
             : renderEntry(entry)
         );
       } else {
@@ -2611,7 +2719,7 @@ async function renderMain(): Promise<void> {
             el(
               "span",
               { class: "avatar-wrap" },
-              avatarEl(member, member, 22),
+              avatarEl(member, member, 26),
               onlineUsers.has(member) ? el("span", { class: "online-dot", title: "Online" }) : ""
             ),
             el(

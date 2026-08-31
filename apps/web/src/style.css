@@ -1197,7 +1197,6 @@ button.ghost.active {
 }
 
 .share-video-box {
-  resize: vertical;
   overflow: hidden;
   height: 42vh;
   min-height: 140px;
@@ -1220,4 +1219,53 @@ button.ghost.active {
   background: var(--panel);
   font-size: 13px;
   color: var(--text-muted);
+}
+
+.share-resize-handle {
+  height: 10px;
+  margin-top: 2px;
+  border-radius: 4px;
+  cursor: ns-resize;
+  background: var(--panel);
+  touch-action: none;
+}
+
+.share-resize-handle:hover {
+  background: var(--accent);
+}
+
+.screen-share-panel:fullscreen {
+  display: flex;
+  flex-direction: column;
+  background: #000;
+  padding: 10px 14px;
+}
+
+.screen-share-panel:fullscreen .share-video-box {
+  flex: 1;
+  height: auto !important;
+  max-height: none;
+  cursor: zoom-out;
+}
+
+.screen-share-panel:fullscreen .share-resize-handle {
+  display: none;
+}
+
+.image-menu {
+  position: fixed;
+  z-index: 140;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 150px;
+  padding: 6px;
+  background: var(--panel-raised);
+  border: 1px solid var(--bg);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+
+.image-menu button {
+  text-align: left;
 }
