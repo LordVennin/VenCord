@@ -227,6 +227,8 @@ let monitorAudioTrack: MediaStreamTrack | null = null;
 type DesktopMarker = {
   platform?: string;
   systemAudioStatus?: () => Promise<{ state: string; detail: string; appVersion: string; realSinkDescription?: string; captureHint?: string }>;
+  startSystemAudioCapture?: () => Promise<{ ok: boolean; reason?: string }>;
+  stopSystemAudioCapture?: () => Promise<unknown>;
 };
 
 function desktopMarker(): DesktopMarker | null {
@@ -356,6 +358,207 @@ function dropMonitorAudio(room: Room | null): void {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Windows desktop: Discord-style share audio. The shell captures the audio
+// engine's process-loopback mix (every process except this app) in a native
+// addon and streams raw PCM here over a MessagePort; an AudioWorklet turns
+// it into a MediaStreamTrack published as the share's audio. Unlike the
+// device-loopback fallback this never opens the output device, so headset
+// drivers that refuse loopback opens (the NotReadableError machines) cannot
+// break it — and the call is excluded from capture, so no echo either.
+// ---------------------------------------------------------------------------
+let nativeAudio: { context: AudioContext; port: MessagePort; track: MediaStreamTrack } | null = null;
+// Why the native path is not carrying audio right now — appended to the
+// share hint so a screenshot tells the whole story.
+let nativeAudioReason = "";
+
+// Ring-feeds interleaved 16-bit stereo into the graph. Underruns emit
+// silence (the output buffers arrive zero-filled); a latency cap drops the
+// oldest chunks if the page ever stalls long enough to build a backlog.
+const FEEDER_WORKLET = `
+class VenpointFeeder extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.chunks = [];
+    this.offset = 0;
+    this.frames = 0;
+    this.port.onmessage = (event) => {
+      const chunk = event.data;
+      this.chunks.push(chunk);
+      this.frames += chunk.length / 2;
+
+      while (this.frames > 19200 && this.chunks.length > 1) { // ~400ms cap
+        const dropped = this.chunks.shift();
+        this.frames -= dropped.length / 2;
+        this.offset = 0;
+      }
+    };
+  }
+
+  process(inputs, outputs) {
+    const left = outputs[0][0];
+    const right = outputs[0][1] ?? left;
+    let i = 0;
+
+    while (i < left.length && this.chunks.length > 0) {
+      const chunk = this.chunks[0];
+      const chunkFrames = chunk.length / 2;
+
+      while (i < left.length && this.offset < chunkFrames) {
+        left[i] = chunk[this.offset * 2] / 32768;
+        right[i] = chunk[this.offset * 2 + 1] / 32768;
+        i += 1;
+        this.offset += 1;
+      }
+
+      if (this.offset >= chunkFrames) {
+        this.chunks.shift();
+        this.frames -= chunkFrames;
+        this.offset = 0;
+      }
+    }
+
+    return true;
+  }
+}
+registerProcessor("venpoint-feeder", VenpointFeeder);
+`;
+
+type NativeAudioMessage = { type?: string; samples?: Int16Array; message?: string };
+
+async function startNativeShareAudio(): Promise<MediaStreamTrack | null> {
+  const marker = desktopMarker();
+
+  if (desktopPlatform() !== "win32" || !marker?.startSystemAudioCapture) {
+    return null;
+  }
+
+  stopNativeShareAudio(null);
+  nativeAudioReason = "";
+
+  // The port arrives via window.postMessage from the preload; listen BEFORE
+  // asking the shell to start, or the handoff can race past us.
+  let unlisten = () => {};
+  const portPromise = new Promise<MessagePort | null>((resolve) => {
+    const timer = window.setTimeout(() => resolve(null), 3000);
+    const onMessage = (event: MessageEvent) => {
+      if ((event.data as { venpoint?: string } | null)?.venpoint === "system-audio-port" && event.ports[0]) {
+        window.clearTimeout(timer);
+        resolve(event.ports[0]);
+      }
+    };
+    unlisten = () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("message", onMessage);
+    };
+    window.addEventListener("message", onMessage);
+  });
+
+  try {
+    const started = await marker.startSystemAudioCapture();
+
+    if (!started?.ok) {
+      nativeAudioReason = started?.reason ?? "shell refused to start capture";
+      return null;
+    }
+
+    const port = await portPromise;
+
+    if (!port) {
+      nativeAudioReason = "no capture channel arrived from the shell";
+      void marker.stopSystemAudioCapture?.();
+      return null;
+    }
+
+    const context = new AudioContext({ sampleRate: 48000 });
+    void context.resume().catch(() => {});
+    await context.audioWorklet.addModule(URL.createObjectURL(new Blob([FEEDER_WORKLET], { type: "text/javascript" })));
+    const feeder = new AudioWorkletNode(context, "venpoint-feeder", { numberOfInputs: 0, outputChannelCount: [2] });
+    const destination = context.createMediaStreamDestination();
+    feeder.connect(destination);
+
+    // The addon posts a zero-length sentinel ("live") once WASAPI is
+    // actually capturing; every failure before that arrives as an error
+    // with the failing stage — either way we know within the timeout.
+    const live = await new Promise<{ ok: boolean; reason?: string }>((resolve) => {
+      const timer = window.setTimeout(() => resolve({ ok: false, reason: "native capture did not start in time" }), 5000);
+      port.onmessage = (event: MessageEvent) => {
+        const message = (event.data ?? {}) as NativeAudioMessage;
+
+        if (message.type === "pcm" && message.samples) {
+          feeder.port.postMessage(message.samples, [message.samples.buffer]);
+        } else if (message.type === "live") {
+          window.clearTimeout(timer);
+          resolve({ ok: true });
+        } else if (message.type === "error") {
+          window.clearTimeout(timer);
+          resolve({ ok: false, reason: message.message });
+        }
+      };
+    });
+
+    if (!live.ok) {
+      nativeAudioReason = live.reason ?? "unknown native capture failure";
+      port.close();
+      void context.close().catch(() => {});
+      void marker.stopSystemAudioCapture?.();
+      return null;
+    }
+
+    // Steady state: feed pcm; a late error means capture died mid-share —
+    // tear down so the share hint reports it instead of streaming silence.
+    port.onmessage = (event: MessageEvent) => {
+      const message = (event.data ?? {}) as NativeAudioMessage;
+
+      if (message.type === "pcm" && message.samples) {
+        feeder.port.postMessage(message.samples, [message.samples.buffer]);
+      } else if (message.type === "error") {
+        nativeAudioReason = message.message ?? "native capture stopped unexpectedly";
+        stopNativeShareAudio(active?.room ?? null);
+        refreshBar();
+      }
+    };
+
+    const track = destination.stream.getAudioTracks()[0];
+
+    if (!track) {
+      nativeAudioReason = "audio graph produced no track";
+      port.close();
+      void context.close().catch(() => {});
+      void marker.stopSystemAudioCapture?.();
+      return null;
+    }
+
+    nativeAudio = { context, port, track };
+    return track;
+  } catch (error) {
+    nativeAudioReason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    void marker.stopSystemAudioCapture?.();
+    return null;
+  } finally {
+    unlisten();
+  }
+}
+
+function stopNativeShareAudio(room: Room | null): void {
+  const current = nativeAudio;
+  nativeAudio = null;
+
+  if (!current) {
+    return;
+  }
+
+  current.port.close();
+  current.track.stop();
+  void current.context.close().catch(() => {});
+
+  if (room) {
+    void room.localParticipant.unpublishTrack(current.track).catch(() => {});
+  }
+
+  void desktopMarker()?.stopSystemAudioCapture?.();
+}
+
 // Test/debug hook: publication states of every remote participant.
 (window as unknown as Record<string, unknown>).__venpointDebugPubs = () => {
   if (!active) {
@@ -431,6 +634,7 @@ function cleanup(): void {
   sharePanels.clear();
   shareIndex = 0;
   dropMonitorAudio(null);
+  stopNativeShareAudio(null);
   hooks?.onMajorChange();
 }
 
@@ -566,6 +770,7 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
     .on(RoomEvent.LocalTrackUnpublished, (publication) => {
       if (publication.source === Track.Source.ScreenShare) {
         dropMonitorAudio(room);
+        stopNativeShareAudio(room);
       }
 
       refreshBar();
@@ -674,15 +879,17 @@ function noAudioHint(): string {
   }
 
   if (desktop) {
+    const nativeNote = nativeAudioReason ? ` [native capture: ${nativeAudioReason}]` : "";
+
     if (!shareAudioError) {
-      return "You are sharing without audio — system audio capture failed on this machine";
+      return `You are sharing without audio — system audio capture failed on this machine${nativeNote}`;
     }
 
     // The one error with a reliable self-service fix list gets it inline.
     const advice = /NotReadableError/.test(shareAudioError)
       ? " Usual fixes: disable audio 'enhancements' and spatial sound on your output device, untick both Exclusive Mode boxes (Sound Control Panel > device > Advanced), exit Nahimic/DTS/Sonic apps, or switch off a Bluetooth output. Then just share again."
       : "";
-    return `You are sharing without audio — capture failed: ${shareAudioError}.${advice}`;
+    return `You are sharing without audio — capture failed: ${shareAudioError}.${advice}${nativeNote}`;
   }
 
   if (navigator.userAgent.includes("Firefox")) {
@@ -1196,6 +1403,7 @@ function refreshBar(): void {
       const afterShareChange = () => {
         if (sharing) {
           dropMonitorAudio(room);
+          stopNativeShareAudio(room);
         } else {
           if (desktopPlatform() === "linux") {
             void routeCallAudioToRealDevice(room);
@@ -1209,8 +1417,39 @@ function refreshBar(): void {
 
       lastError = "";
       shareAudioError = "";
-      void startShare(true)
-        .then(afterShareChange)
+      void (async () => {
+        // Windows desktop: the native process-loopback path first (works on
+        // machines whose output device refuses loopback opens). The share is
+        // then started audio-less — audio:false is the one case the shell's
+        // device-loopback attach skips — and the native track is published
+        // as the share's audio. Any native failure falls through to the
+        // device-loopback path below, reason preserved for the hint.
+        if (!sharing && desktopPlatform() === "win32") {
+          const nativeTrack = await startNativeShareAudio();
+
+          if (nativeTrack) {
+            try {
+              await startShare(false);
+            } catch (error) {
+              stopNativeShareAudio(room);
+              throw error;
+            }
+
+            try {
+              await room.localParticipant.publishTrack(nativeTrack, { source: Track.Source.ScreenShareAudio });
+            } catch (error) {
+              console.warn("Publishing native share audio failed:", error);
+              nativeAudioReason = error instanceof Error ? error.message : String(error);
+              stopNativeShareAudio(room);
+            }
+
+            afterShareChange();
+            return;
+          }
+        }
+
+        await startShare(true).then(afterShareChange);
+      })()
         .catch((error) => {
           // Cancelling the OS picker is a normal path, not an error state.
           if (error instanceof DOMException && error.name === "NotAllowedError") {

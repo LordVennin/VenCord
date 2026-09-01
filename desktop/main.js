@@ -7,8 +7,9 @@
 // (contextIsolation on, nodeIntegration off, sandboxed). The preload exposes
 // exactly one read-only marker object. Navigation is pinned to the app
 // origin; everything else opens in the system browser.
-const { app, BrowserWindow, desktopCapturer, ipcMain, session, shell } = require("electron");
+const { app, BrowserWindow, desktopCapturer, ipcMain, MessageChannelMain, session, shell, utilityProcess } = require("electron");
 const { execFile } = require("node:child_process");
+const fs = require("node:fs");
 const path = require("node:path");
 const { promisify } = require("node:util");
 
@@ -336,6 +337,66 @@ async function detectCaptureQuirks() {
 ipcMain.handle("system-audio:status", () => ({ ...systemAudioStatus, captureHint, appVersion: app.getVersion() }));
 
 // ---------------------------------------------------------------------------
+// Windows process-loopback capture (the Discord approach). The native addon
+// taps the audio engine for every process except our own tree — upstream of
+// any output device, so headset drivers that refuse device-loopback opens
+// (the NotReadableError machines) can't break it, and our own call audio is
+// excluded by construction. Runs in a utility process for crash isolation;
+// the device-loopback path below stays as the fallback.
+// ---------------------------------------------------------------------------
+const NATIVE_AUDIO_ADDON = path
+  .join(__dirname, "native", "build", "Release", "venpoint_audio.node")
+  .replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+let audioWorker = null;
+
+function stopNativeAudioWorker() {
+  if (audioWorker) {
+    const worker = audioWorker;
+    audioWorker = null;
+
+    try {
+      worker.postMessage({ type: "stop" });
+    } catch {
+      // already dead
+    }
+
+    // The stop message lets the worker close the WASAPI client cleanly;
+    // kill() is the backstop if it wedged inside a driver call.
+    setTimeout(() => {
+      try {
+        worker.kill();
+      } catch {
+        // already exited
+      }
+    }, 1000);
+  }
+}
+
+ipcMain.handle("system-audio:start-capture", (event) => {
+  if (process.platform !== "win32") {
+    return { ok: false, reason: "native capture is Windows-only" };
+  }
+
+  if (!fs.existsSync(NATIVE_AUDIO_ADDON)) {
+    return { ok: false, reason: "native capture module missing from this build" };
+  }
+
+  stopNativeAudioWorker();
+  const { port1, port2 } = new MessageChannelMain();
+  audioWorker = utilityProcess.fork(path.join(__dirname, "audio-worker.js"), [], {
+    serviceName: "venpoint-audio-capture",
+  });
+  audioWorker.postMessage({ type: "start", excludePid: process.pid, addonPath: NATIVE_AUDIO_ADDON }, [port1]);
+  event.sender.postMessage("system-audio:port", null, [port2]);
+  return { ok: true };
+});
+
+ipcMain.handle("system-audio:stop-capture", () => {
+  stopNativeAudioWorker();
+  return { ok: true };
+});
+
+// ---------------------------------------------------------------------------
 // Screen-share source picker. Electron has no built-in picker UI, so a small
 // modal lists screens and windows with thumbnails. Resolves to a source id,
 // or null if the user closes it.
@@ -533,7 +594,10 @@ app.whenReady().then(() => {
   });
 });
 
-app.on("will-quit", removeSystemAudioSource);
+app.on("will-quit", () => {
+  stopNativeAudioWorker();
+  removeSystemAudioSource();
+});
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {

@@ -1,9 +1,20 @@
 // The bridge between the shell and the web app: a read-only marker the site
 // uses to detect the desktop app, plus a status query so the share hint can
-// report exactly why system audio is (or is not) available.
+// report exactly why system audio is (or is not) available, plus the native
+// process-loopback capture controls (Windows).
 const { contextBridge, ipcRenderer } = require("electron");
+
+// The capture worker's MessagePort arrives on the ipc channel and is handed
+// to the page via window.postMessage — the documented way to move a port
+// across the context-isolation boundary. The page must be listening before
+// it invokes startSystemAudioCapture (it is; see calls.ts).
+ipcRenderer.on("system-audio:port", (event) => {
+  window.postMessage({ venpoint: "system-audio-port" }, "*", event.ports);
+});
 
 contextBridge.exposeInMainWorld("venpointDesktop", Object.freeze({
   platform: process.platform,
   systemAudioStatus: () => ipcRenderer.invoke("system-audio:status"),
+  startSystemAudioCapture: () => ipcRenderer.invoke("system-audio:start-capture"),
+  stopSystemAudioCapture: () => ipcRenderer.invoke("system-audio:stop-capture"),
 }));

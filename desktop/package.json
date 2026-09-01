@@ -1,6 +1,6 @@
 {
   "name": "venpoint-desktop",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Venpoint desktop app",
   "main": "main.js",
@@ -19,7 +19,12 @@
     "files": [
       "main.js",
       "preload.js",
-      "picker/**"
+      "audio-worker.js",
+      "picker/**",
+      "native/build/Release/*.node"
+    ],
+    "asarUnpack": [
+      "native/build/Release/*.node"
     ],
     "linux": {
       "target": [

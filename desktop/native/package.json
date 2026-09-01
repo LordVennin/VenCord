@@ -1,0 +1,8 @@
+{
+  "name": "venpoint-audio-native",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Windows process-loopback capture for Venpoint (built on the Windows CI runner)",
+  "scripts": { "build": "node-gyp rebuild" },
+  "devDependencies": { "node-addon-api": "^8.0.0", "node-gyp": "^11.0.0" }
+}

@@ -30,6 +30,15 @@ jobs:
       - name: Install desktop dependencies
         working-directory: desktop
         run: npm ci
+      # The process-loopback capture addon is Windows-only C++ and needs
+      # MSVC, so only the Windows runner can compile it. Installers without
+      # it still work — the app falls back to device-loopback audio.
+      - name: Build native audio addon (Windows)
+        if: runner.os == 'Windows'
+        working-directory: desktop/native
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
       - name: Build installers
         working-directory: desktop
         run: npx electron-builder ${{ matrix.args }} --publish never
