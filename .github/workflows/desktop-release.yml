@@ -17,7 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          # Pinned to windows-2022: node-gyp must find a Visual Studio it
+          # recognizes to compile the audio addon, and windows-latest now
+          # carries a VS version (18) that node-gyp's detection rejects.
+          - os: windows-2022
             args: --win
           - os: ubuntu-latest
             args: --linux
@@ -37,7 +40,7 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: desktop/native
         run: |
-          npm install --no-audit --no-fund
+          npm install --ignore-scripts --no-audit --no-fund
           npm run build
       - name: Build installers
         working-directory: desktop
