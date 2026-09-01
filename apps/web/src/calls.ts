@@ -674,9 +674,15 @@ function noAudioHint(): string {
   }
 
   if (desktop) {
-    return shareAudioError
-      ? `You are sharing without audio — capture failed: ${shareAudioError}`
-      : "You are sharing without audio — system audio capture failed on this machine";
+    if (!shareAudioError) {
+      return "You are sharing without audio — system audio capture failed on this machine";
+    }
+
+    // The one error with a reliable self-service fix list gets it inline.
+    const advice = /NotReadableError/.test(shareAudioError)
+      ? " Usual fixes: disable audio 'enhancements' and spatial sound on your output device, untick both Exclusive Mode boxes (Sound Control Panel > device > Advanced), exit Nahimic/DTS/Sonic apps, or switch off a Bluetooth output. Then just share again."
+      : "";
+    return `You are sharing without audio — capture failed: ${shareAudioError}.${advice}`;
   }
 
   if (navigator.userAgent.includes("Firefox")) {
