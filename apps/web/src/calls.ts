@@ -45,7 +45,19 @@ let showDevices = false;
 // <video> elements) are created once per track and never rebuilt by the
 // per-event refresh — recreating a playing <video> waits for a keyframe,
 // which shows as a black flash.
-const sharePanels = new Map<string, { panel: HTMLElement; meta: HTMLElement; volume: HTMLElement; hint: HTMLElement }>();
+const sharePanels = new Map<
+  string,
+  { panel: HTMLElement; meta: HTMLElement; volume: HTMLElement; hint: HTMLElement; fsButton: HTMLElement }
+>();
+
+// The enter/exit glyph on every panel's fullscreen button tracks reality.
+document.addEventListener("fullscreenchange", () => {
+  for (const entry of sharePanels.values()) {
+    const isFullscreen = document.fullscreenElement === entry.panel;
+    entry.fsButton.textContent = isFullscreen ? "\u2924" : "\u26f6";
+    entry.fsButton.setAttribute("title", isFullscreen ? "Exit fullscreen (or click the video)" : "Fullscreen (double-click the video works too)");
+  }
+});
 // Per-user VOICE volume, set by right-clicking a participant chip. Persisted
 // per username across calls and applied automatically when their mic track
 // arrives.
@@ -140,9 +152,47 @@ function openUserVolumePopover(identity: string, anchor: DOMRect): void {
 // Chosen share volume per participant identity, kept for the whole call so a
 // re-share comes back at the level the viewer already picked.
 const shareVolumes = new Map<string, number>();
-// Streams this viewer opted out of watching: video unsubscribed entirely
-// (saves the bandwidth, not just the pixels); voice and share audio stay.
-const hiddenShares = new Set<string>();
+// Streams are OPT-IN: nobody's bandwidth is spent on a stream they did not
+// join. This set holds the identities the viewer chose to watch; joining
+// once sticks for the call (a re-share by the same person auto-plays).
+const watchedShares = new Set<string>();
+
+// Soft two-note cue when someone starts streaming (or is found streaming on
+// join); silent failure under autoplay policies.
+function playStreamChime(): void {
+  try {
+    (window as unknown as { __venpointStreamChimes?: number }).__venpointStreamChimes =
+      ((window as unknown as { __venpointStreamChimes?: number }).__venpointStreamChimes ?? 0) + 1;
+    const ctx = new AudioContext();
+    const beep = (frequency: number, at: number, duration: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.frequency.value = frequency;
+      osc.type = "triangle";
+      gain.gain.setValueAtTime(0, ctx.currentTime + at);
+      gain.gain.linearRampToValueAtTime(0.09, ctx.currentTime + at + 0.02);
+      gain.gain.linearRampToValueAtTime(0, ctx.currentTime + at + duration);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(ctx.currentTime + at);
+      osc.stop(ctx.currentTime + at + duration + 0.05);
+    };
+    beep(523, 0, 0.12);
+    beep(784, 0.14, 0.2);
+    window.setTimeout(() => void ctx.close(), 900);
+  } catch {
+    // no audio is fine
+  }
+}
+
+function setShareSubscriptions(identity: string, subscribed: boolean): void {
+  const participant = [...(active?.room.remoteParticipants.values() ?? [])].find(
+    (candidate) => candidate.identity === identity
+  );
+
+  for (const source of [Track.Source.ScreenShare, Track.Source.ScreenShareAudio]) {
+    void participant?.getTrackPublication(source)?.setSubscribed(subscribed);
+  }
+}
 // The sharer can collapse their own preview (UI only — nothing unsubscribes).
 let ownShareHidden = false;
 
@@ -367,7 +417,7 @@ function cleanup(): void {
   }
 
   stopAloneWatch();
-  hiddenShares.clear();
+  watchedShares.clear();
   ownShareHidden = false;
   closeVolumePopover();
   audioSink?.replaceChildren();
@@ -433,6 +483,22 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
   lastError = "";
   const savedMic = savedDevice(MIC_DEVICE_KEY);
   const savedOutput = savedDevice(OUTPUT_DEVICE_KEY);
+  // Which publications this client wants: voice always; camera (future)
+  // always; screen shares only after an explicit Join.
+  const applySubscriptionPolicy = (room: Room) => {
+    for (const participant of room.remoteParticipants.values()) {
+      for (const publication of participant.trackPublications.values()) {
+        const isShare =
+          publication.source === Track.Source.ScreenShare || publication.source === Track.Source.ScreenShareAudio;
+        const wanted = isShare ? watchedShares.has(participant.identity) : true;
+
+        if (publication.isSubscribed !== wanted) {
+          void publication.setSubscribed(wanted);
+        }
+      }
+    }
+  };
+
   const room = new Room({
     // adaptiveStream pauses videos it judges invisible (detached while the
     // user reads another chat, occluded windows) and resume is flaky —
@@ -446,6 +512,18 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
   });
 
   room
+    .on(RoomEvent.TrackPublished, (publication, participant) => {
+      const isShareVideo = publication.source === Track.Source.ScreenShare;
+      const isShare = isShareVideo || publication.source === Track.Source.ScreenShareAudio;
+
+      if (!isShare || watchedShares.has(participant.identity)) {
+        void publication.setSubscribed(true);
+      } else if (isShareVideo) {
+        playStreamChime();
+      }
+
+      refreshBar();
+    })
     .on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
       if (track.kind === Track.Kind.Audio) {
         ensureAudioSink().append(track.attach());
@@ -495,8 +573,17 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
     .on(RoomEvent.AudioPlaybackStatusChanged, refreshBar)
     .on(RoomEvent.Disconnected, cleanup);
 
-  await room.connect(wsUrl, token);
+  await room.connect(wsUrl, token, { autoSubscribe: false });
   active = { conversationKey, room };
+  applySubscriptionPolicy(room);
+
+  if (
+    [...room.remoteParticipants.values()].some((participant) =>
+      participant.getTrackPublication(Track.Source.ScreenShare)
+    )
+  ) {
+    playStreamChime();
+  }
 
   if (desktopPlatform() === "linux") {
     void routeCallAudioToRealDevice(room);
@@ -643,7 +730,7 @@ function syncShareSlot(): void {
   }
 
   const shares = findShareTracks().filter((share) =>
-    share.local ? !ownShareHidden : !hiddenShares.has(share.identity)
+    share.local ? !ownShareHidden : watchedShares.has(share.identity)
   );
   const liveSids = new Set(shares.map((share) => share.sid));
 
@@ -652,28 +739,25 @@ function syncShareSlot(): void {
   shareSlot.querySelector(".hidden-shares")?.remove();
   const hiddenRowEntries: HTMLElement[] = [];
 
-  for (const identity of hiddenShares) {
-    const participant = [...(active?.room.remoteParticipants.values() ?? [])].find(
-      (candidate) => candidate.identity === identity
-    );
-    const publication = participant?.getTrackPublication(Track.Source.ScreenShare);
-
-    if (!publication) {
-      hiddenShares.delete(identity);
+  for (const participant of active?.room.remoteParticipants.values() ?? []) {
+    if (watchedShares.has(participant.identity)) {
       continue;
     }
 
-    const showButton = el("button", "ghost", "Show");
-    showButton.addEventListener("click", () => {
-      hiddenShares.delete(identity);
+    const publication = participant.getTrackPublication(Track.Source.ScreenShare);
 
-      for (const source of [Track.Source.ScreenShare, Track.Source.ScreenShareAudio]) {
-        void participant?.getTrackPublication(source)?.setSubscribed(true);
-      }
+    if (!publication) {
+      continue;
+    }
 
+    const identity = participant.identity;
+    const joinButton = el("button", "", "Join");
+    joinButton.addEventListener("click", () => {
+      watchedShares.add(identity);
+      setShareSubscriptions(identity, true);
       syncShareSlot();
     });
-    hiddenRowEntries.push(el("span", "hidden-share-chip", `\ud83d\ude48 ${identity}'s stream hidden`, showButton));
+    hiddenRowEntries.push(el("span", "hidden-share-chip", `\u25b6 ${identity} is streaming`, joinButton));
   }
 
   if (ownShareHidden) {
@@ -731,15 +815,8 @@ function syncShareSlot(): void {
           return;
         }
 
-        hiddenShares.add(identity);
-        const participant = [...(active?.room.remoteParticipants.values() ?? [])].find(
-          (candidate) => candidate.identity === identity
-        );
-
-        for (const source of [Track.Source.ScreenShare, Track.Source.ScreenShareAudio]) {
-          void participant?.getTrackPublication(source)?.setSubscribed(false);
-        }
-
+        watchedShares.delete(identity);
+        setShareSubscriptions(identity, false);
         syncShareSlot();
       });
       viewControls.append(hideButton);
@@ -747,6 +824,7 @@ function syncShareSlot(): void {
       const fullscreenButton = el("button", "ghost share-view-btn", "\u26f6");
       fullscreenButton.setAttribute("title", "Fullscreen (double-click the video works too)");
       viewControls.append(fullscreenButton);
+      const fsButton = fullscreenButton;
 
       if ((docPipApi() || document.pictureInPictureEnabled) && video instanceof HTMLVideoElement) {
         const popOutButton = el("button", "ghost share-view-btn", "\u29c9");
@@ -861,7 +939,13 @@ function syncShareSlot(): void {
       // available — and the video is no longer the fullscreen element, which
       // is what summoned Chromium's native controls and their click-to-pause.
       // In fullscreen, a click on the video simply exits.
-      fullscreenButton.addEventListener("click", () => void panel.requestFullscreen().catch(() => {}));
+      fullscreenButton.addEventListener("click", () => {
+        if (document.fullscreenElement === panel) {
+          void document.exitFullscreen().catch(() => {});
+        } else {
+          void panel.requestFullscreen().catch(() => {});
+        }
+      });
       video.addEventListener("dblclick", () => {
         if (document.fullscreenElement === panel) {
           void document.exitFullscreen().catch(() => {});
@@ -880,6 +964,7 @@ function syncShareSlot(): void {
         meta,
         volume,
         hint,
+        fsButton,
       };
       sharePanels.set(share.sid, entry);
       shareSlot.append(entry.panel);
