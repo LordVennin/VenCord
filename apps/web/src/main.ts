@@ -324,6 +324,47 @@ function openImageMenu(pointer: AttachmentPointer, preview: HTMLImageElement, x:
   document.body.append(imageMenu);
 }
 
+// Right-click on a message: copy or select its text. Shares the image-menu
+// element so the click-away closer covers both. Skipped when the user
+// right-clicks an existing selection — the native (or shell) copy menu is
+// the right tool there.
+function openMessageMenu(text: string, textNode: HTMLElement, x: number, y: number): void {
+  closeImageMenu();
+  const status = el("div", { class: "meta" });
+
+  const item = (label: string, action: () => Promise<void> | void) => {
+    const button = el("button", { class: "ghost" }, label);
+    button.addEventListener("click", () => {
+      void (async () => {
+        try {
+          await action();
+          closeImageMenu();
+        } catch (error) {
+          status.textContent = error instanceof Error ? error.message : "That did not work.";
+        }
+      })();
+    });
+    return button;
+  };
+
+  imageMenu = el(
+    "div",
+    { class: "image-menu" },
+    item("Copy text", () => navigator.clipboard.writeText(text)),
+    item("Select text", () => {
+      const range = document.createRange();
+      range.selectNodeContents(textNode);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    }),
+    status
+  );
+  imageMenu.style.left = `${Math.min(x, window.innerWidth - 180)}px`;
+  imageMenu.style.top = `${Math.min(y, window.innerHeight - 110)}px`;
+  document.body.append(imageMenu);
+}
+
 function openLightbox(src: string, alt: string): void {
   const overlay = el("div", { class: "lightbox" });
   overlay.append(el("img", { src, alt }));
@@ -2346,7 +2387,20 @@ async function renderMain(): Promise<void> {
       );
 
       if (!entry.attachment) {
-        bubble.append(linkifyText(entry.text));
+        const textWrap = el("span", { class: "msg-text" });
+        textWrap.append(linkifyText(entry.text));
+        bubble.append(textWrap);
+        bubble.addEventListener("contextmenu", (event) => {
+          const selection = window.getSelection();
+
+          // Right-clicking a live selection keeps the browser/shell menu.
+          if (selection && !selection.isCollapsed && bubble.contains(selection.anchorNode)) {
+            return;
+          }
+
+          event.preventDefault();
+          openMessageMenu(entry.text, textWrap, event.clientX, event.clientY);
+        });
         return bubble;
       }
 

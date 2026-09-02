@@ -206,9 +206,27 @@ const shareVolumes = new Map<string, number>();
 // once sticks for the call (a re-share by the same person auto-plays).
 const watchedShares = new Set<string>();
 
+// Deafen: silence every remote voice and stream locally (Discord-style).
+// All playback flows through the hidden audio sink, so muting its elements
+// covers voices, share audio, and anything attached later; the chime is
+// guarded separately. Deafening also mutes the mic — being able to talk to
+// people you can't hear is never what anyone means by it.
+let deafened = false;
+let micWasOnBeforeDeafen = false;
+
+function applyDeafen(): void {
+  for (const element of audioSink?.querySelectorAll("audio") ?? []) {
+    element.muted = deafened;
+  }
+}
+
 // Soft two-note cue when someone starts streaming (or is found streaming on
 // join); silent failure under autoplay policies.
 function playStreamChime(): void {
+  if (deafened) {
+    return;
+  }
+
   try {
     (window as unknown as { __venpointStreamChimes?: number }).__venpointStreamChimes =
       ((window as unknown as { __venpointStreamChimes?: number }).__venpointStreamChimes ?? 0) + 1;
@@ -722,12 +740,22 @@ type GateProcessor = Parameters<LocalAudioTrack["setProcessor"]>[0];
 function createGateProcessor(): GateProcessor {
   let source: MediaStreamAudioSourceNode | null = null;
   let destination: MediaStreamAudioDestinationNode | null = null;
+  // LiveKit's own restart path (device switch, constraint restart) re-inits
+  // the processor WITHOUT an audioContext in the options; remember the one
+  // from the first init or the whole restart throws and the mic goes dead.
+  let heldContext: AudioContext | null = null;
 
   const processor: GateProcessor = {
     name: "venpoint-noise-gate",
     processedTrack: undefined,
     async init(opts) {
-      const context = opts.audioContext;
+      const context = opts.audioContext ?? heldContext;
+
+      if (!context) {
+        throw new Error("noise gate needs an AudioContext");
+      }
+
+      heldContext = context;
       gateModuleUrl ??= URL.createObjectURL(new Blob([GATE_WORKLET], { type: "text/javascript" }));
       // Worklet module maps dedupe by URL, so re-adding is a no-op.
       await context.audioWorklet.addModule(gateModuleUrl);
@@ -790,6 +818,13 @@ async function applyMicProcessing(room: Room): Promise<void> {
   };
 
   try {
+    // Drop the gate BEFORE restarting when it's being turned off: a restart
+    // re-inits any attached processor against the new capture, and there is
+    // no point rebuilding a gate that's about to be removed.
+    if (!settings.gate && track.getProcessor()?.name === "venpoint-noise-gate") {
+      await track.stopProcessor();
+    }
+
     try {
       await track.restartTrack({
         ...(micId && micId !== "default" ? { deviceId: { exact: micId } } : {}),
@@ -802,12 +837,8 @@ async function applyMicProcessing(room: Room): Promise<void> {
       await track.restartTrack(dsp);
     }
 
-    const hasGate = track.getProcessor()?.name === "venpoint-noise-gate";
-
-    if (settings.gate && !hasGate) {
+    if (settings.gate && track.getProcessor()?.name !== "venpoint-noise-gate") {
       await track.setProcessor(createGateProcessor());
-    } else if (!settings.gate && hasGate) {
-      await track.stopProcessor();
     }
   } catch (error) {
     console.warn("Applying mic processing failed:", error);
@@ -904,6 +935,8 @@ function cleanup(): void {
   dropMonitorAudio(null);
   stopNativeShareAudio(null);
   stopStallWatchdog();
+  deafened = false;
+  micWasOnBeforeDeafen = false;
   void desktopMarker()?.setCallActive?.(false);
   hooks?.onMajorChange();
 }
@@ -1005,7 +1038,9 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
     })
     .on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
       if (track.kind === Track.Kind.Audio) {
-        ensureAudioSink().append(track.attach());
+        const element = track.attach();
+        element.muted = deafened;
+        ensureAudioSink().append(element);
       }
 
       if (publication.source === Track.Source.Microphone && track instanceof RemoteAudioTrack) {
@@ -1703,6 +1738,24 @@ function refreshBar(): void {
     void room.localParticipant.setMicrophoneEnabled(!micOn).then(refreshBar, refreshBar);
   });
   controls.push(muteButton);
+
+  const deafenButton = el("button", `ghost${deafened ? " active" : ""}`, deafened ? "Undeafen" : "Deafen");
+  deafenButton.setAttribute("title", deafened ? "Hear the call again" : "Silence everyone (also mutes your mic)");
+  deafenButton.addEventListener("click", () => {
+    (deafenButton as HTMLButtonElement).disabled = true;
+    deafened = !deafened;
+    applyDeafen();
+
+    if (deafened) {
+      micWasOnBeforeDeafen = room.localParticipant.isMicrophoneEnabled;
+      void room.localParticipant.setMicrophoneEnabled(false).then(refreshBar, refreshBar);
+    } else if (micWasOnBeforeDeafen) {
+      void room.localParticipant.setMicrophoneEnabled(true).then(refreshBar, refreshBar);
+    } else {
+      refreshBar();
+    }
+  });
+  controls.push(deafenButton);
 
   if (typeof navigator.mediaDevices?.getDisplayMedia === "function") {
     const sharing = room.localParticipant.isScreenShareEnabled;
