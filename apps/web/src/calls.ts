@@ -778,13 +778,29 @@ async function applyMicProcessing(room: Room): Promise<void> {
   }
 
   const settings = micProcSettings();
+  // restartTrack REPLACES the capture constraints, so the chosen mic must
+  // ride along — omitting it silently flipped users to the default mic.
+  // And it must be an EXACT constraint: a bare string is only a preference,
+  // which Chromium ignored here (same silent flip to default).
+  const micId = room.getActiveDevice("audioinput") ?? savedDevice(MIC_DEVICE_KEY);
+  const dsp = {
+    echoCancellation: settings.ec,
+    noiseSuppression: settings.ns,
+    autoGainControl: settings.agc,
+  };
 
   try {
-    await track.restartTrack({
-      echoCancellation: settings.ec,
-      noiseSuppression: settings.ns,
-      autoGainControl: settings.agc,
-    });
+    try {
+      await track.restartTrack({
+        ...(micId && micId !== "default" ? { deviceId: { exact: micId } } : {}),
+        ...dsp,
+      });
+    } catch (restartError) {
+      // The chosen mic can be gone (unplugged); a dead mic is worse than
+      // the default one, so retry unpinned.
+      console.warn("Mic restart with pinned device failed; falling back to default:", restartError);
+      await track.restartTrack(dsp);
+    }
 
     const hasGate = track.getProcessor()?.name === "venpoint-noise-gate";
 
@@ -797,6 +813,19 @@ async function applyMicProcessing(room: Room): Promise<void> {
     console.warn("Applying mic processing failed:", error);
   }
 }
+
+// Test/debug hook: which device the mic is ACTUALLY capturing from (the
+// constraint bug this guards against silently flipped it to the default).
+(window as unknown as Record<string, unknown>).__venpointDebugMic = () => {
+  if (!active) {
+    return null;
+  }
+
+  const track = localMicTrack(active.room);
+  // getSourceTrackSettings reads the CAPTURE side, ignoring processors —
+  // with the gate on, mediaStreamTrack would report the WebAudio output.
+  return track ? { deviceId: track.getSourceTrackSettings().deviceId, processor: track.getProcessor()?.name ?? null } : null;
+};
 
 // Test/debug hook: publication states of every remote participant.
 (window as unknown as Record<string, unknown>).__venpointDebugPubs = () => {
