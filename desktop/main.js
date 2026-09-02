@@ -7,7 +7,7 @@
 // (contextIsolation on, nodeIntegration off, sandboxed). The preload exposes
 // exactly one read-only marker object. Navigation is pinned to the app
 // origin; everything else opens in the system browser.
-const { app, BrowserWindow, desktopCapturer, ipcMain, MessageChannelMain, session, shell, utilityProcess } = require("electron");
+const { app, BrowserWindow, desktopCapturer, ipcMain, MessageChannelMain, powerSaveBlocker, session, shell, utilityProcess } = require("electron");
 const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -29,10 +29,33 @@ const APP_URL = process.env.VENPOINT_URL ?? "https://venpoint.fyi";
 // our picker. Enable with VENPOINT_PIPEWIRE=1.
 const USE_PIPEWIRE_CAPTURE = process.platform === "linux" && process.env.VENPOINT_PIPEWIRE === "1";
 
+// Windows: notifications are routed by AppUserModelID, and without one that
+// matches the installed shortcut Windows quietly drops or misfiles them —
+// the "no notifications while gaming" reports. Must match build.appId.
+if (process.platform === "win32") {
+  app.setAppUserModelId("fyi.venpoint.desktop");
+}
+
 // Windows occlusion detection marks a fully-covered window as hidden, which
 // pauses its videos — and on some setups they never resume. Streams matter
-// more than the throttling savings here.
-app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
+// more than the throttling savings here. WGC window capture draws a yellow
+// border around whatever a friend shares; disabling that capturer falls
+// back to the borderless legacy one. (appendSwitch overwrites on repeat
+// keys, so all disabled features ship as one list.)
+const disabledFeatures = ["CalculateNativeWinOcclusion"];
+
+if (process.platform === "win32") {
+  disabledFeatures.push("WebRtcAllowWgcWindowCapturer");
+}
+
+app.commandLine.appendSwitch("disable-features", disabledFeatures.join(","));
+
+// Chromium throttles renderers it considers hidden (tabbed-out, covered by a
+// game) — timers slow, decode stalls, and streams "freeze until minimize".
+// A call app is exactly the case where background work must keep running.
+app.commandLine.appendSwitch("disable-background-timer-throttling");
+app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
+app.commandLine.appendSwitch("disable-renderer-backgrounding");
 
 if (USE_PIPEWIRE_CAPTURE) {
   app.commandLine.appendSwitch("enable-features", "WebRTCPipeWireCapturer");
@@ -396,6 +419,31 @@ ipcMain.handle("system-audio:stop-capture", () => {
   return { ok: true };
 });
 
+// Toast notifications can be swallowed by the OS (Windows Focus Assist
+// auto-mutes them during fullscreen games); a flashing taskbar button is
+// the channel that survives. Cleared the moment the window gets focus.
+ipcMain.on("shell:attention", () => {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFocused()) {
+    mainWindow.flashFrame(true);
+  }
+});
+
+// While a call is up, keep the OS from suspending the app (throttled
+// timers starve the audio pipeline and stall stream decode when the
+// window sits behind a fullscreen game for a long stretch).
+let callBlockerId = null;
+
+ipcMain.handle("shell:call-active", (_event, activeFlag) => {
+  if (activeFlag && callBlockerId === null) {
+    callBlockerId = powerSaveBlocker.start("prevent-app-suspension");
+  } else if (!activeFlag && callBlockerId !== null) {
+    powerSaveBlocker.stop(callBlockerId);
+    callBlockerId = null;
+  }
+
+  return { ok: true };
+});
+
 // ---------------------------------------------------------------------------
 // Screen-share source picker. Electron has no built-in picker UI, so a small
 // modal lists screens and windows with thumbnails. Resolves to a source id,
@@ -496,6 +544,7 @@ function createWindow() {
   });
 
   void mainWindow.loadURL(APP_URL);
+  mainWindow.on("focus", () => mainWindow?.flashFrame(false));
   mainWindow.on("closed", () => {
     mainWindow = null;
   });

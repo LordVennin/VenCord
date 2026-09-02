@@ -1,4 +1,4 @@
-import { RemoteAudioTrack, Room, RoomEvent, ScreenSharePresets, Track } from "livekit-client";
+import { LocalAudioTrack, RemoteAudioTrack, Room, RoomEvent, ScreenSharePresets, Track } from "livekit-client";
 
 // Voice calls through the LiveKit SFU. This module owns all call state and
 // renders its own DOM subtree: speaking indicators and track changes update
@@ -115,6 +115,55 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+// Focus events only help when the window comes BACK; on Windows a share can
+// wedge while the app sits behind a game (decode stalls, currentTime stops
+// advancing). A watchdog ticks during calls: paused videos get play(), and
+// one whose clock froze for two ticks gets its stream rebound — the same
+// recovery minimize/restore performs, without the user doing it.
+const shareStallState = new WeakMap<HTMLVideoElement, { time: number; strikes: number }>();
+let stallWatchdog: number | null = null;
+
+function watchShareStalls(): void {
+  for (const video of document.querySelectorAll<HTMLVideoElement>(".screen-share-video")) {
+    if (video.paused) {
+      void video.play().catch(() => {});
+      continue;
+    }
+
+    const state = shareStallState.get(video) ?? { time: -1, strikes: 0 };
+
+    if (video.readyState >= 2 && video.currentTime === state.time) {
+      state.strikes += 1;
+
+      if (state.strikes >= 2) {
+        const stream = video.srcObject;
+        video.srcObject = null;
+        video.srcObject = stream;
+        void video.play().catch(() => {});
+        state.strikes = 0;
+      }
+    } else {
+      state.strikes = 0;
+    }
+
+    state.time = video.currentTime;
+    shareStallState.set(video, state);
+  }
+}
+
+function startStallWatchdog(): void {
+  if (stallWatchdog === null) {
+    stallWatchdog = window.setInterval(watchShareStalls, 4000);
+  }
+}
+
+function stopStallWatchdog(): void {
+  if (stallWatchdog !== null) {
+    window.clearInterval(stallWatchdog);
+    stallWatchdog = null;
+  }
+}
+
 document.addEventListener("click", (event) => {
   if (volumePopover && !volumePopover.contains(event.target as Node)) {
     closeVolumePopover();
@@ -229,6 +278,7 @@ type DesktopMarker = {
   systemAudioStatus?: () => Promise<{ state: string; detail: string; appVersion: string; realSinkDescription?: string; captureHint?: string }>;
   startSystemAudioCapture?: () => Promise<{ ok: boolean; reason?: string }>;
   stopSystemAudioCapture?: () => Promise<unknown>;
+  setCallActive?: (active: boolean) => Promise<unknown>;
 };
 
 function desktopMarker(): DesktopMarker | null {
@@ -559,6 +609,195 @@ function stopNativeShareAudio(room: Room | null): void {
   void desktopMarker()?.stopSystemAudioCapture?.();
 }
 
+// ---------------------------------------------------------------------------
+// Mic processing. The browser's own DSP (echo cancellation, noise
+// suppression, auto gain) is toggled through capture constraints; on top of
+// it sits an optional software noise gate — deliberately simple so it can
+// be tuned by editing the constants below. The gate mutes the mic whenever
+// its level stays under the threshold; attack/hold/release keep word edges
+// intact instead of clipping them.
+// ---------------------------------------------------------------------------
+const MIC_PROC_KEY = "venpoint.call.micproc";
+// Gate tuning knobs (milliseconds): how fast it opens on speech, how long
+// it stays open after the level drops, how fast it fades closed.
+const GATE_ATTACK_MS = 5;
+const GATE_HOLD_MS = 250;
+const GATE_RELEASE_MS = 120;
+
+type MicProcSettings = { ec: boolean; ns: boolean; agc: boolean; gate: boolean; gateDb: number };
+
+function micProcSettings(): MicProcSettings {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(MIC_PROC_KEY) ?? "") as Partial<MicProcSettings>;
+    return {
+      ec: parsed.ec !== false,
+      ns: parsed.ns !== false,
+      agc: parsed.agc !== false,
+      gate: parsed.gate === true,
+      gateDb: typeof parsed.gateDb === "number" ? parsed.gateDb : -45,
+    };
+  } catch {
+    return { ec: true, ns: true, agc: true, gate: false, gateDb: -45 };
+  }
+}
+
+function rememberMicProc(next: MicProcSettings): void {
+  try {
+    localStorage.setItem(MIC_PROC_KEY, JSON.stringify(next));
+  } catch {
+    // private mode: the setting just doesn't persist
+  }
+}
+
+const GATE_WORKLET = `
+class VenpointGate extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [{ name: "thresholdDb", defaultValue: -45, minValue: -80, maxValue: -20 }];
+  }
+
+  constructor(options) {
+    super();
+    this.gain = 0;
+    this.holdBlocksLeft = 0;
+    const { attackMs, holdMs, releaseMs } = options.processorOptions;
+    const blockMs = (128 / sampleRate) * 1000;
+    this.attackStep = blockMs / Math.max(attackMs, 1);
+    this.releaseStep = blockMs / Math.max(releaseMs, 1);
+    this.holdBlocks = Math.round(holdMs / blockMs);
+  }
+
+  process(inputs, outputs, parameters) {
+    const input = inputs[0];
+    const output = outputs[0];
+
+    if (!input || input.length === 0) {
+      return true;
+    }
+
+    const threshold = Math.pow(10, parameters.thresholdDb[0] / 20);
+    let peak = 0;
+
+    for (let channel = 0; channel < input.length; channel += 1) {
+      const samples = input[channel];
+
+      for (let i = 0; i < samples.length; i += 1) {
+        const magnitude = Math.abs(samples[i]);
+
+        if (magnitude > peak) {
+          peak = magnitude;
+        }
+      }
+    }
+
+    if (peak >= threshold) {
+      this.holdBlocksLeft = this.holdBlocks;
+      this.gain = Math.min(1, this.gain + this.attackStep);
+    } else if (this.holdBlocksLeft > 0) {
+      this.holdBlocksLeft -= 1;
+    } else {
+      this.gain = Math.max(0, this.gain - this.releaseStep);
+    }
+
+    for (let channel = 0; channel < output.length; channel += 1) {
+      const from = input[Math.min(channel, input.length - 1)];
+      const to = output[channel];
+
+      for (let i = 0; i < to.length; i += 1) {
+        to[i] = from[i] * this.gain;
+      }
+    }
+
+    return true;
+  }
+}
+registerProcessor("venpoint-gate", VenpointGate);
+`;
+
+// The live gate node, so the threshold slider adjusts it without a restart.
+let gateNode: AudioWorkletNode | null = null;
+let gateModuleUrl: string | null = null;
+
+type GateProcessor = Parameters<LocalAudioTrack["setProcessor"]>[0];
+
+function createGateProcessor(): GateProcessor {
+  let source: MediaStreamAudioSourceNode | null = null;
+  let destination: MediaStreamAudioDestinationNode | null = null;
+
+  const processor: GateProcessor = {
+    name: "venpoint-noise-gate",
+    processedTrack: undefined,
+    async init(opts) {
+      const context = opts.audioContext;
+      gateModuleUrl ??= URL.createObjectURL(new Blob([GATE_WORKLET], { type: "text/javascript" }));
+      // Worklet module maps dedupe by URL, so re-adding is a no-op.
+      await context.audioWorklet.addModule(gateModuleUrl);
+      source = context.createMediaStreamSource(new MediaStream([opts.track]));
+      gateNode = new AudioWorkletNode(context, "venpoint-gate", {
+        processorOptions: { attackMs: GATE_ATTACK_MS, holdMs: GATE_HOLD_MS, releaseMs: GATE_RELEASE_MS },
+      });
+      const param = gateNode.parameters.get("thresholdDb");
+
+      if (param) {
+        param.value = micProcSettings().gateDb;
+      }
+
+      destination = context.createMediaStreamDestination();
+      source.connect(gateNode);
+      gateNode.connect(destination);
+      processor.processedTrack = destination.stream.getAudioTracks()[0];
+    },
+    async restart(opts) {
+      await processor.destroy();
+      await processor.init(opts);
+    },
+    async destroy() {
+      source?.disconnect();
+      gateNode?.disconnect();
+      source = null;
+      gateNode = null;
+      destination = null;
+    },
+  };
+
+  return processor;
+}
+
+function localMicTrack(room: Room): LocalAudioTrack | null {
+  const track = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track;
+  return track instanceof LocalAudioTrack ? track : null;
+}
+
+// Applies the saved settings to the LIVE mic: restart with new constraints,
+// then attach or drop the gate. Constraint restarts cause a sub-second
+// capture blip, which is why this only runs on explicit toggle changes.
+async function applyMicProcessing(room: Room): Promise<void> {
+  const track = localMicTrack(room);
+
+  if (!track) {
+    return;
+  }
+
+  const settings = micProcSettings();
+
+  try {
+    await track.restartTrack({
+      echoCancellation: settings.ec,
+      noiseSuppression: settings.ns,
+      autoGainControl: settings.agc,
+    });
+
+    const hasGate = track.getProcessor()?.name === "venpoint-noise-gate";
+
+    if (settings.gate && !hasGate) {
+      await track.setProcessor(createGateProcessor());
+    } else if (!settings.gate && hasGate) {
+      await track.stopProcessor();
+    }
+  } catch (error) {
+    console.warn("Applying mic processing failed:", error);
+  }
+}
+
 // Test/debug hook: publication states of every remote participant.
 (window as unknown as Record<string, unknown>).__venpointDebugPubs = () => {
   if (!active) {
@@ -635,6 +874,8 @@ function cleanup(): void {
   shareIndex = 0;
   dropMonitorAudio(null);
   stopNativeShareAudio(null);
+  stopStallWatchdog();
+  void desktopMarker()?.setCallActive?.(false);
   hooks?.onMajorChange();
 }
 
@@ -711,7 +952,12 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
     // bandwidth saving is the Hide button's job (a real unsubscribe).
     adaptiveStream: false,
     dynacast: true,
-    ...(savedMic ? { audioCaptureDefaults: { deviceId: savedMic } } : {}),
+    audioCaptureDefaults: {
+      ...(savedMic ? { deviceId: savedMic } : {}),
+      echoCancellation: micProcSettings().ec,
+      noiseSuppression: micProcSettings().ns,
+      autoGainControl: micProcSettings().agc,
+    },
     ...(savedOutput && canPickOutput() ? { audioOutput: { deviceId: savedOutput } } : {}),
   });
 
@@ -781,6 +1027,10 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
   await room.connect(wsUrl, token, { autoSubscribe: false });
   active = { conversationKey, room };
   applySubscriptionPolicy(room);
+  startStallWatchdog();
+  // The shell holds a power-save blocker while a call is up, so the OS
+  // never suspends the app behind a fullscreen game mid-call.
+  void desktopMarker()?.setCallActive?.(true);
 
   if (
     [...room.remoteParticipants.values()].some((participant) =>
@@ -798,6 +1048,13 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
     // Inside the click gesture: mic permission + autoplay unlock together.
     await room.localParticipant.setMicrophoneEnabled(true);
     await room.startAudio();
+
+    // Constraints were already applied at capture; the gate is ours to add.
+    if (micProcSettings().gate) {
+      void localMicTrack(room)?.setProcessor(createGateProcessor()).catch((error) => {
+        console.warn("Noise gate attach failed:", error);
+      });
+    }
   } catch (error) {
     lastError =
       error instanceof DOMException && (error.name === "NotAllowedError" || error.name === "NotFoundError")
@@ -1320,6 +1577,52 @@ async function rebuildDevicesSlot(): Promise<void> {
 
   qualitySelect.addEventListener("change", () => rememberDevice(SHARE_QUALITY_KEY, qualitySelect.value));
   row.append(el("label", "call-device", el("span", "meta", "Share quality"), qualitySelect));
+
+  // Mic processing: the browser DSP toggles restart the mic with new
+  // constraints; the gate is our own worklet with a live threshold slider.
+  const proc = micProcSettings();
+  const procRow = el("div", "call-micproc");
+
+  const gateSlider = document.createElement("input");
+  gateSlider.type = "range";
+  gateSlider.min = "-80";
+  gateSlider.max = "-20";
+  gateSlider.step = "1";
+  gateSlider.value = String(proc.gateDb);
+  gateSlider.disabled = !proc.gate;
+  gateSlider.title = "Gate threshold: sounds quieter than this are muted (left = lets more through)";
+  gateSlider.addEventListener("input", () => {
+    const db = Number(gateSlider.value);
+    rememberMicProc({ ...micProcSettings(), gateDb: db });
+    const param = gateNode?.parameters.get("thresholdDb");
+
+    if (param) {
+      param.value = db;
+    }
+  });
+
+  const addToggle = (label: string, key: "ns" | "ec" | "agc" | "gate") => {
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = proc[key];
+    box.addEventListener("change", () => {
+      rememberMicProc({ ...micProcSettings(), [key]: box.checked });
+
+      if (key === "gate") {
+        gateSlider.disabled = !box.checked;
+      }
+
+      void applyMicProcessing(room);
+    });
+    procRow.append(el("label", "call-micproc-toggle", box, el("span", "meta", label)));
+  };
+
+  addToggle("Noise suppression", "ns");
+  addToggle("Echo cancel", "ec");
+  addToggle("Auto gain", "agc");
+  addToggle("Noise gate", "gate");
+  procRow.append(el("label", "call-micproc-toggle", el("span", "meta", "Gate threshold"), gateSlider));
+  row.append(procRow);
 
   devicesSlot.replaceChildren(row);
 }

@@ -864,7 +864,13 @@ async function maybeNotify(
     data: { username: conversationKey },
   };
 
-  const inDesktopShell = Boolean((window as { venpointDesktop?: unknown }).venpointDesktop);
+  const desktopBridge = (window as { venpointDesktop?: { requestAttention?: () => void } }).venpointDesktop;
+  const inDesktopShell = Boolean(desktopBridge);
+
+  // OS toast delivery is best-effort (Windows Focus Assist mutes them during
+  // fullscreen games); the shell also flashes the taskbar button, which
+  // survives that and clears itself on focus.
+  desktopBridge?.requestAttention?.();
 
   if (swRegistration && !inDesktopShell) {
     try {

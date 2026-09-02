@@ -17,4 +17,6 @@ contextBridge.exposeInMainWorld("venpointDesktop", Object.freeze({
   systemAudioStatus: () => ipcRenderer.invoke("system-audio:status"),
   startSystemAudioCapture: () => ipcRenderer.invoke("system-audio:start-capture"),
   stopSystemAudioCapture: () => ipcRenderer.invoke("system-audio:stop-capture"),
+  requestAttention: () => ipcRenderer.send("shell:attention"),
+  setCallActive: (active) => ipcRenderer.invoke("shell:call-active", Boolean(active)),
 }));

@@ -990,6 +990,32 @@ input:focus {
   font-size: 13px;
 }
 
+.call-micproc {
+  flex-basis: 100%;
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  padding-top: 4px;
+  border-top: 1px solid var(--bg);
+}
+
+.call-micproc-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.call-micproc-toggle input[type="range"] {
+  width: 130px;
+}
+
+.call-micproc-toggle input[type="range"]:disabled {
+  opacity: 0.4;
+}
+
 button.ghost.active {
   color: var(--text);
   background: var(--panel);
