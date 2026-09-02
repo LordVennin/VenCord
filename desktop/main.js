@@ -7,7 +7,7 @@
 // (contextIsolation on, nodeIntegration off, sandboxed). The preload exposes
 // exactly one read-only marker object. Navigation is pinned to the app
 // origin; everything else opens in the system browser.
-const { app, BrowserWindow, desktopCapturer, ipcMain, MessageChannelMain, powerSaveBlocker, session, shell, utilityProcess } = require("electron");
+const { app, BrowserWindow, desktopCapturer, ipcMain, Menu, MessageChannelMain, powerSaveBlocker, session, shell, utilityProcess } = require("electron");
 const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -540,6 +540,25 @@ function createWindow() {
     if (!url.startsWith(APP_ORIGIN)) {
       event.preventDefault();
       void shell.openExternal(url);
+    }
+  });
+
+  // Electron ships no context menu at all, so right-click > Paste simply
+  // didn't exist in the shell. Editable fields get the standard edit menu;
+  // plain text selections get Copy. Images and call chips are left alone —
+  // the page draws its own menus for those (params.mediaType/isEditable
+  // keep us out of their way).
+  mainWindow.webContents.on("context-menu", (_event, params) => {
+    if (params.isEditable) {
+      Menu.buildFromTemplate([
+        { role: "cut", enabled: params.editFlags.canCut },
+        { role: "copy", enabled: params.editFlags.canCopy },
+        { role: "paste", enabled: params.editFlags.canPaste },
+        { type: "separator" },
+        { role: "selectAll" },
+      ]).popup();
+    } else if (params.selectionText.trim() && params.mediaType === "none") {
+      Menu.buildFromTemplate([{ role: "copy" }]).popup();
     }
   });
 

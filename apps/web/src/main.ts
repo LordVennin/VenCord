@@ -2459,6 +2459,55 @@ async function renderMain(): Promise<void> {
         }
       }
 
+      if (pointer.mimeType.startsWith("video/")) {
+        // Click-to-load, like YouTube embeds: scrolling past history must
+        // not decrypt-and-download megabytes per video. The placeholder
+        // reserves a stable box; the player swaps in at the same spot.
+        const placeholder = el(
+          "button",
+          { class: "attachment-video-placeholder", type: "button" },
+          pointer.spoiler ? `🙈 Spoiler video — click to load` : `▶ Play video (${formatFileSize(pointer.size)})`
+        );
+
+        placeholder.addEventListener("click", () => {
+          (placeholder as HTMLButtonElement).disabled = true;
+          placeholder.textContent = "Loading…";
+
+          void getPreviewUrl(pointer)
+            .then((url) => {
+              const video = el("video", {
+                class: "attachment-video",
+                controls: "true",
+                preload: "metadata",
+                src: url,
+              }) as HTMLVideoElement;
+
+              video.addEventListener("error", () => {
+                video.remove();
+                status.textContent = `This video format (${pointer.mimeType}) can't play in the app — use Download instead.`;
+              });
+              // The player's real height lands after metadata; keep a
+              // reader glued to the bottom from being shoved off it.
+              video.addEventListener("loadedmetadata", () => {
+                const list = video.closest(".messages");
+
+                if (list && list.scrollHeight - list.scrollTop - list.clientHeight < 160) {
+                  list.scrollTop = list.scrollHeight;
+                }
+              });
+
+              placeholder.replaceWith(video);
+              void video.play().catch(() => {});
+            })
+            .catch(() => {
+              placeholder.remove();
+              status.textContent = "Video unavailable (attachment expired on the server).";
+            });
+        });
+
+        bubble.append(placeholder);
+      }
+
       bubble.append(el("div", { class: "attachment-actions" }, downloadButton), status);
       return bubble;
     };
