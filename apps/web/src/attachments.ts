@@ -6,7 +6,7 @@ import { arrayBufferToBase64, base64ToArrayBuffer } from "./b64.ts";
 // message's recipients can read the file and the server cannot substitute
 // its contents unnoticed.
 
-export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 
 export type AttachmentPointer = {
   blobId: string;

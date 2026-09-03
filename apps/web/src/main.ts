@@ -2608,7 +2608,7 @@ async function renderMain(): Promise<void> {
     const sendButton = el("button", {}, "Send");
     const errorLine = el("div", { class: "error" });
     const fileInput = el("input", { type: "file", multiple: "", style: "display: none" });
-    const attachButton = el("button", { class: "ghost", title: "Attach encrypted files (10 MB each) — sent when you press Send" }, "📎");
+    const attachButton = el("button", { class: "ghost", title: "Attach encrypted files (50 MB each) — sent when you press Send" }, "📎");
 
     // Enter/click enqueues staged files then the text, clearing the composer
     // immediately; the drain loop delivers in order.

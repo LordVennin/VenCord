@@ -6,9 +6,12 @@ import type { DatabaseSync } from "node:sqlite";
 // Attachment ciphertext store. The server only ever sees encrypted bytes —
 // the AES key travels inside the Signal-encrypted message, so a blob is
 // unreadable without being one of the message's recipients.
-export const MAX_BLOB_BYTES = 10 * 1024 * 1024;
+// Sized for the VPS (60 GB NVMe, ~15 users): even everyone at quota is
+// ~8 GB, and the 14-day TTL keeps steady-state well below that. Per-file
+// stays moderate because uploads buffer in RAM on a 2 GB box.
+export const MAX_BLOB_BYTES = 50 * 1024 * 1024;
 export const BLOB_TTL_MS = 14 * 24 * 60 * 60 * 1000;
-export const PER_USER_BLOB_QUOTA_BYTES = 100 * 1024 * 1024;
+export const PER_USER_BLOB_QUOTA_BYTES = 550 * 1024 * 1024;
 
 export class BlobQuotaError extends Error {
   constructor(message: string) {
