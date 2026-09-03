@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
 
+import { MAX_BLOB_BYTES } from "../apps/api/src/models/blobs.ts";
 import { decryptAttachment, encryptAttachment } from "../apps/web/src/attachments.ts";
 import { SignalService } from "../apps/web/src/signal/service.ts";
 import { MapBackend, SignalProtocolStore } from "../apps/web/src/signal/store.ts";
@@ -340,8 +341,9 @@ test("attachments roundtrip encrypted, verify integrity, and enforce the size ca
     /integrity/i
   );
 
-  // Over the 10 MB cap → rejected with 413.
-  const oversized = new Uint8Array(10 * 1024 * 1024 + 1);
+  // One byte over the per-file cap → rejected with 413. Uses the server's
+  // own constant so a limit change can't silently outdate this test again.
+  const oversized = new Uint8Array(MAX_BLOB_BYTES + 1);
   const rejected = await fetch(`${API_BASE}/blobs`, {
     method: "POST",
     headers: { "Content-Type": "application/octet-stream", Authorization: `Bearer ${olivia.token}` },
