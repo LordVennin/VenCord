@@ -689,12 +689,105 @@ input:focus {
   word-break: break-all;
 }
 
-.settings-panel input {
+/* Settings window: a centered modal over the app, replacing the old
+   in-sidebar panel that crammed everything into a 260px column. */
+.settings-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 60;
+}
+
+.settings-modal {
+  background: var(--panel);
+  border: 1px solid #1a1b1e;
+  border-radius: 10px;
+  width: min(560px, calc(100vw - 32px));
+  max-height: min(720px, calc(100vh - 48px));
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+}
+
+.settings-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid #1a1b1e;
+}
+
+.settings-modal-header h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.settings-panel {
+  overflow-y: auto;
+  padding: 12px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-panel .admin-title {
+  margin-top: 10px;
+}
+
+.settings-panel .admin-title:first-child {
+  margin-top: 0;
+}
+
+.settings-panel input:not([type="checkbox"]):not([type="range"]) {
   width: 100%;
+  max-width: 340px;
 }
 
 .settings-panel button {
   align-self: flex-start;
+}
+
+.settings-audio .call-devices {
+  padding: 0;
+}
+
+.sidebar-footer {
+  padding: 6px 10px;
+  border-top: 1px solid #1a1b1e;
+  display: flex;
+  align-items: center;
+}
+
+.storage-bar {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--bg);
+  overflow: hidden;
+  max-width: 340px;
+}
+
+.storage-bar-fill {
+  height: 100%;
+  width: 0;
+  background: #23a55a;
+  border-radius: 4px;
+  transition: width 0.3s ease;
+}
+
+.device-limit-card .device-entry {
+  text-align: left;
+  border: 1px solid #1a1b1e;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-top: 10px;
+}
+
+.device-limit-name {
+  font-weight: 600;
+  flex: 1;
 }
 
 .device-list {

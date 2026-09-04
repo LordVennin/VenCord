@@ -66,7 +66,15 @@ function clientFor(tokenRef: { token: string }) {
     const payload = (await response.json().catch(() => ({}))) as Json;
 
     if (!response.ok) {
-      throw new Error(`${method} ${path} failed (${response.status}): ${payload.code ?? "?"} ${payload.message ?? ""}`);
+      const error = new Error(`${method} ${path} failed (${response.status}): ${payload.code ?? "?"} ${payload.message ?? ""}`) as Error & {
+        status: number;
+        code: unknown;
+        details: Json;
+      };
+      error.status = response.status;
+      error.code = payload.code;
+      error.details = payload;
+      throw error;
     }
 
     return payload;
@@ -1324,21 +1332,44 @@ test("one account cannot rename or remove another account's device", async () =>
   assert.equal((still.devices as unknown[]).length, 1, "owner's device must survive");
 });
 
-test("stale device accumulation is capped per user", async () => {
+test("device cap rejects new registrations with the roster instead of evicting", async () => {
   const sam = await createActor("sam");
 
-  // Simulate repeated fresh-storage visits: each registers a new device.
-  for (let i = 0; i < 12; i += 1) {
-    await sam.api.request("POST", "/devices", { deviceName: `ghost-${i}`, installationId: `ghost-install-${i}` });
+  // Fill the account to the cap (createActor already registered one).
+  for (let i = 0; i < 4; i += 1) {
+    await sam.api.request("POST", "/devices", { deviceName: `extra-${i}`, installationId: `extra-install-${i}` });
   }
 
-  const listing = await sam.api.request("GET", "/users/sam/devices");
-  assert.ok(
-    (listing.devices as unknown[]).length <= 5,
-    `active devices must be capped, got ${(listing.devices as unknown[]).length}`
-  );
-  // The most recently registered device must survive the pruning.
-  assert.ok((listing.devices as Array<{ deviceName: string }>).some((device) => device.deviceName === "ghost-11"));
+  // The 6th is refused — nothing is silently signed out — and the error
+  // carries the device roster so a client can ask the user to choose.
+  let limitError: unknown;
+
+  try {
+    await sam.api.request("POST", "/devices", { deviceName: "one-too-many", installationId: "overflow-install" });
+  } catch (error) {
+    limitError = error;
+  }
+
+  assert.ok(limitError, "over-cap registration must be rejected");
+  const details = (limitError as { code: string; status: number; details: { devices?: Array<{ id: string; deviceName: string }> } });
+  assert.equal(details.code, "DEVICE_LIMIT_REACHED");
+  assert.equal(details.status, 409);
+  assert.equal(details.details.devices?.length, 5, "the rejection must list the existing devices");
+  assert.ok(details.details.devices!.every((device) => device.deviceName !== "one-too-many"));
+
+  // Existing devices are untouched by the failed attempt.
+  const before = await sam.api.request("GET", "/users/sam/devices");
+  assert.equal((before.devices as unknown[]).length, 5);
+
+  // Removing one (what the client's picker does) lets the registration in.
+  const victim = details.details.devices!.find((device) => device.deviceName === "extra-0")!;
+  await sam.api.request("DELETE", `/devices/${victim.id}`);
+  const registered = await sam.api.request("POST", "/devices", { deviceName: "one-too-many", installationId: "overflow-install" });
+  assert.equal((registered.device as { deviceName: string }).deviceName, "one-too-many");
+
+  // Same-installation re-login at the cap is NOT a new device: no rejection.
+  const relogin = await sam.api.request("POST", "/devices", { deviceName: "one-too-many", installationId: "overflow-install" });
+  assert.equal((relogin.device as { id: string }).id, (registered.device as { id: string }).id);
 });
 
 test("a session bootstrapped without a one-time prekey still works", async () => {

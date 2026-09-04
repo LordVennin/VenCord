@@ -8,7 +8,7 @@ import {
   type AttachmentPointer,
 } from "./attachments.ts";
 import { decodePayload, encodePayload, type MessagePayload } from "./payload.ts";
-import { activeCallKey, initCalls, isAloneInCall, joinCall, leaveCall, renderCallBar, renderCallPill } from "./calls.ts";
+import { activeCallKey, buildAudioSettings, initCalls, isAloneInCall, joinCall, leaveCall, renderCallBar, renderCallPill } from "./calls.ts";
 import { SignalService } from "./signal/service.ts";
 import { IndexedDbBackend, SignalProtocolStore } from "./signal/store.ts";
 
@@ -1955,13 +1955,6 @@ async function renderMain(): Promise<void> {
     headerChildren.push(enableNotifications);
   }
 
-  const settingsButton = el("button", { class: "ghost" }, showSettings ? "Close settings" : "⚙ Settings");
-  settingsButton.addEventListener("click", () => {
-    showSettings = !showSettings;
-    void renderMain();
-  });
-  headerChildren.push(settingsButton);
-
   const groupButton = el("button", { class: "ghost" }, showGroupPanel ? "Close group" : "👥 New group");
   groupButton.addEventListener("click", () => {
     showGroupPanel = !showGroupPanel;
@@ -2033,9 +2026,59 @@ async function renderMain(): Promise<void> {
     }
   }
 
-  const settingsPanel = el("div", { class: "admin-panel settings-panel" });
+  // Settings live in a real window over the app (the old in-sidebar panel
+  // jumbled everything into a 260px column). Backdrop click and ✕ close it.
+  const settingsPanel = el("div", { class: "settings-panel" });
+  const settingsOverlay = el("div", { class: "settings-overlay" });
 
   if (showSettings) {
+    const closeSettings = () => {
+      showSettings = false;
+      void renderMain();
+    };
+    const closeButton = el("button", { class: "ghost settings-close", title: "Close settings" }, "✕");
+    closeButton.addEventListener("click", closeSettings);
+    settingsOverlay.addEventListener("click", (event) => {
+      if (event.target === settingsOverlay) {
+        closeSettings();
+      }
+    });
+    settingsOverlay.append(
+      el(
+        "div",
+        { class: "settings-modal" },
+        el("div", { class: "settings-modal-header" }, el("h2", {}, "Settings"), closeButton),
+        settingsPanel
+      )
+    );
+
+    // --- Storage ------------------------------------------------------------
+    const storageLine = el("div", { class: "meta" }, "Loading…");
+    const storageBar = el("div", { class: "storage-bar" }, el("div", { class: "storage-bar-fill" }));
+
+    void api
+      .getStorageUsage()
+      .then(({ usedBytes, quotaBytes, maxFileBytes }) => {
+        const fill = storageBar.querySelector<HTMLElement>(".storage-bar-fill");
+
+        if (fill) {
+          fill.style.width = `${Math.min(100, Math.round((usedBytes / quotaBytes) * 100))}%`;
+        }
+
+        storageLine.textContent = `${formatFileSize(usedBytes)} of ${formatFileSize(quotaBytes)} used · files up to ${formatFileSize(maxFileBytes)} · attachments expire after 14 days`;
+      })
+      .catch(() => {
+        storageLine.textContent = "Could not load storage usage.";
+      });
+
+    // --- Audio & calls ------------------------------------------------------
+    const audioSection = el("div", { class: "settings-audio" }, el("div", { class: "meta" }, "Loading audio devices…"));
+
+    void buildAudioSettings()
+      .then((controls) => audioSection.replaceChildren(controls))
+      .catch(() => {
+        audioSection.replaceChildren(el("div", { class: "meta" }, "Audio devices unavailable (microphone permission needed)."));
+      });
     // --- Devices ------------------------------------------------------------
     const deviceList = el("div", { class: "device-list" }, el("div", { class: "meta" }, "Loading devices…"));
 
@@ -2284,8 +2327,13 @@ async function renderMain(): Promise<void> {
       el("div", { class: "admin-title" }, "Do not disturb"),
       dndStatus,
       dndButtons,
+      el("div", { class: "admin-title" }, "Audio & calls"),
+      audioSection,
       el("div", { class: "admin-title" }, "Devices"),
       deviceList,
+      el("div", { class: "admin-title" }, "Media storage"),
+      storageBar,
+      storageLine,
       el("div", { class: "admin-title" }, "Change password"),
       currentInput,
       newInput,
@@ -2355,16 +2403,22 @@ async function renderMain(): Promise<void> {
       });
   }
 
+  const settingsFooterButton = el("button", { class: "ghost settings-open", title: "Settings" }, "⚙ Settings");
+  settingsFooterButton.addEventListener("click", () => {
+    showSettings = !showSettings;
+    void renderMain();
+  });
+
   const sidebar = el(
     "div",
     { class: "sidebar" },
     el("header", {}, ...headerChildren),
     ...(showGroupPanel ? [groupPanel] : []),
-    ...(showSettings ? [settingsPanel] : []),
     ...(requestsPanel.childElementCount > 0 ? [requestsPanel] : []),
     ...(isAdminUser && showAdminPanel ? [adminPanel] : []),
     contactList,
-    el("div", { class: "statusline", id: "statusline" })
+    el("div", { class: "statusline", id: "statusline" }),
+    el("div", { class: "sidebar-footer" }, settingsFooterButton)
   );
 
   const chat = el("div", { class: "chat" });
@@ -2608,7 +2662,7 @@ async function renderMain(): Promise<void> {
     const sendButton = el("button", {}, "Send");
     const errorLine = el("div", { class: "error" });
     const fileInput = el("input", { type: "file", multiple: "", style: "display: none" });
-    const attachButton = el("button", { class: "ghost", title: "Attach encrypted files (50 MB each) — sent when you press Send" }, "📎");
+    const attachButton = el("button", { class: "ghost", title: "Attach encrypted files (10 MB each) — sent when you press Send" }, "📎");
 
     // Enter/click enqueues staged files then the text, clearing the composer
     // immediately; the drain loop delivers in order.
@@ -3109,7 +3163,7 @@ async function renderMain(): Promise<void> {
   }
 
   const callPill = renderCallPill(activePeer?.username ?? null);
-  app.replaceChildren(sidebar, chat, ...(callPill ? [callPill] : []));
+  app.replaceChildren(sidebar, chat, ...(callPill ? [callPill] : []), ...(showSettings ? [settingsOverlay] : []));
   // Which pane the phone shows. Wide screens ignore these classes entirely.
   const showingChat = Boolean(activePeer) && mobileShowChat;
   app.classList.toggle("show-chat", showingChat);
@@ -3163,6 +3217,75 @@ async function renderMain(): Promise<void> {
 // Bootstrap
 // ---------------------------------------------------------------------------
 
+// Signing in at the device cap no longer silently evicts the oldest device:
+// the server rejects with the roster, and this full-screen chooser asks
+// which one to sign out before retrying.
+async function registerDeviceWithLimitPrompt(installationId: string): Promise<{ device: ApiDevice }> {
+  for (;;) {
+    try {
+      return await api.registerDevice(defaultDeviceName(), installationId);
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.code !== "DEVICE_LIMIT_REACHED") {
+        throw error;
+      }
+
+      const roster = (Array.isArray(error.details.devices) ? error.details.devices : []) as Array<{
+        id: string;
+        deviceName: string;
+        lastSeenAt: string;
+      }>;
+      const removeId = await promptDeviceRemoval(roster, error.message);
+      await api.removeDevice(removeId);
+    }
+  }
+}
+
+function promptDeviceRemoval(
+  roster: Array<{ id: string; deviceName: string; lastSeenAt: string }>,
+  message: string
+): Promise<string> {
+  return new Promise((resolve) => {
+    const status = el("div", { class: "meta" });
+    const rows = [...roster]
+      .sort((a, b) => new Date(a.lastSeenAt).getTime() - new Date(b.lastSeenAt).getTime())
+      .map((device) => {
+        const removeButton = el("button", { class: "danger" }, "Sign it out");
+        removeButton.addEventListener("click", () => {
+          for (const button of card.querySelectorAll("button")) {
+            (button as HTMLButtonElement).disabled = true;
+          }
+
+          status.textContent = "Removing…";
+          resolve(device.id);
+        });
+        return el(
+          "div",
+          { class: "device-entry device-limit-row" },
+          el("div", { class: "device-row" }, el("span", { class: "device-limit-name" }, device.deviceName), removeButton),
+          el("div", { class: "meta" }, `last used ${new Date(device.lastSeenAt).toLocaleString()}`)
+        );
+      });
+
+    const backButton = el("button", { class: "ghost" }, "Back to log in");
+    backButton.addEventListener("click", () => {
+      api.logout();
+      window.location.reload();
+    });
+
+    const card = el(
+      "div",
+      { class: "auth-wrap device-limit-card" },
+      el("h1", {}, "Device limit reached"),
+      el("div", { class: "sub" }, `${message} Removed devices are signed out and stop receiving messages.`),
+      ...rows,
+      status,
+      backButton
+    );
+
+    app.replaceChildren(card);
+  });
+}
+
 async function bootstrapSession(): Promise<void> {
   const user = api.currentUser;
 
@@ -3176,7 +3299,7 @@ async function bootstrapSession(): Promise<void> {
   signal = new SignalService(store, api);
 
   const installationId = getInstallationId();
-  const registered = await api.registerDevice(defaultDeviceName(), installationId);
+  const registered = await registerDeviceWithLimitPrompt(installationId);
   myDevice = registered.device;
 
   await signal.rememberLocalDeviceId(myDevice.id);

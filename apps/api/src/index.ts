@@ -27,7 +27,7 @@ import {
   validateOneTimePreKeysInput,
   validateSignalBundleInput,
 } from "./models/prekeys.ts";
-import { BlobQuotaError, BlobRepository, MAX_BLOB_BYTES } from "./models/blobs.ts";
+import { BlobQuotaError, BlobRepository, MAX_BLOB_BYTES, PER_USER_BLOB_QUOTA_BYTES } from "./models/blobs.ts";
 import { fetchLiveRooms, loadCallsConfig, mintCallToken, roomForDm, roomForGroup, type LiveRoom } from "./calls.ts";
 import { PushService, PushValidationError, validatePushSubscription } from "./push.ts";
 import { MuteRepository, MuteValidationError, parseMuteUntil, validateConversationKey } from "./models/mutes.ts";
@@ -338,29 +338,26 @@ function requireOwnedDevice(session: AuthenticatedSession, deviceId: string) {
   return device;
 }
 
-// Revokes a user's idle devices and enforces the per-user active-device cap
-// (oldest-seen first), purging each retired device's bundle, prekey pool,
-// and undelivered mail. Never touches the device being kept.
-function pruneStaleDevices(userId: string, keepDeviceId: string): void {
-  const active = devices.listActiveByUserId(userId);
+// Purges a retired device's bundle, prekey pool, push subscription, and
+// undelivered mail — nothing may keep encrypting to it.
+function purgeDevice(deviceId: string): void {
+  prekeys.deleteAllForDevice(deviceId);
+  mailbox.deleteAllForDevice(deviceId);
+  push.delete(deviceId);
+}
+
+// Revokes a user's long-idle devices (abandoned installs, cleared browser
+// profiles). The active-device CAP is no longer enforced here: hitting it
+// rejects the new registration with the device list, so the user chooses
+// what to sign out instead of the oldest device silently dying.
+function revokeIdleDevices(userId: string, keepDeviceId: string): void {
   const idleCutoff = Date.now() - DEVICE_IDLE_REVOKE_MS;
-  const toRevoke = active.filter((device) => device.id !== keepDeviceId && device.lastSeenAt.getTime() < idleCutoff);
-  const remaining = active.filter((device) => !toRevoke.includes(device));
 
-  if (remaining.length > MAX_ACTIVE_DEVICES_PER_USER) {
-    toRevoke.push(
-      ...remaining
-        .filter((device) => device.id !== keepDeviceId)
-        .sort((a, b) => a.lastSeenAt.getTime() - b.lastSeenAt.getTime())
-        .slice(0, remaining.length - MAX_ACTIVE_DEVICES_PER_USER)
-    );
-  }
-
-  for (const device of toRevoke) {
-    devices.revokeByIdAndUserId(device.id, userId);
-    prekeys.deleteAllForDevice(device.id);
-    mailbox.deleteAllForDevice(device.id);
-    push.delete(device.id);
+  for (const device of devices.listActiveByUserId(userId)) {
+    if (device.id !== keepDeviceId && device.lastSeenAt.getTime() < idleCutoff) {
+      devices.revokeByIdAndUserId(device.id, userId);
+      purgeDevice(device.id);
+    }
   }
 }
 
@@ -657,7 +654,26 @@ route("POST", "/devices", async ({ req, res }) => {
     deviceName: typeof body.deviceName === "string" && body.deviceName.trim() ? body.deviceName : "Unnamed device",
   });
 
-  pruneStaleDevices(session.userId, device.id);
+  revokeIdleDevices(session.userId, device.id);
+
+  // A brand-new device that pushes the account over the cap does not evict
+  // anything: it is rolled back (nothing has encrypted to it yet) and the
+  // client gets the roster to ask the user which device to sign out.
+  if (created) {
+    const active = devices.listActiveByUserId(session.userId);
+
+    if (active.length > MAX_ACTIVE_DEVICES_PER_USER) {
+      devices.revokeByIdAndUserId(device.id, session.userId);
+      purgeDevice(device.id);
+      sendJson(res, 409, {
+        code: "DEVICE_LIMIT_REACHED",
+        message: `This account already has ${MAX_ACTIVE_DEVICES_PER_USER} devices. Remove one to sign in here.`,
+        devices: active.filter((candidate) => candidate.id !== device.id).map(serializeDevice),
+      });
+      return;
+    }
+  }
+
   sendJson(res, created ? 201 : 200, { device: serializeDevice(device) });
 });
 
@@ -674,6 +690,23 @@ route("GET", "/devices/mine", ({ req, res }) => {
       hasBundle: prekeys.hasBundle(device.id),
       oneTimePreKeyCount: prekeys.countOneTimePreKeys(device.id),
     })),
+  });
+});
+
+// How much of the attachment quota this account is using. Counts only the
+// caller's own uploads (what the quota is charged against), never anything
+// about other users.
+route("GET", "/me/storage", ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  sendJson(res, 200, {
+    usedBytes: blobs.usedBytesForUser(session.userId),
+    quotaBytes: PER_USER_BLOB_QUOTA_BYTES,
+    maxFileBytes: MAX_BLOB_BYTES,
   });
 });
 

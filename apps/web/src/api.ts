@@ -54,12 +54,16 @@ export type InboundWireMessage = {
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  // The full error payload, for responses that carry more than code+message
+  // (e.g. DEVICE_LIMIT_REACHED includes the device roster to choose from).
+  readonly details: Record<string, unknown>;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, details: Record<string, unknown> = {}) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -112,7 +116,8 @@ export class ApiClient {
       throw new ApiError(
         response.status,
         typeof payload.code === "string" ? payload.code : "UNKNOWN",
-        typeof payload.message === "string" ? payload.message : `Request failed with status ${response.status}`
+        typeof payload.message === "string" ? payload.message : `Request failed with status ${response.status}`,
+        payload
       );
     }
 
@@ -165,6 +170,10 @@ export class ApiClient {
 
   registerDevice(deviceName: string, installationId: string): Promise<{ device: ApiDevice }> {
     return this.request("POST", "/devices", { deviceName, installationId });
+  }
+
+  getStorageUsage(): Promise<{ usedBytes: number; quotaBytes: number; maxFileBytes: number }> {
+    return this.request("GET", "/me/storage");
   }
 
   listMyDevices(): Promise<{ devices: ApiDevice[] }> {

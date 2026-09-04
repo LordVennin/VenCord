@@ -1577,21 +1577,24 @@ function syncShareSlot(): void {
 // Device picker slot — stable unless toggled
 // ---------------------------------------------------------------------------
 
-async function rebuildDevicesSlot(): Promise<void> {
-  if (!devicesSlot || !active) {
-    return;
-  }
-
-  if (!showDevices) {
-    devicesSlot.replaceChildren();
-    return;
-  }
-
-  const room = active.room;
+// Shared audio settings UI — one implementation behind both the in-call 🎧
+// panel and the settings window. Choices persist for future calls; when a
+// call is live they also apply to it immediately.
+export async function buildAudioSettings(): Promise<HTMLElement> {
+  const room = active?.room ?? null;
   const row = el("div", "call-devices");
 
   const addSelect = async (kind: MediaDeviceKind, label: string, storageKey: string) => {
-    const allDevices = await Room.getLocalDevices(kind, true);
+    let allDevices: MediaDeviceInfo[];
+
+    try {
+      allDevices = await Room.getLocalDevices(kind, true);
+    } catch {
+      // No permission (denied prompt, opened settings before ever joining a
+      // call): skip the device pickers, keep quality + mic processing.
+      return;
+    }
+
     // The capture sink is plumbing, not a speaker: sending call audio there
     // would put the call back into the share (echo).
     const devices = allDevices.filter((device) => !/venpoint.share.capture/i.test(device.label));
@@ -1601,7 +1604,7 @@ async function rebuildDevicesSlot(): Promise<void> {
     }
 
     const select = document.createElement("select");
-    const activeId = room.getActiveDevice(kind) ?? savedDevice(storageKey);
+    const activeId = room?.getActiveDevice(kind) ?? savedDevice(storageKey);
 
     for (const device of devices) {
       const option = document.createElement("option");
@@ -1613,7 +1616,7 @@ async function rebuildDevicesSlot(): Promise<void> {
 
     select.addEventListener("change", () => {
       rememberDevice(storageKey, select.value);
-      void room.switchActiveDevice(kind, select.value).catch((error) => {
+      void room?.switchActiveDevice(kind, select.value).catch((error) => {
         console.warn(`Switching ${kind} failed:`, error);
       });
     });
@@ -1676,7 +1679,9 @@ async function rebuildDevicesSlot(): Promise<void> {
         gateSlider.disabled = !box.checked;
       }
 
-      void applyMicProcessing(room);
+      if (active) {
+        void applyMicProcessing(active.room);
+      }
     });
     procRow.append(el("label", "call-micproc-toggle", box, el("span", "meta", label)));
   };
@@ -1687,8 +1692,20 @@ async function rebuildDevicesSlot(): Promise<void> {
   addToggle("Noise gate", "gate");
   procRow.append(el("label", "call-micproc-toggle", el("span", "meta", "Gate threshold"), gateSlider));
   row.append(procRow);
+  return row;
+}
 
-  devicesSlot.replaceChildren(row);
+async function rebuildDevicesSlot(): Promise<void> {
+  if (!devicesSlot || !active) {
+    return;
+  }
+
+  if (!showDevices) {
+    devicesSlot.replaceChildren();
+    return;
+  }
+
+  devicesSlot.replaceChildren(await buildAudioSettings());
 }
 
 // ---------------------------------------------------------------------------

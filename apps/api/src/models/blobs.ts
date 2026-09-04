@@ -8,8 +8,8 @@ import type { DatabaseSync } from "node:sqlite";
 // unreadable without being one of the message's recipients.
 // Sized for the VPS (60 GB NVMe, ~15 users): even everyone at quota is
 // ~8 GB, and the 14-day TTL keeps steady-state well below that. Per-file
-// stays moderate because uploads buffer in RAM on a 2 GB box.
-export const MAX_BLOB_BYTES = 50 * 1024 * 1024;
+// stays small on purpose (and because uploads buffer in RAM on a 2 GB box).
+export const MAX_BLOB_BYTES = 10 * 1024 * 1024;
 export const BLOB_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 export const PER_USER_BLOB_QUOTA_BYTES = 550 * 1024 * 1024;
 
