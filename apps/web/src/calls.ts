@@ -1819,6 +1819,29 @@ function refreshBar(): void {
 
       lastError = "";
       shareAudioError = "";
+
+      // Closing the picker is a cancel, not a failure. Browsers say
+      // NotAllowedError; the desktop shell's picker ✕ surfaces as
+      // AbortError ("Invalid capture constraints") — verified empirically.
+      // Both must end the attempt quietly: no video-only retry (which
+      // reopened the picker at the user) and no error banner.
+      const isShareCancel = (error: unknown): boolean => {
+        const name = error instanceof Error ? error.name : "";
+        return name === "NotAllowedError" || name === "AbortError";
+      };
+
+      // Share errors are transient context, not state: show, then let go.
+      const showShareError = (message: string) => {
+        lastError = message;
+        refreshBar();
+        window.setTimeout(() => {
+          if (lastError === message) {
+            lastError = "";
+            refreshBar();
+          }
+        }, 12000);
+      };
+
       void (async () => {
         // Windows desktop: the native process-loopback path first (works on
         // machines whose output device refuses loopback opens). The share is
@@ -1853,8 +1876,8 @@ function refreshBar(): void {
         await startShare(true).then(afterShareChange);
       })()
         .catch((error) => {
-          // Cancelling the OS picker is a normal path, not an error state.
-          if (error instanceof DOMException && error.name === "NotAllowedError") {
+          if (isShareCancel(error)) {
+            shareAudioError = "";
             refreshBar();
             return;
           }
@@ -1873,11 +1896,16 @@ function refreshBar(): void {
           void startShare(false)
             .then(afterShareChange)
             .catch((secondError) => {
-              lastError = `Screen share failed: ${
-                secondError instanceof Error ? secondError.message : String(secondError)
-              }`;
+              if (isShareCancel(secondError)) {
+                shareAudioError = "";
+                refreshBar();
+                return;
+              }
+
               console.error("Screen share failed:", secondError);
-              refreshBar();
+              showShareError(
+                `Screen share failed: ${secondError instanceof Error ? secondError.message : String(secondError)}`
+              );
             });
         });
     });
