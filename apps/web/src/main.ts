@@ -2633,13 +2633,16 @@ async function renderMain(): Promise<void> {
     const history = await loadHistory(activePeer.username);
 
     const renderEntry = (entry: HistoryEntry): HTMLElement => {
+      // Author and time as separate spans: classic renders them inline as
+      // before; the rail shell styles the author as a name-tag flag.
       const bubble = el(
         "div",
         { class: `msg${entry.direction === "out" ? " mine" : ""}${entry.failed ? " failed" : ""}` },
         el(
           "div",
-          { class: "meta" },
-          `${entry.direction === "out" ? "you" : entry.sender ?? activePeer!.username} · ${new Date(entry.at).toLocaleTimeString()}`
+          { class: "meta msg-head" },
+          el("span", { class: "msg-author" }, entry.direction === "out" ? "you" : entry.sender ?? activePeer!.username),
+          el("span", { class: "msg-time" }, new Date(entry.at).toLocaleTimeString())
         )
       );
 
@@ -2836,12 +2839,17 @@ async function renderMain(): Promise<void> {
       }
 
       // Every bubble carries its author's avatar — inbound on the left,
-      // own messages on the right — in DMs and groups alike.
+      // own messages on the right — in DMs and groups alike. The rail shell
+      // adds a presence ring (classic ignores the classes).
       const me = api.currentUser;
+      const ringed = (avatar: HTMLElement, online: boolean): HTMLElement => {
+        avatar.classList.add("msg-ava", online ? "ring-on" : "ring-off");
+        return avatar;
+      };
 
       if (entry.direction === "out" && me) {
         withDaySeparators.push(
-          el("div", { class: "msg-row mine-row" }, renderEntry(entry), avatarEl(me.username, me.displayName, 30))
+          el("div", { class: "msg-row mine-row" }, renderEntry(entry), ringed(avatarEl(me.username, me.displayName, 30), true))
         );
       } else if (entry.direction === "in") {
         // Legacy group entries predating sender tracking have no name to
@@ -2849,7 +2857,7 @@ async function renderMain(): Promise<void> {
         const sender = entry.sender ?? (activeGroup ? "" : activePeer!.username);
         withDaySeparators.push(
           sender
-            ? el("div", { class: "msg-row" }, avatarEl(sender, sender, 30), renderEntry(entry))
+            ? el("div", { class: "msg-row" }, ringed(avatarEl(sender, sender, 30), onlineUsers.has(sender)), renderEntry(entry))
             : renderEntry(entry)
         );
       } else {
@@ -3036,7 +3044,14 @@ async function renderMain(): Promise<void> {
             activeGroup ? `${activeGroup.members.length} members` : `@${activePeer.username}`,
             // Dropped on narrow screens, where the header has no room to spare.
             el("span", { class: "e2e-note" }, " · end-to-end encrypted")
-          )
+          ),
+          // Their status line, band-only (classic hides it via CSS).
+          ...(!activeGroup
+            ? (() => {
+                const status = friendState.friends.find((friend) => friend.username === activePeer!.username)?.statusText;
+                return status ? [el("span", { class: "peer-status" }, `“${status}”`)] : [];
+              })()
+            : [])
         )
       ),
       el("span", { class: "chat-actions" }, callButton, muteButton, verifyButton)

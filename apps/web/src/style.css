@@ -342,6 +342,140 @@ body[data-shell="rail"][data-rail="closed"] .sidebar {
   width: auto;
 }
 
+/* Author/time spans reproduce the old "name · time" line in classic. */
+.msg-head {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.msg-time::before {
+  content: "· ";
+}
+
+/* The peer's status line only appears in the band. */
+.peer-status {
+  display: none;
+}
+
+/* ---- Chat window, rail shell: band header, flags, log-style messages ---- */
+body[data-shell="rail"] .chat header {
+  background: linear-gradient(100deg, var(--band-a), var(--band-b));
+  clip-path: polygon(0 0, 100% 0, 97.5% 100%, 2.5% 100%);
+  border-bottom: none;
+  padding: 12px 5%;
+}
+
+body[data-shell="rail"] .chat-title .avatar {
+  box-shadow: 0 0 0 2.5px var(--ok);
+}
+
+body[data-shell="rail"] .peer-status {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+body[data-shell="rail"] .chat-actions button {
+  background: var(--panel);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 6px 14px;
+}
+
+body[data-shell="rail"] .chat-actions button:hover {
+  background: var(--accent);
+}
+
+/* Messages become a left-aligned log with name flags, like the mockup:
+   no bubbles, own messages flow the same direction as everyone else's. */
+body[data-shell="rail"] .messages {
+  gap: 14px;
+  padding: 18px 5%;
+}
+
+body[data-shell="rail"] .msg-row {
+  align-items: flex-start;
+  max-width: 92%;
+  gap: 10px;
+}
+
+body[data-shell="rail"] .msg-row.mine-row {
+  flex-direction: row-reverse;
+  justify-content: flex-end;
+  align-self: flex-start;
+}
+
+body[data-shell="rail"] .msg {
+  background: transparent;
+  padding: 0;
+  max-width: 100%;
+  align-self: flex-start;
+}
+
+body[data-shell="rail"] .msg.mine {
+  background: transparent;
+  align-self: flex-start;
+}
+
+body[data-shell="rail"] .msg.mine .meta {
+  color: var(--text-muted);
+}
+
+body[data-shell="rail"] .msg.mine .msg-link {
+  color: var(--info);
+}
+
+body[data-shell="rail"] .msg-row .avatar {
+  position: relative;
+  z-index: 1;
+}
+
+body[data-shell="rail"] .msg-ava.ring-on {
+  box-shadow: 0 0 0 2px var(--ok);
+}
+
+body[data-shell="rail"] .msg-ava.ring-off {
+  box-shadow: 0 0 0 2px var(--edge);
+}
+
+body[data-shell="rail"] .msg-head {
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 3px;
+}
+
+body[data-shell="rail"] .msg-author {
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  border-radius: 0 9px 9px 0;
+  padding: 2px 10px 2px 18px;
+  margin-left: -16px;
+  font-weight: 700;
+  font-size: 12px;
+  color: var(--text);
+}
+
+body[data-shell="rail"] .msg-time::before {
+  content: "";
+}
+
+body[data-shell="rail"] .composer {
+  padding: 12px 5% 16px;
+  align-items: center;
+}
+
+body[data-shell="rail"] .composer input:not([type="file"]) {
+  border-radius: 999px;
+  padding: 10px 18px;
+  background: var(--panel);
+}
+
+body[data-shell="rail"] .composer button {
+  border-radius: 999px;
+}
+
 /* Phones keep the classic swap layout regardless of the shell setting. */
 @media (max-width: 720px) {
   .topbar,
