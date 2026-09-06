@@ -96,6 +96,24 @@ function applyAppearance(): void {
   document.body.dataset.rail = current.railOpen ? "open" : "closed";
 }
 
+// Built-in games. Each opens in its own named window (clicking again
+// refocuses instead of duplicating) so the messenger keeps working
+// underneath; the game pages are served from /games/ on the same origin.
+const GAMES = [
+  {
+    id: "mtg",
+    name: "MTG Draft Companion",
+    note: "cube & jumpstart drafts with friends",
+    path: "/games/mtg/",
+  },
+] as const;
+
+let showGames = false;
+
+function openGameWindow(game: (typeof GAMES)[number]): void {
+  window.open(game.path, `venpoint-game-${game.id}`);
+}
+
 // Conversations hidden from the Home dashboard (per device) — so nothing
 // private pops up mid-screen-share. The rail/list still show everything.
 const HOME_HIDDEN_KEY = "venpoint.home.hidden";
@@ -3484,8 +3502,35 @@ async function renderMain(): Promise<void> {
   // stays bottom-left, and identity/status/presence live in Home's band —
   // so nothing was left for a bar to hold.
   if (look.shell === "rail") {
-    // Expanded list gets the same Home entry the collapsed strip has.
+    // Expanded list gets the same Home entry the collapsed strip has, plus
+    // the Games tab menu (expands inline, like the rest of the shell).
     if (look.railOpen && !sidebar.querySelector(".sidebar-home")) {
+      if (showGames) {
+        sidebar.prepend(
+          el(
+            "div",
+            { class: "games-menu" },
+            ...GAMES.map((game) => {
+              const item = el(
+                "button",
+                { class: "ghost game-item" },
+                game.name,
+                el("small", {}, `${game.note} · opens in its own window`)
+              );
+              item.addEventListener("click", () => openGameWindow(game));
+              return item;
+            })
+          )
+        );
+      }
+
+      const gamesRow = el("button", { class: "ghost sidebar-home sidebar-games" }, `🎮 Games ${showGames ? "▾" : "▸"}`);
+      gamesRow.addEventListener("click", () => {
+        showGames = !showGames;
+        void renderMain();
+      });
+      sidebar.prepend(gamesRow);
+
       const homeRow = el("button", { class: "ghost sidebar-home" }, "⌂ Home");
       homeRow.addEventListener("click", () => {
         activePeer = null;
@@ -3500,6 +3545,15 @@ async function renderMain(): Promise<void> {
       const homeButton = el("button", { class: "rail-home", title: "Home" }, "⌂");
       homeButton.addEventListener("click", () => {
         activePeer = null;
+        void renderMain();
+      });
+
+      // The strip's 🎮 expands the list with the games menu open — the menu
+      // needs room the 60px strip doesn't have.
+      const gamesStripButton = el("button", { class: "rail-home", title: "Games" }, "🎮");
+      gamesStripButton.addEventListener("click", () => {
+        showGames = true;
+        rememberAppearance({ railOpen: true });
         void renderMain();
       });
 
@@ -3530,7 +3584,7 @@ async function renderMain(): Promise<void> {
         void renderMain();
       });
 
-      railStrip = el("div", { class: "rail-strip" }, homeButton, ...rows, railSettings);
+      railStrip = el("div", { class: "rail-strip" }, homeButton, gamesStripButton, ...rows, railSettings);
     }
 
     // The mockup's edge tab: lives on the rail/list boundary in BOTH states,

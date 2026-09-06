@@ -10,6 +10,14 @@ __DOMAIN__ {
 		reverse_proxy 127.0.0.1:7880
 	}
 
+	# Built-in games are static sites cloned from their own repos (the game
+	# repo stays the source of truth; update.sh pulls it). Served directly
+	# by Caddy — the Node process never sees game traffic.
+	handle_path /games/mtg/* {
+		root * /opt/venpoint/games/mtg
+		file_server
+	}
+
 	handle {
 		reverse_proxy 127.0.0.1:3001 {
 			# SSE event stream: forward bytes as they arrive, never buffer.

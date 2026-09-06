@@ -195,6 +195,29 @@ body[data-shell="rail"][data-rail="closed"] .sidebar {
   background: var(--panel-raised);
 }
 
+.sidebar-games {
+  margin-top: 4px;
+}
+
+.games-menu {
+  margin: 4px 8px 0 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.game-item {
+  text-align: left;
+  border: 1px solid var(--edge);
+  font-weight: 600;
+}
+
+.game-item small {
+  display: block;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
 /* ---- Home dashboard (rail shell) ---- */
 .home-wrap {
   flex: 1;
