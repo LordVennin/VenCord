@@ -99,6 +99,26 @@ function applyAppearance(): void {
   document.body.dataset.rail = current.railOpen ? "open" : "closed";
 }
 
+// Conversations hidden from the Home dashboard (per device) — so nothing
+// private pops up mid-screen-share. The rail/list still show everything.
+const HOME_HIDDEN_KEY = "venpoint.home.hidden";
+
+function homeHiddenSet(): Set<string> {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(HOME_HIDDEN_KEY) ?? "[]") as string[]);
+  } catch {
+    return new Set();
+  }
+}
+
+function rememberHomeHidden(next: Set<string>): void {
+  try {
+    localStorage.setItem(HOME_HIDDEN_KEY, JSON.stringify([...next]));
+  } catch {
+    // private mode: hiding just doesn't persist
+  }
+}
+
 applyAppearance();
 
 let store: SignalProtocolStore | null = null;
@@ -2528,12 +2548,82 @@ async function renderMain(): Promise<void> {
   // recent messages, unread, presence, an in-call strip, and a quick-reply
   // that sends without leaving Home. Clicking a card opens the full chat.
   const buildHomeDashboard = (): HTMLElement => {
+    const hidden = homeHiddenSet();
     const withHistory = byRecency(knownContacts)
-      .filter((contact) => Boolean(conversationMeta[contact.username]?.lastActivityAt))
+      .filter((contact) => Boolean(conversationMeta[contact.username]?.lastActivityAt) && !hidden.has(contact.username))
       .slice(0, 12);
 
+    // Your identity, status editor, and friend presence live in the band —
+    // Home is the place you'd look for them.
+    const me = api.currentUser;
+    const statusInline = el("input", {
+      class: "status-inline",
+      placeholder: "Set a status — what are you up to?",
+      maxlength: "100",
+    }) as HTMLInputElement;
+    void store?.getValue<string>("myStatusText").then((cached) => {
+      if (cached && !statusInline.value) {
+        statusInline.value = cached;
+      }
+    });
+    statusInline.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        statusInline.blur();
+      }
+    });
+    statusInline.addEventListener("blur", () => {
+      const next = statusInline.value.trim();
+      void api
+        .setStatus(next)
+        .then(() => store?.setValue("myStatusText", next))
+        .catch(() => {});
+    });
+
+    const onlineCount = friendState.friends.filter((friend) => onlineUsers.has(friend.username)).length;
+    const offlineCount = friendState.friends.length - onlineCount;
+    const band = el(
+      "div",
+      { class: "home-band" },
+      el(
+        "span",
+        { class: "home-band-me" },
+        me ? avatarEl(me.username, me.displayName, 38) : el("span", {}),
+        el("b", {}, me?.displayName ?? "")
+      ),
+      statusInline,
+      el(
+        "span",
+        { class: "presence-summary" },
+        el("span", {}, el("span", { class: "presence-dot on" }), ` ${onlineCount} online`),
+        el("span", {}, el("span", { class: "presence-dot off" }), ` ${offlineCount} offline`)
+      )
+    );
+
+    const hiddenNote =
+      hidden.size > 0
+        ? (() => {
+            const showAll = el("button", { class: "ghost" }, "Show all");
+            showAll.addEventListener("click", () => {
+              rememberHomeHidden(new Set());
+              void renderMain();
+            });
+            return el(
+              "div",
+              { class: "home-hidden-note meta" },
+              `${hidden.size} conversation${hidden.size === 1 ? "" : "s"} hidden from Home. `,
+              showAll
+            );
+          })()
+        : null;
+
     if (withHistory.length === 0) {
-      return el("div", { class: "empty" }, "No conversations yet — search for a friend to start one.");
+      return el(
+        "div",
+        { class: "home-wrap" },
+        band,
+        el("div", { class: "empty" }, hidden.size > 0 ? "Everything is hidden from Home." : "No conversations yet — search for a friend to start one."),
+        ...(hiddenNote ? [hiddenNote] : [])
+      );
     }
 
     const formatCardTime = (iso: string): string => {
@@ -2592,6 +2682,19 @@ async function renderMain(): Promise<void> {
         ? el("div", { class: "home-card-call" }, "📞 Call in progress", el("span", { class: "home-card-join" }, "Join →"))
         : null;
 
+      const hideButton = el(
+        "button",
+        { class: "ghost home-card-hide", title: "Hide from Home (handy while screen sharing)" },
+        "🙈"
+      );
+      hideButton.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const next = homeHiddenSet();
+        next.add(key);
+        rememberHomeHidden(next);
+        void renderMain();
+      });
+
       const card = el(
         "div",
         { class: "home-card" },
@@ -2606,7 +2709,8 @@ async function renderMain(): Promise<void> {
           ),
           el("span", { class: "home-card-who" }, contact.displayName),
           ...(unread > 0 ? [el("span", { class: "unread-badge" }, unread > 99 ? "99+" : String(unread))] : []),
-          el("span", { class: "meta home-card-when" }, lastAt ? formatCardTime(lastAt) : "")
+          el("span", { class: "meta home-card-when" }, lastAt ? formatCardTime(lastAt) : ""),
+          hideButton
         ),
         msgs,
         ...(callStrip ? [callStrip] : []),
@@ -2616,12 +2720,7 @@ async function renderMain(): Promise<void> {
       grid.append(card);
     }
 
-    return el(
-      "div",
-      { class: "home-wrap" },
-      el("div", { class: "home-band" }, "Home ", el("span", { class: "home-band-sub" }, "— every conversation at a glance")),
-      grid
-    );
+    return el("div", { class: "home-wrap" }, band, grid, ...(hiddenNote ? [hiddenNote] : []));
   };
 
   if (!activePeer && appearance().shell === "rail") {
@@ -3387,32 +3486,6 @@ async function renderMain(): Promise<void> {
   if (look.shell === "rail") {
     const audio = callAudioState();
 
-    const statusInline = el("input", {
-      class: "status-inline",
-      placeholder: "Set a status — what are you up to?",
-      maxlength: "100",
-    }) as HTMLInputElement;
-    void store?.getValue<string>("myStatusText").then((cached) => {
-      if (cached && !statusInline.value) {
-        statusInline.value = cached;
-      }
-    });
-    statusInline.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        statusInline.blur();
-      }
-    });
-    statusInline.addEventListener("blur", () => {
-      const next = statusInline.value.trim();
-      void api
-        .setStatus(next)
-        .then(() => store?.setValue("myStatusText", next))
-        .catch(() => {});
-    });
-
-    const onlineCount = friendState.friends.filter((friend) => onlineUsers.has(friend.username)).length;
-    const offlineCount = friendState.friends.length - onlineCount;
-
     const micButton = el(
       "button",
       {
@@ -3441,19 +3514,10 @@ async function renderMain(): Promise<void> {
       void renderMain();
     });
 
-    const topbar = el(
-      "div",
-      { class: "topbar" },
-      el("span", { class: "topbar-me" }, avatarEl(user.username, user.displayName, 30), el("b", {}, user.displayName)),
-      statusInline,
-      el(
-        "span",
-        { class: "presence-summary" },
-        el("span", {}, el("span", { class: "presence-dot on" }), ` ${onlineCount} online`),
-        el("span", {}, el("span", { class: "presence-dot off" }), ` ${offlineCount} offline`)
-      ),
-      el("span", { class: "topbar-icons" }, micButton, deafenTop, gearTop)
-    );
+    // Identity, status editing, and presence live in Home's band now (group
+    // feedback: the top of the screen isn't where you look for them). The
+    // top bar keeps only the always-relevant controls.
+    const topbar = el("div", { class: "topbar" }, el("span", { class: "topbar-icons" }, micButton, deafenTop, gearTop));
 
     // Expanded list gets the same Home entry the collapsed strip has.
     if (look.railOpen && !sidebar.querySelector(".sidebar-home")) {
