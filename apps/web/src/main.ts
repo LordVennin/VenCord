@@ -2524,7 +2524,109 @@ async function renderMain(): Promise<void> {
 
   const chat = el("div", { class: "chat" });
 
-  if (!activePeer) {
+  // The Home dashboard (rail shell only): one card per conversation with
+  // recent messages, unread, presence, an in-call strip, and a quick-reply
+  // that sends without leaving Home. Clicking a card opens the full chat.
+  const buildHomeDashboard = (): HTMLElement => {
+    const withHistory = byRecency(knownContacts)
+      .filter((contact) => Boolean(conversationMeta[contact.username]?.lastActivityAt))
+      .slice(0, 12);
+
+    if (withHistory.length === 0) {
+      return el("div", { class: "empty" }, "No conversations yet — search for a friend to start one.");
+    }
+
+    const formatCardTime = (iso: string): string => {
+      const then = new Date(iso);
+      return then.toDateString() === new Date().toDateString()
+        ? then.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+        : then.toLocaleDateString([], { month: "short", day: "numeric" });
+    };
+
+    const grid = el("div", { class: "home-grid" });
+
+    for (const contact of withHistory) {
+      const key = contact.username;
+      const unread = conversationMeta[key]?.unread ?? 0;
+      const isGroup = isGroupKey(key);
+      const lastAt = conversationMeta[key]?.lastActivityAt;
+
+      const msgs = el("div", { class: "home-card-msgs" }, el("div", { class: "meta" }, "…"));
+      void loadHistory(key)
+        .then((history) => {
+          const recent = history.slice(-3);
+
+          if (recent.length === 0) {
+            msgs.replaceChildren(el("div", { class: "meta" }, "No messages yet."));
+            return;
+          }
+
+          msgs.replaceChildren(
+            ...recent.map((entry) =>
+              el(
+                "div",
+                { class: "home-card-msg" },
+                el("b", {}, entry.direction === "out" ? "you" : (entry.sender ?? key)),
+                el("span", {}, entry.attachment ? `📎 ${entry.attachment.name}` : entry.text)
+              )
+            )
+          );
+        })
+        .catch(() => msgs.replaceChildren(el("div", { class: "meta" }, "History unavailable.")));
+
+      const reply = el("input", {
+        class: "home-card-reply",
+        placeholder: `Reply to ${contact.displayName}…`,
+      }) as HTMLInputElement;
+      reply.addEventListener("click", (event) => event.stopPropagation());
+      reply.addEventListener("keydown", (event) => {
+        event.stopPropagation();
+
+        if (event.key === "Enter" && reply.value.trim()) {
+          enqueueSend({ peer: contact, kind: "text", text: reply.value.trim() });
+          reply.value = "";
+        }
+      });
+
+      const callStrip = activeCalls[key]
+        ? el("div", { class: "home-card-call" }, "📞 Call in progress", el("span", { class: "home-card-join" }, "Join →"))
+        : null;
+
+      const card = el(
+        "div",
+        { class: "home-card" },
+        el(
+          "div",
+          { class: "home-card-head" },
+          el(
+            "span",
+            { class: "avatar-wrap" },
+            avatarEl(key, contact.displayName, 28, isGroup),
+            !isGroup && onlineUsers.has(key) ? el("span", { class: "online-dot", title: "Online" }) : ""
+          ),
+          el("span", { class: "home-card-who" }, contact.displayName),
+          ...(unread > 0 ? [el("span", { class: "unread-badge" }, unread > 99 ? "99+" : String(unread))] : []),
+          el("span", { class: "meta home-card-when" }, lastAt ? formatCardTime(lastAt) : "")
+        ),
+        msgs,
+        ...(callStrip ? [callStrip] : []),
+        reply
+      );
+      card.addEventListener("click", () => openConversation(key));
+      grid.append(card);
+    }
+
+    return el(
+      "div",
+      { class: "home-wrap" },
+      el("div", { class: "home-band" }, "Home ", el("span", { class: "home-band-sub" }, "— every conversation at a glance")),
+      grid
+    );
+  };
+
+  if (!activePeer && appearance().shell === "rail") {
+    chat.append(buildHomeDashboard());
+  } else if (!activePeer) {
     chat.append(el("div", { class: "empty" }, "Search for a user to start an encrypted conversation."));
   } else {
     const activeGroup = isGroupKey(activePeer.username) ? groupForKey(activePeer.username) : null;
@@ -3296,14 +3398,6 @@ async function renderMain(): Promise<void> {
     const onlineCount = friendState.friends.filter((friend) => onlineUsers.has(friend.username)).length;
     const offlineCount = friendState.friends.length - onlineCount;
 
-    const searchJump = el("button", { class: "ghost topbar-icon", title: "Search / add friends" }, "🔎");
-    searchJump.addEventListener("click", () => {
-      rememberAppearance({ railOpen: true });
-      void renderMain().then(() =>
-        document.querySelector<HTMLInputElement>('input[placeholder="Add friend: exact username"]')?.focus()
-      );
-    });
-
     const micButton = el(
       "button",
       {
@@ -3343,8 +3437,18 @@ async function renderMain(): Promise<void> {
         el("span", {}, el("span", { class: "presence-dot on" }), ` ${onlineCount} online`),
         el("span", {}, el("span", { class: "presence-dot off" }), ` ${offlineCount} offline`)
       ),
-      el("span", { class: "topbar-icons" }, searchJump, micButton, deafenTop, gearTop)
+      el("span", { class: "topbar-icons" }, micButton, deafenTop, gearTop)
     );
+
+    // Expanded list gets the same Home entry the collapsed strip has.
+    if (look.railOpen && !sidebar.querySelector(".sidebar-home")) {
+      const homeRow = el("button", { class: "ghost sidebar-home" }, "⌂ Home");
+      homeRow.addEventListener("click", () => {
+        activePeer = null;
+        void renderMain();
+      });
+      sidebar.prepend(homeRow);
+    }
 
     let railStrip: HTMLElement | null = null;
 

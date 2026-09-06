@@ -15,6 +15,8 @@
   --info-soft: #cfe2ff;
   --accent-soft: #cdd2fb;
   --edge: #1a1b1e;
+  --band-a: #454a8f;
+  --band-b: #33366b;
 }
 
 /* Venpoint wine: the redesign's default palette. Same 15 knobs — a theme
@@ -34,6 +36,8 @@ body[data-theme="wine"] {
   --warn: #e0a13c;
   --accent-soft: #e6d5fb;
   --edge: #47222f;
+  --band-a: #4b2361;
+  --band-b: #35184a;
 }
 
 /* ---- rail shell: top bar + collapsible rail (appearance layout) ---- */
@@ -205,6 +209,137 @@ body[data-shell="rail"] #app {
 
 body[data-shell="rail"][data-rail="closed"] .sidebar {
   display: none;
+}
+
+.sidebar-home {
+  margin: 8px 8px 0;
+  text-align: left;
+  font-weight: 600;
+  border: 1px solid var(--edge);
+  background: var(--panel-raised);
+}
+
+/* ---- Home dashboard (rail shell) ---- */
+.home-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.home-band {
+  flex: none;
+  background: linear-gradient(100deg, var(--band-a), var(--band-b));
+  clip-path: polygon(0 0, 100% 0, 96% 100%, 4% 100%);
+  text-align: center;
+  padding: 12px 0;
+  font-weight: 700;
+  font-size: 15px;
+}
+
+.home-band-sub {
+  font-weight: 400;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.home-grid {
+  flex: 1;
+  overflow-y: auto;
+  padding: 18px 22px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 16px;
+  align-content: start;
+}
+
+.home-card {
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  min-height: 170px;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.home-card:hover {
+  border-color: var(--accent);
+}
+
+.home-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px 7px;
+  border-bottom: 1px solid var(--edge);
+}
+
+.home-card-who {
+  font-weight: 700;
+  font-size: 13.5px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-card-when {
+  font-size: 11px;
+}
+
+.home-card-msgs {
+  flex: 1;
+  padding: 8px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 13px;
+}
+
+.home-card-msg {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+
+.home-card-msg b {
+  color: var(--text-muted);
+  font-weight: 600;
+  flex: none;
+}
+
+.home-card-msg span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-card-call {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 9px 8px;
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--ok) 15%, transparent);
+  border: 1px solid var(--ok);
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+.home-card-join {
+  color: var(--ok);
+  font-weight: 700;
+}
+
+.home-card-reply {
+  margin: 0 9px 9px;
+  border-radius: 999px;
+  padding: 7px 13px;
+  font-size: 12.5px;
+  width: auto;
 }
 
 /* Phones keep the classic swap layout regardless of the shell setting. */
