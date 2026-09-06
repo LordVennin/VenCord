@@ -2735,7 +2735,40 @@ async function renderMain(): Promise<void> {
       grid.append(card);
     }
 
-    return el("div", { class: "home-wrap" }, band, grid, ...(hiddenNote ? [hiddenNote] : []));
+    // Games ride a right-edge tab on Home ONLY (people who don't care never
+    // see them anywhere else) — the mirror of the rail tab on the left.
+    const gamesTab = el(
+      "button",
+      { class: "games-tab", title: showGames ? "Close games" : "Games" },
+      el("span", { class: "games-tab-icon" }, "🎮"),
+      ...(showGames ? ["›", "›"] : ["‹", "‹"]).map((glyph) => el("span", {}, glyph))
+    );
+    gamesTab.addEventListener("click", () => {
+      showGames = !showGames;
+      void renderMain();
+    });
+
+    const gamesPanel = showGames
+      ? el(
+          "div",
+          { class: "games-panel" },
+          el("div", { class: "admin-title" }, "Games"),
+          ...GAMES.map((game) => {
+            const item = el(
+              "button",
+              { class: "ghost game-item" },
+              game.name,
+              el("small", {}, `${game.note} · opens in its own window`)
+            );
+            item.addEventListener("click", () => openGameWindow(game));
+            return item;
+          }),
+          el("div", { class: "meta" }, "Keep Venpoint open while playing.")
+        )
+      : null;
+
+    const body = el("div", { class: "home-body" }, grid, gamesTab, ...(gamesPanel ? [gamesPanel] : []));
+    return el("div", { class: "home-wrap" }, band, body, ...(hiddenNote ? [hiddenNote] : []));
   };
 
   if (!activePeer && appearance().shell === "rail") {
@@ -3502,35 +3535,8 @@ async function renderMain(): Promise<void> {
   // stays bottom-left, and identity/status/presence live in Home's band —
   // so nothing was left for a bar to hold.
   if (look.shell === "rail") {
-    // Expanded list gets the same Home entry the collapsed strip has, plus
-    // the Games tab menu (expands inline, like the rest of the shell).
+    // Expanded list gets the same Home entry the collapsed strip has.
     if (look.railOpen && !sidebar.querySelector(".sidebar-home")) {
-      if (showGames) {
-        sidebar.prepend(
-          el(
-            "div",
-            { class: "games-menu" },
-            ...GAMES.map((game) => {
-              const item = el(
-                "button",
-                { class: "ghost game-item" },
-                game.name,
-                el("small", {}, `${game.note} · opens in its own window`)
-              );
-              item.addEventListener("click", () => openGameWindow(game));
-              return item;
-            })
-          )
-        );
-      }
-
-      const gamesRow = el("button", { class: "ghost sidebar-home sidebar-games" }, `🎮 Games ${showGames ? "▾" : "▸"}`);
-      gamesRow.addEventListener("click", () => {
-        showGames = !showGames;
-        void renderMain();
-      });
-      sidebar.prepend(gamesRow);
-
       const homeRow = el("button", { class: "ghost sidebar-home" }, "⌂ Home");
       homeRow.addEventListener("click", () => {
         activePeer = null;
@@ -3545,15 +3551,6 @@ async function renderMain(): Promise<void> {
       const homeButton = el("button", { class: "rail-home", title: "Home" }, "⌂");
       homeButton.addEventListener("click", () => {
         activePeer = null;
-        void renderMain();
-      });
-
-      // The strip's 🎮 expands the list with the games menu open — the menu
-      // needs room the 60px strip doesn't have.
-      const gamesStripButton = el("button", { class: "rail-home", title: "Games" }, "🎮");
-      gamesStripButton.addEventListener("click", () => {
-        showGames = true;
-        rememberAppearance({ railOpen: true });
         void renderMain();
       });
 
@@ -3584,7 +3581,7 @@ async function renderMain(): Promise<void> {
         void renderMain();
       });
 
-      railStrip = el("div", { class: "rail-strip" }, homeButton, gamesStripButton, ...rows, railSettings);
+      railStrip = el("div", { class: "rail-strip" }, homeButton, ...rows, railSettings);
     }
 
     // The mockup's edge tab: lives on the rail/list boundary in BOTH states,

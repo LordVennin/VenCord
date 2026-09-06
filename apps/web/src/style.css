@@ -195,15 +195,53 @@ body[data-shell="rail"][data-rail="closed"] .sidebar {
   background: var(--panel-raised);
 }
 
-.sidebar-games {
-  margin-top: 4px;
+/* Games: a right-edge tab on Home only, mirroring the rail tab. */
+.home-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
 }
 
-.games-menu {
-  margin: 4px 8px 0 20px;
+.games-tab {
+  align-self: flex-start;
+  margin-top: 14px;
+  margin-left: auto;
+  width: 22px;
+  padding: 8px 2px;
+  border-radius: 9px 0 0 9px;
+  background: var(--panel-raised);
+  border: 1px solid var(--edge);
+  border-right: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.15;
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 2px;
+  cursor: pointer;
+  flex: none;
+}
+
+.games-tab:hover {
+  background: var(--accent);
+  color: white;
+}
+
+.games-tab-icon {
+  font-size: 13px;
+}
+
+.games-panel {
+  width: 250px;
+  flex: none;
+  background: var(--panel);
+  border-left: 1px solid var(--edge);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
 }
 
 .game-item {

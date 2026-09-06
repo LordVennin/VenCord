@@ -88,6 +88,15 @@ function serveStaticFile(req: IncomingMessage, res: ServerResponse, pathname: st
     return false;
   }
 
+  // /games/* is served by the edge (Caddy) from the game repos, never by
+  // this process. If such a request reaches Node the edge config is stale —
+  // fail loudly instead of confusingly serving the app shell.
+  if (pathname.startsWith("/games/")) {
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("Game not routed: the edge (Caddy) /games config is missing. Re-run deploy/update.sh and check 'caddy config updated + reloaded'.");
+    return true;
+  }
+
   const requested = resolvePath(join(webDistDir, pathname === "/" ? "index.html" : decodeURIComponent(pathname)));
 
   // SPA fallback: unknown paths (and anything escaping the dist dir) get

@@ -15,17 +15,22 @@ else
   git clone https://github.com/LordVennin/mtg-plugin-venpoint "$MTG_DIR"
 fi
 
-# Keep the edge config in sync with the repo template (domain preserved
-# from the live file), so Caddy changes ship with normal deploys.
-DOMAIN=$(grep -m1 -oE '^[A-Za-z0-9.-]+\.[a-z]+' /etc/caddy/Caddyfile || true)
+# Keep the edge config in sync with the repo template, so Caddy changes
+# ship with normal deploys. The domain comes from the env file's
+# VAPID_SUBJECT (written by setup.sh) — deterministic, unlike parsing the
+# live Caddyfile — with the Caddyfile itself as fallback.
+DOMAIN=$(grep -m1 '^VAPID_SUBJECT=' /etc/venpoint/venpoint.env 2>/dev/null | sed 's|.*https://||' || true)
+[ -z "$DOMAIN" ] && DOMAIN=$(grep -m1 -oE '^[A-Za-z0-9][A-Za-z0-9.-]*\.[a-z]+' /etc/caddy/Caddyfile || true)
 if [ -n "$DOMAIN" ]; then
-  sed "s/__DOMAIN__/$DOMAIN/g" deploy/Caddyfile > /tmp/Caddyfile.rendered
+  sed "s|__DOMAIN__|$DOMAIN|g" deploy/Caddyfile > /tmp/Caddyfile.rendered
   if ! cmp -s /tmp/Caddyfile.rendered /etc/caddy/Caddyfile; then
     cp /tmp/Caddyfile.rendered /etc/caddy/Caddyfile
     systemctl reload caddy
-    echo "caddy config updated + reloaded"
+    echo "caddy config updated + reloaded (domain: $DOMAIN)"
   fi
   rm -f /tmp/Caddyfile.rendered
+else
+  echo "WARNING: could not determine the domain — /etc/caddy/Caddyfile NOT updated." >&2
 fi
 
 systemctl restart venpoint
