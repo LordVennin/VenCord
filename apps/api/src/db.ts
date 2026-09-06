@@ -241,5 +241,19 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     );
   `);
 
+  // Per-user storage for built-in games (deck lists, preferences). Keyed by
+  // account so quotas stick to people, not anonymous visitors.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS game_data (
+      user_id TEXT NOT NULL,
+      game_id TEXT NOT NULL,
+      data_key TEXT NOT NULL,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, game_id, data_key),
+      FOREIGN KEY (user_id) REFERENCES users (id)
+    );
+  `);
+
   return db;
 }

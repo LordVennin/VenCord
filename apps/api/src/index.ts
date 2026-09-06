@@ -28,6 +28,7 @@ import {
   validateSignalBundleInput,
 } from "./models/prekeys.ts";
 import { BlobQuotaError, BlobRepository, MAX_BLOB_BYTES, PER_USER_BLOB_QUOTA_BYTES } from "./models/blobs.ts";
+import { GAME_ID_PATTERN, GAME_KEY_PATTERN, GameDataQuotaError, GameDataRepository } from "./models/gamedata.ts";
 import { fetchLiveRooms, loadCallsConfig, mintCallToken, roomForDm, roomForGroup, type LiveRoom } from "./calls.ts";
 import { PushService, PushValidationError, validatePushSubscription } from "./push.ts";
 import { MuteRepository, MuteValidationError, parseMuteUntil, validateConversationKey } from "./models/mutes.ts";
@@ -46,6 +47,7 @@ const prekeys = new PrekeyRepository(db);
 const mailbox = new MailboxRepository(db);
 const eventBus = new DeviceEventBus();
 const blobs = new BlobRepository(db, process.env.BLOB_DIR ?? join(dirname(resolveDatabasePath()), "blobs"));
+const gameData = new GameDataRepository(db);
 const push = new PushService(db);
 const mutes = new MuteRepository(db);
 const groups = new GroupRepository(db);
@@ -700,6 +702,94 @@ route("GET", "/devices/mine", ({ req, res }) => {
       oneTimePreKeyCount: prekeys.countOneTimePreKeys(device.id),
     })),
   });
+});
+
+// ---------------------------------------------------------------------------
+// Per-user game storage: built-in games (same origin, so they hold the
+// session token) store deck lists and settings against the ACCOUNT. Quotas
+// per user per game; there is no anonymous write path, which is the whole
+// anti-spam story. Values are opaque strings to the server.
+// ---------------------------------------------------------------------------
+function requireGamePath(gameId: string, key?: string): void {
+  if (!GAME_ID_PATTERN.test(gameId)) {
+    throw new HttpError(400, "BAD_GAME_ID", "Unknown game id.");
+  }
+
+  if (key !== undefined && !GAME_KEY_PATTERN.test(key)) {
+    throw new HttpError(400, "BAD_GAME_KEY", "Keys are 1-64 chars of letters, digits, dot, dash, underscore.");
+  }
+}
+
+route("GET", "/games/:gameId/storage", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  requireGamePath(params.gameId);
+  sendJson(res, 200, { entries: gameData.list(session.userId, params.gameId), username: session.username });
+});
+
+route("GET", "/games/:gameId/storage/:key", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  requireGamePath(params.gameId, params.key);
+  const entry = gameData.get(session.userId, params.gameId, params.key);
+
+  if (!entry) {
+    throw new HttpError(404, "GAME_DATA_NOT_FOUND", "No such entry.");
+  }
+
+  sendJson(res, 200, entry);
+});
+
+route("PUT", "/games/:gameId/storage/:key", async ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  requireGamePath(params.gameId, params.key);
+  takeRateLimit(`gamedata:${session.userId}`, 60, 60 * 1000);
+  const body = asRecord(await readJsonBody(req));
+
+  if (typeof body.value !== "string") {
+    throw new HttpError(400, "BAD_VALUE", "Body must be {\"value\": string}.");
+  }
+
+  try {
+    gameData.set(session.userId, params.gameId, params.key, body.value);
+  } catch (error) {
+    if (error instanceof GameDataQuotaError) {
+      throw new HttpError(413, "GAME_DATA_QUOTA", error.message);
+    }
+
+    throw error;
+  }
+
+  sendJson(res, 200, { saved: params.key });
+});
+
+route("DELETE", "/games/:gameId/storage/:key", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  requireGamePath(params.gameId, params.key);
+
+  if (!gameData.delete(session.userId, params.gameId, params.key)) {
+    throw new HttpError(404, "GAME_DATA_NOT_FOUND", "No such entry.");
+  }
+
+  sendJson(res, 200, { removed: params.key });
 });
 
 // How much of the attachment quota this account is using. Counts only the

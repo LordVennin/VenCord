@@ -360,6 +360,52 @@ test("attachments roundtrip encrypted, verify integrity, and enforce the size ca
   assert.equal(rejected.status, 413);
 });
 
+test("game storage is per-account, quota-capped, and auth-gated", async () => {
+  const nora = await createActor("nora");
+  const oscar = await createActor("oscar");
+
+  // Save + read back a deck under nora's account.
+  await nora.api.request("PUT", "/games/mtg/storage/decks", { value: JSON.stringify({ cube: ["Lightning Bolt"] }) });
+  const back = await nora.api.request("GET", "/games/mtg/storage/decks");
+  assert.ok((back.value as string).includes("Lightning Bolt"));
+
+  // Storage is per account: oscar sees nothing under the same key.
+  let missing: unknown;
+  try {
+    await oscar.api.request("GET", "/games/mtg/storage/decks");
+  } catch (error) {
+    missing = error;
+  }
+  assert.equal((missing as { status: number }).status, 404);
+
+  // The listing names the caller (games use this to label decks).
+  const listing = await nora.api.request("GET", "/games/mtg/storage");
+  assert.equal(listing.username, "nora");
+  assert.equal((listing.entries as unknown[]).length, 1);
+
+  // An oversize entry is refused with the quota code.
+  let oversize: unknown;
+  try {
+    await nora.api.request("PUT", "/games/mtg/storage/huge", { value: "x".repeat(64 * 1024 + 1) });
+  } catch (error) {
+    oversize = error;
+  }
+  assert.equal((oversize as { status: number; code: string }).status, 413);
+
+  // No anonymous writes: an unauthenticated PUT is rejected.
+  const anonymous = await fetch(`${API_BASE}/games/mtg/storage/decks`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ value: "spam" }),
+  });
+  assert.equal(anonymous.status, 401);
+
+  // Delete round-trips.
+  await nora.api.request("DELETE", "/games/mtg/storage/decks");
+  const afterDelete = await nora.api.request("GET", "/games/mtg/storage");
+  assert.equal((afterDelete.entries as unknown[]).length, 0);
+});
+
 test("safety numbers match on both sides after a session is established", async () => {
   const ivy = await createActor("ivy");
   const jack = await createActor("jack");

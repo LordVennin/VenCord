@@ -527,14 +527,22 @@ function createWindow() {
   });
 
   // Stay on the app origin; anything else (linkified URLs, OAuth pages one
-  // day) belongs in the real browser.
+  // day) belongs in the real browser. Same-origin popups (game windows)
+  // inherit the shell's chrome choices — without the override they'd get
+  // Electron's default menu bar.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (!url.startsWith(APP_ORIGIN)) {
       void shell.openExternal(url);
       return { action: "deny" };
     }
 
-    return { action: "allow" };
+    return {
+      action: "allow",
+      overrideBrowserWindowOptions: {
+        autoHideMenuBar: true,
+        backgroundColor: "#1e1f22",
+      },
+    };
   });
   mainWindow.webContents.on("will-navigate", (event, url) => {
     if (!url.startsWith(APP_ORIGIN)) {
