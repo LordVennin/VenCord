@@ -11,15 +11,12 @@ import { decodePayload, encodePayload, type MessagePayload } from "./payload.ts"
 import {
   activeCallKey,
   buildAudioSettings,
-  callAudioState,
   initCalls,
   isAloneInCall,
   joinCall,
   leaveCall,
   renderCallBar,
   renderCallPill,
-  toggleCallDeafen,
-  toggleCallMute,
 } from "./calls.ts";
 import { SignalService } from "./signal/service.ts";
 import { IndexedDbBackend, SignalProtocolStore } from "./signal/store.ts";
@@ -3483,42 +3480,10 @@ async function renderMain(): Promise<void> {
   // --- rail shell: top bar + collapsible rail around the same panes -------
   const look = appearance();
 
+  // No top bar (group feedback): mute/deafen live in the call bar, settings
+  // stays bottom-left, and identity/status/presence live in Home's band —
+  // so nothing was left for a bar to hold.
   if (look.shell === "rail") {
-    const audio = callAudioState();
-
-    const micButton = el(
-      "button",
-      {
-        class: `ghost topbar-icon${audio.inCall && !audio.micOn ? " warn-state" : ""}`,
-        title: audio.inCall ? (audio.micOn ? "Mute" : "Unmute") : "Join a call to use the mic",
-      },
-      audio.inCall && !audio.micOn ? "🎙️̸" : "🎙️"
-    ) as HTMLButtonElement;
-    micButton.disabled = !audio.inCall;
-    micButton.addEventListener("click", () => void toggleCallMute());
-
-    const deafenTop = el(
-      "button",
-      {
-        class: `ghost topbar-icon${audio.deafened ? " warn-state" : ""}`,
-        title: audio.inCall ? (audio.deafened ? "Undeafen" : "Deafen") : "Join a call to use deafen",
-      },
-      "🎧"
-    ) as HTMLButtonElement;
-    deafenTop.disabled = !audio.inCall;
-    deafenTop.addEventListener("click", () => toggleCallDeafen());
-
-    const gearTop = el("button", { class: "ghost topbar-icon", title: "Settings" }, "⚙️");
-    gearTop.addEventListener("click", () => {
-      showSettings = !showSettings;
-      void renderMain();
-    });
-
-    // Identity, status editing, and presence live in Home's band now (group
-    // feedback: the top of the screen isn't where you look for them). The
-    // top bar keeps only the always-relevant controls.
-    const topbar = el("div", { class: "topbar" }, el("span", { class: "topbar-icons" }, micButton, deafenTop, gearTop));
-
     // Expanded list gets the same Home entry the collapsed strip has.
     if (look.railOpen && !sidebar.querySelector(".sidebar-home")) {
       const homeRow = el("button", { class: "ghost sidebar-home" }, "⌂ Home");
@@ -3558,7 +3523,14 @@ async function renderMain(): Promise<void> {
           return wrap;
         });
 
-      railStrip = el("div", { class: "rail-strip" }, homeButton, ...rows);
+      // Settings keeps its bottom-left home even with the list collapsed.
+      const railSettings = el("button", { class: "rail-settings", title: "Settings" }, "⚙");
+      railSettings.addEventListener("click", () => {
+        showSettings = !showSettings;
+        void renderMain();
+      });
+
+      railStrip = el("div", { class: "rail-strip" }, homeButton, ...rows, railSettings);
     }
 
     // The mockup's edge tab: lives on the rail/list boundary in BOTH states,
@@ -3574,7 +3546,7 @@ async function renderMain(): Promise<void> {
     });
 
     const content = el("div", { class: "shell-content" }, ...(railStrip ? [railStrip] : []), sidebar, railTab, chat);
-    app.replaceChildren(topbar, content, ...(callPill ? [callPill] : []), ...(showSettings ? [settingsOverlay] : []));
+    app.replaceChildren(content, ...(callPill ? [callPill] : []), ...(showSettings ? [settingsOverlay] : []));
   } else {
     app.replaceChildren(sidebar, chat, ...(callPill ? [callPill] : []), ...(showSettings ? [settingsOverlay] : []));
   }

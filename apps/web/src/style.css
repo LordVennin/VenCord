@@ -40,35 +40,11 @@ body[data-theme="wine"] {
   --band-b: #35184a;
 }
 
-/* ---- rail shell: top bar + collapsible rail (appearance layout) ---- */
-body[data-shell="rail"] #app {
-  flex-direction: column;
-}
-
+/* ---- rail shell: collapsible rail (appearance layout) ---- */
 .shell-content {
   flex: 1;
   display: flex;
   min-height: 0;
-}
-
-.topbar {
-  height: 46px;
-  flex: none;
-  background: var(--panel);
-  border-bottom: 1px solid var(--edge);
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 14px;
-  padding: 0 14px;
-}
-
-.topbar-me {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  font-size: 14.5px;
-  white-space: nowrap;
 }
 
 .status-inline {
@@ -102,25 +78,6 @@ body[data-shell="rail"] #app {
   background: var(--text-muted);
 }
 
-.topbar-icons {
-  display: flex;
-  gap: 2px;
-}
-
-.topbar-icon {
-  font-size: 16px;
-  padding: 6px 9px;
-}
-
-.topbar-icon:disabled {
-  opacity: 0.35;
-  cursor: default;
-}
-
-.topbar-icon.warn-state {
-  color: var(--danger);
-}
-
 .rail-strip {
   width: 60px;
   flex: none;
@@ -147,6 +104,24 @@ body[data-shell="rail"] #app {
 
 .rail-home:hover {
   background: var(--accent);
+}
+
+/* Settings anchored bottom-left even when the list is collapsed. */
+.rail-settings {
+  margin-top: auto;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--panel-raised);
+  color: var(--text-muted);
+  border: 1px solid var(--edge);
+  font-size: 16px;
+  padding: 0;
+}
+
+.rail-settings:hover {
+  background: var(--accent);
+  color: white;
 }
 
 .rail-ava {
@@ -524,14 +499,9 @@ body[data-shell="rail"] .composer button {
 
 /* Phones keep the classic swap layout regardless of the shell setting. */
 @media (max-width: 720px) {
-  .topbar,
   .rail-strip,
   .rail-tab {
     display: none !important;
-  }
-
-  body[data-shell="rail"] #app {
-    flex-direction: row;
   }
 
   body[data-shell="rail"][data-rail="closed"] .sidebar {
