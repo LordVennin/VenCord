@@ -2509,13 +2509,6 @@ async function renderMain(): Promise<void> {
     void renderMain();
   });
 
-  // Only rendered useful in the rail shell (CSS hides it otherwise):
-  // collapses the full list down to the avatar strip.
-  const railCollapseButton = el("button", { class: "ghost rail-collapse", title: "Collapse to rail" }, "‹‹");
-  railCollapseButton.addEventListener("click", () => {
-    rememberAppearance({ railOpen: false });
-    void renderMain();
-  });
 
   const sidebar = el(
     "div",
@@ -2526,7 +2519,7 @@ async function renderMain(): Promise<void> {
     ...(isAdminUser && showAdminPanel ? [adminPanel] : []),
     contactList,
     el("div", { class: "statusline", id: "statusline" }),
-    el("div", { class: "sidebar-footer" }, settingsFooterButton, railCollapseButton)
+    el("div", { class: "sidebar-footer" }, settingsFooterButton)
   );
 
   const chat = el("div", { class: "chat" });
@@ -3382,15 +3375,22 @@ async function renderMain(): Promise<void> {
           return wrap;
         });
 
-      const expand = el("button", { class: "rail-expand", title: "Expand list" }, "››");
-      expand.addEventListener("click", () => {
-        rememberAppearance({ railOpen: true });
-        void renderMain();
-      });
-      railStrip = el("div", { class: "rail-strip" }, homeButton, ...rows, expand);
+      railStrip = el("div", { class: "rail-strip" }, homeButton, ...rows);
     }
 
-    const content = el("div", { class: "shell-content" }, ...(railStrip ? [railStrip] : []), sidebar, chat);
+    // The mockup's edge tab: lives on the rail/list boundary in BOTH states,
+    // so expanding and collapsing are the same motion in the same place.
+    const railTab = el(
+      "button",
+      { class: "rail-tab", title: look.railOpen ? "Collapse to rail" : "Expand list" },
+      ...(look.railOpen ? ["‹", "‹", "‹"] : ["›", "›", "›"]).map((glyph) => el("span", {}, glyph))
+    );
+    railTab.addEventListener("click", () => {
+      rememberAppearance({ railOpen: !look.railOpen });
+      void renderMain();
+    });
+
+    const content = el("div", { class: "shell-content" }, ...(railStrip ? [railStrip] : []), sidebar, railTab, chat);
     app.replaceChildren(topbar, content, ...(callPill ? [callPill] : []), ...(showSettings ? [settingsOverlay] : []));
   } else {
     app.replaceChildren(sidebar, chat, ...(callPill ? [callPill] : []), ...(showSettings ? [settingsOverlay] : []));

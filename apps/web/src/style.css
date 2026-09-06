@@ -176,24 +176,31 @@ body[data-shell="rail"] #app {
   box-shadow: 0 0 0 2px var(--panel);
 }
 
-.rail-expand {
-  margin-top: auto;
+/* The edge tab: a slim chevron tab riding the rail/list boundary. Same
+   element in both states — the one place to grab, like the mockup. */
+.rail-tab {
+  align-self: flex-start;
+  margin-top: 14px;
+  margin-left: -1px;
+  width: 18px;
+  padding: 9px 2px;
+  border-radius: 0 9px 9px 0;
   background: var(--panel-raised);
+  border: 1px solid var(--edge);
+  border-left: none;
   color: var(--text-muted);
-  border-radius: 8px;
-  padding: 4px 10px;
-  font-size: 14px;
+  font-size: 12px;
+  line-height: 1.15;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  cursor: pointer;
+  flex: none;
 }
 
-/* Collapse control only exists in the rail shell; the collapsed strip hides
-   the full sidebar. */
-.rail-collapse {
-  display: none;
-}
-
-body[data-shell="rail"] .rail-collapse {
-  display: inline-block;
-  margin-left: auto;
+.rail-tab:hover {
+  background: var(--accent);
+  color: white;
 }
 
 body[data-shell="rail"][data-rail="closed"] .sidebar {
@@ -203,7 +210,8 @@ body[data-shell="rail"][data-rail="closed"] .sidebar {
 /* Phones keep the classic swap layout regardless of the shell setting. */
 @media (max-width: 720px) {
   .topbar,
-  .rail-strip {
+  .rail-strip,
+  .rail-tab {
     display: none !important;
   }
 
