@@ -273,14 +273,18 @@ export function toggleCallDeafen(): void {
 
 // Soft two-note cue when someone starts streaming (or is found streaming on
 // join); silent failure under autoplay policies.
-function playStreamChime(): void {
+// One tiny synth for every cue. Each cue keeps a window counter so tests
+// can assert it fired without listening to actual audio; deafen silences
+// them all. Distinct contours: stream = bright rising fifth, join = softer
+// rising third, leave = the join mirrored downward.
+function playChime(counter: string, notes: Array<[frequency: number, at: number, duration: number]>): void {
   if (deafened) {
     return;
   }
 
   try {
-    (window as unknown as { __venpointStreamChimes?: number }).__venpointStreamChimes =
-      ((window as unknown as { __venpointStreamChimes?: number }).__venpointStreamChimes ?? 0) + 1;
+    const counters = window as unknown as Record<string, number | undefined>;
+    counters[counter] = (counters[counter] ?? 0) + 1;
     const ctx = new AudioContext();
     const beep = (frequency: number, at: number, duration: number) => {
       const osc = ctx.createOscillator();
@@ -294,12 +298,36 @@ function playStreamChime(): void {
       osc.start(ctx.currentTime + at);
       osc.stop(ctx.currentTime + at + duration + 0.05);
     };
-    beep(523, 0, 0.12);
-    beep(784, 0.14, 0.2);
+
+    for (const [frequency, at, duration] of notes) {
+      beep(frequency, at, duration);
+    }
+
     window.setTimeout(() => void ctx.close(), 900);
   } catch {
     // no audio is fine
   }
+}
+
+function playStreamChime(): void {
+  playChime("__venpointStreamChimes", [
+    [523, 0, 0.12],
+    [784, 0.14, 0.2],
+  ]);
+}
+
+function playJoinChime(): void {
+  playChime("__venpointJoinChimes", [
+    [440, 0, 0.09],
+    [659, 0.1, 0.14],
+  ]);
+}
+
+function playLeaveChime(): void {
+  playChime("__venpointLeaveChimes", [
+    [659, 0, 0.09],
+    [440, 0.1, 0.14],
+  ]);
 }
 
 function setShareSubscriptions(identity: string, subscribed: boolean): void {
@@ -1122,8 +1150,16 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
 
       refreshBar();
     })
-    .on(RoomEvent.ParticipantConnected, refreshBar)
-    .on(RoomEvent.ParticipantDisconnected, refreshBar)
+    .on(RoomEvent.ParticipantConnected, () => {
+      // Fires only for people arriving AFTER us — joining a call in
+      // progress never plays a chime per already-present member.
+      playJoinChime();
+      refreshBar();
+    })
+    .on(RoomEvent.ParticipantDisconnected, () => {
+      playLeaveChime();
+      refreshBar();
+    })
     .on(RoomEvent.ActiveSpeakersChanged, refreshBar)
     .on(RoomEvent.TrackMuted, refreshBar)
     .on(RoomEvent.TrackUnmuted, refreshBar)
