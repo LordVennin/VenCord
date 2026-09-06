@@ -17,6 +17,209 @@
   --edge: #1a1b1e;
 }
 
+/* Venpoint wine: the redesign's default palette. Same 15 knobs — a theme
+   is nothing but this block, which is what will make user-editable
+   palettes cheap later. */
+body[data-theme="wine"] {
+  --bg: #241019;
+  --panel: #2f1620;
+  --panel-raised: #3a1c29;
+  --text: #f4ebef;
+  --text-muted: #b89dab;
+  --accent: #b07bf0;
+  --accent-hover: #9a63d8;
+  --danger: #e04c4c;
+  --ok: #35c66f;
+  --ok-strong: #23a355;
+  --warn: #e0a13c;
+  --accent-soft: #e6d5fb;
+  --edge: #47222f;
+}
+
+/* ---- rail shell: top bar + collapsible rail (appearance layout) ---- */
+body[data-shell="rail"] #app {
+  flex-direction: column;
+}
+
+.shell-content {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.topbar {
+  height: 54px;
+  flex: none;
+  background: var(--panel);
+  border-bottom: 1px solid var(--edge);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 14px;
+}
+
+.topbar-me {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 14.5px;
+  white-space: nowrap;
+}
+
+.status-inline {
+  max-width: 300px;
+  border-radius: 999px;
+  padding: 7px 14px;
+  font-size: 13px;
+}
+
+.presence-summary {
+  margin-left: auto;
+  display: flex;
+  gap: 14px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.presence-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.presence-dot.on {
+  background: var(--ok);
+}
+
+.presence-dot.off {
+  background: var(--text-muted);
+}
+
+.topbar-icons {
+  display: flex;
+  gap: 2px;
+}
+
+.topbar-icon {
+  font-size: 16px;
+  padding: 6px 9px;
+}
+
+.topbar-icon:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.topbar-icon.warn-state {
+  color: var(--danger);
+}
+
+.rail-strip {
+  width: 60px;
+  flex: none;
+  background: var(--panel);
+  border-right: 1px solid var(--edge);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+  overflow-y: auto;
+}
+
+.rail-home {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--panel-raised);
+  color: var(--text);
+  font-size: 17px;
+  padding: 0;
+  border: 1px solid var(--edge);
+}
+
+.rail-home:hover {
+  background: var(--accent);
+}
+
+.rail-ava {
+  position: relative;
+  cursor: pointer;
+  border-radius: 50%;
+}
+
+.rail-ava.online {
+  box-shadow: 0 0 0 2.5px var(--ok);
+}
+
+.rail-ava.active {
+  box-shadow: 0 0 0 2.5px var(--accent);
+}
+
+.rail-ava.online.active {
+  box-shadow: 0 0 0 2.5px var(--accent), 0 0 0 5px var(--ok);
+}
+
+.rail-unread {
+  position: absolute;
+  top: -4px;
+  right: -6px;
+  background: var(--danger);
+  color: white;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  border-radius: 8px;
+  padding: 2px 5px;
+  box-shadow: 0 0 0 2px var(--panel);
+}
+
+.rail-expand {
+  margin-top: auto;
+  background: var(--panel-raised);
+  color: var(--text-muted);
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-size: 14px;
+}
+
+/* Collapse control only exists in the rail shell; the collapsed strip hides
+   the full sidebar. */
+.rail-collapse {
+  display: none;
+}
+
+body[data-shell="rail"] .rail-collapse {
+  display: inline-block;
+  margin-left: auto;
+}
+
+body[data-shell="rail"][data-rail="closed"] .sidebar {
+  display: none;
+}
+
+/* Phones keep the classic swap layout regardless of the shell setting. */
+@media (max-width: 720px) {
+  .topbar,
+  .rail-strip {
+    display: none !important;
+  }
+
+  body[data-shell="rail"] #app {
+    flex-direction: row;
+  }
+
+  body[data-shell="rail"][data-rail="closed"] .sidebar {
+    display: flex;
+  }
+
+  .shell-content {
+    width: 100%;
+  }
+}
+
 * {
   box-sizing: border-box;
 }

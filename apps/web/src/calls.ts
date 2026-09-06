@@ -220,6 +220,57 @@ function applyDeafen(): void {
   }
 }
 
+// Exposed call-audio controls, shared by the in-call bar and the shell's
+// top-bar icons. No-ops outside a call; both refresh the bar AND signal a
+// major change so the top bar re-renders with the new state.
+export function callAudioState(): { inCall: boolean; micOn: boolean; deafened: boolean } {
+  return {
+    inCall: Boolean(active),
+    micOn: active?.room.localParticipant.isMicrophoneEnabled ?? false,
+    deafened,
+  };
+}
+
+export async function toggleCallMute(): Promise<void> {
+  const room = active?.room;
+
+  if (!room) {
+    return;
+  }
+
+  try {
+    await room.localParticipant.setMicrophoneEnabled(!room.localParticipant.isMicrophoneEnabled);
+  } finally {
+    refreshBar();
+    hooks?.onMajorChange();
+  }
+}
+
+export function toggleCallDeafen(): void {
+  const room = active?.room;
+
+  if (!room) {
+    return;
+  }
+
+  deafened = !deafened;
+  applyDeafen();
+
+  const after = () => {
+    refreshBar();
+    hooks?.onMajorChange();
+  };
+
+  if (deafened) {
+    micWasOnBeforeDeafen = room.localParticipant.isMicrophoneEnabled;
+    void room.localParticipant.setMicrophoneEnabled(false).then(after, after);
+  } else if (micWasOnBeforeDeafen) {
+    void room.localParticipant.setMicrophoneEnabled(true).then(after, after);
+  } else {
+    after();
+  }
+}
+
 // Soft two-note cue when someone starts streaming (or is found streaming on
 // join); silent failure under autoplay policies.
 function playStreamChime(): void {
@@ -1752,7 +1803,7 @@ function refreshBar(): void {
   const muteButton = el("button", "ghost", micOn ? "Mute" : "Unmute");
   muteButton.addEventListener("click", () => {
     (muteButton as HTMLButtonElement).disabled = true;
-    void room.localParticipant.setMicrophoneEnabled(!micOn).then(refreshBar, refreshBar);
+    void toggleCallMute();
   });
   controls.push(muteButton);
 
@@ -1760,17 +1811,7 @@ function refreshBar(): void {
   deafenButton.setAttribute("title", deafened ? "Hear the call again" : "Silence everyone (also mutes your mic)");
   deafenButton.addEventListener("click", () => {
     (deafenButton as HTMLButtonElement).disabled = true;
-    deafened = !deafened;
-    applyDeafen();
-
-    if (deafened) {
-      micWasOnBeforeDeafen = room.localParticipant.isMicrophoneEnabled;
-      void room.localParticipant.setMicrophoneEnabled(false).then(refreshBar, refreshBar);
-    } else if (micWasOnBeforeDeafen) {
-      void room.localParticipant.setMicrophoneEnabled(true).then(refreshBar, refreshBar);
-    } else {
-      refreshBar();
-    }
+    toggleCallDeafen();
   });
   controls.push(deafenButton);
 

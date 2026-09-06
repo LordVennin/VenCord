@@ -8,7 +8,19 @@ import {
   type AttachmentPointer,
 } from "./attachments.ts";
 import { decodePayload, encodePayload, type MessagePayload } from "./payload.ts";
-import { activeCallKey, buildAudioSettings, initCalls, isAloneInCall, joinCall, leaveCall, renderCallBar, renderCallPill } from "./calls.ts";
+import {
+  activeCallKey,
+  buildAudioSettings,
+  callAudioState,
+  initCalls,
+  isAloneInCall,
+  joinCall,
+  leaveCall,
+  renderCallBar,
+  renderCallPill,
+  toggleCallDeafen,
+  toggleCallMute,
+} from "./calls.ts";
 import { SignalService } from "./signal/service.ts";
 import { IndexedDbBackend, SignalProtocolStore } from "./signal/store.ts";
 
@@ -48,6 +60,46 @@ const MAX_DEVICES = 5;
 
 const api = new ApiClient();
 const app = document.getElementById("app") as HTMLDivElement;
+
+// ---------------------------------------------------------------------------
+// Appearance: theme (colors) and shell (layout) are separate, per-device
+// choices. Classic keeps today's look untouched; the "rail" shell is the
+// redesign's top bar + collapsible rail. CSS keys off body data attributes.
+// ---------------------------------------------------------------------------
+const APPEARANCE_KEY = "venpoint.appearance";
+type Appearance = { theme: "classic" | "wine"; shell: "classic" | "rail"; railOpen: boolean };
+
+function appearance(): Appearance {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(APPEARANCE_KEY) ?? "") as Partial<Appearance>;
+    return {
+      theme: parsed.theme === "wine" ? "wine" : "classic",
+      shell: parsed.shell === "rail" ? "rail" : "classic",
+      railOpen: parsed.railOpen !== false,
+    };
+  } catch {
+    return { theme: "classic", shell: "classic", railOpen: true };
+  }
+}
+
+function rememberAppearance(next: Partial<Appearance>): void {
+  try {
+    localStorage.setItem(APPEARANCE_KEY, JSON.stringify({ ...appearance(), ...next }));
+  } catch {
+    // private mode: appearance just doesn't persist
+  }
+
+  applyAppearance();
+}
+
+function applyAppearance(): void {
+  const current = appearance();
+  document.body.dataset.theme = current.theme;
+  document.body.dataset.shell = current.shell;
+  document.body.dataset.rail = current.railOpen ? "open" : "closed";
+}
+
+applyAppearance();
 
 let store: SignalProtocolStore | null = null;
 let signal: SignalService | null = null;
@@ -2071,6 +2123,52 @@ async function renderMain(): Promise<void> {
         storageLine.textContent = "Could not load storage usage.";
       });
 
+    // --- Appearance ---------------------------------------------------------
+    const appearanceNow = appearance();
+    const themeSelect = document.createElement("select");
+
+    for (const [value, label] of [
+      ["classic", "Classic (dark)"],
+      ["wine", "Venpoint wine"],
+    ] as const) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      option.selected = appearanceNow.theme === value;
+      themeSelect.append(option);
+    }
+
+    themeSelect.addEventListener("change", () => {
+      rememberAppearance({ theme: themeSelect.value as Appearance["theme"] });
+      void renderMain();
+    });
+
+    const shellSelect = document.createElement("select");
+
+    for (const [value, label] of [
+      ["classic", "Classic list"],
+      ["rail", "Top bar + rail (new)"],
+    ] as const) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      option.selected = appearanceNow.shell === value;
+      shellSelect.append(option);
+    }
+
+    shellSelect.addEventListener("change", () => {
+      rememberAppearance({ shell: shellSelect.value as Appearance["shell"] });
+      void renderMain();
+    });
+
+    const appearanceRow = el(
+      "div",
+      { class: "appearance-row" },
+      el("label", { class: "call-device" }, el("span", { class: "meta" }, "Theme"), themeSelect),
+      el("label", { class: "call-device" }, el("span", { class: "meta" }, "Layout"), shellSelect),
+      el("div", { class: "meta" }, "Per-device. Layout applies on screens wider than a phone.")
+    );
+
     // --- Audio & calls ------------------------------------------------------
     const audioSection = el("div", { class: "settings-audio" }, el("div", { class: "meta" }, "Loading audio devices…"));
 
@@ -2313,6 +2411,8 @@ async function renderMain(): Promise<void> {
     });
 
     settingsPanel.append(
+      el("div", { class: "admin-title" }, "Appearance"),
+      appearanceRow,
       el("div", { class: "admin-title" }, "Profile"),
       el("div", { class: "profile-row" }, avatarPreview, uploadButton, removeAvatarButton, avatarInput),
       statusInput,
@@ -2409,6 +2509,14 @@ async function renderMain(): Promise<void> {
     void renderMain();
   });
 
+  // Only rendered useful in the rail shell (CSS hides it otherwise):
+  // collapses the full list down to the avatar strip.
+  const railCollapseButton = el("button", { class: "ghost rail-collapse", title: "Collapse to rail" }, "‹‹");
+  railCollapseButton.addEventListener("click", () => {
+    rememberAppearance({ railOpen: false });
+    void renderMain();
+  });
+
   const sidebar = el(
     "div",
     { class: "sidebar" },
@@ -2418,7 +2526,7 @@ async function renderMain(): Promise<void> {
     ...(isAdminUser && showAdminPanel ? [adminPanel] : []),
     contactList,
     el("div", { class: "statusline", id: "statusline" }),
-    el("div", { class: "sidebar-footer" }, settingsFooterButton)
+    el("div", { class: "sidebar-footer" }, settingsFooterButton, railCollapseButton)
   );
 
   const chat = el("div", { class: "chat" });
@@ -3163,7 +3271,130 @@ async function renderMain(): Promise<void> {
   }
 
   const callPill = renderCallPill(activePeer?.username ?? null);
-  app.replaceChildren(sidebar, chat, ...(callPill ? [callPill] : []), ...(showSettings ? [settingsOverlay] : []));
+  // --- rail shell: top bar + collapsible rail around the same panes -------
+  const look = appearance();
+
+  if (look.shell === "rail") {
+    const audio = callAudioState();
+
+    const statusInline = el("input", {
+      class: "status-inline",
+      placeholder: "Set a status — what are you up to?",
+      maxlength: "100",
+    }) as HTMLInputElement;
+    void store?.getValue<string>("myStatusText").then((cached) => {
+      if (cached && !statusInline.value) {
+        statusInline.value = cached;
+      }
+    });
+    statusInline.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        statusInline.blur();
+      }
+    });
+    statusInline.addEventListener("blur", () => {
+      const next = statusInline.value.trim();
+      void api
+        .setStatus(next)
+        .then(() => store?.setValue("myStatusText", next))
+        .catch(() => {});
+    });
+
+    const onlineCount = friendState.friends.filter((friend) => onlineUsers.has(friend.username)).length;
+    const offlineCount = friendState.friends.length - onlineCount;
+
+    const searchJump = el("button", { class: "ghost topbar-icon", title: "Search / add friends" }, "🔎");
+    searchJump.addEventListener("click", () => {
+      rememberAppearance({ railOpen: true });
+      void renderMain().then(() =>
+        document.querySelector<HTMLInputElement>('input[placeholder="Add friend: exact username"]')?.focus()
+      );
+    });
+
+    const micButton = el(
+      "button",
+      {
+        class: `ghost topbar-icon${audio.inCall && !audio.micOn ? " warn-state" : ""}`,
+        title: audio.inCall ? (audio.micOn ? "Mute" : "Unmute") : "Join a call to use the mic",
+      },
+      audio.inCall && !audio.micOn ? "🎙️̸" : "🎙️"
+    ) as HTMLButtonElement;
+    micButton.disabled = !audio.inCall;
+    micButton.addEventListener("click", () => void toggleCallMute());
+
+    const deafenTop = el(
+      "button",
+      {
+        class: `ghost topbar-icon${audio.deafened ? " warn-state" : ""}`,
+        title: audio.inCall ? (audio.deafened ? "Undeafen" : "Deafen") : "Join a call to use deafen",
+      },
+      "🎧"
+    ) as HTMLButtonElement;
+    deafenTop.disabled = !audio.inCall;
+    deafenTop.addEventListener("click", () => toggleCallDeafen());
+
+    const gearTop = el("button", { class: "ghost topbar-icon", title: "Settings" }, "⚙️");
+    gearTop.addEventListener("click", () => {
+      showSettings = !showSettings;
+      void renderMain();
+    });
+
+    const topbar = el(
+      "div",
+      { class: "topbar" },
+      el("span", { class: "topbar-me" }, avatarEl(user.username, user.displayName, 30), el("b", {}, user.displayName)),
+      statusInline,
+      el(
+        "span",
+        { class: "presence-summary" },
+        el("span", {}, el("span", { class: "presence-dot on" }), ` ${onlineCount} online`),
+        el("span", {}, el("span", { class: "presence-dot off" }), ` ${offlineCount} offline`)
+      ),
+      el("span", { class: "topbar-icons" }, searchJump, micButton, deafenTop, gearTop)
+    );
+
+    let railStrip: HTMLElement | null = null;
+
+    if (!look.railOpen) {
+      const homeButton = el("button", { class: "rail-home", title: "Home" }, "⌂");
+      homeButton.addEventListener("click", () => {
+        activePeer = null;
+        void renderMain();
+      });
+
+      const rows = byRecency(knownContacts)
+        .slice(0, 16)
+        .map((contact) => {
+          const unread = conversationMeta[contact.username]?.unread ?? 0;
+          const isGroup = isGroupKey(contact.username);
+          const wrap = el(
+            "span",
+            {
+              class: `rail-ava${!isGroup && onlineUsers.has(contact.username) ? " online" : ""}${
+                activePeer?.username === contact.username ? " active" : ""
+              }`,
+              title: contact.displayName,
+            },
+            avatarEl(contact.username, contact.displayName, 36, isGroup),
+            ...(unread > 0 ? [el("span", { class: "rail-unread" }, unread > 9 ? "9+" : String(unread))] : [])
+          );
+          wrap.addEventListener("click", () => openConversation(contact.username));
+          return wrap;
+        });
+
+      const expand = el("button", { class: "rail-expand", title: "Expand list" }, "››");
+      expand.addEventListener("click", () => {
+        rememberAppearance({ railOpen: true });
+        void renderMain();
+      });
+      railStrip = el("div", { class: "rail-strip" }, homeButton, ...rows, expand);
+    }
+
+    const content = el("div", { class: "shell-content" }, ...(railStrip ? [railStrip] : []), sidebar, chat);
+    app.replaceChildren(topbar, content, ...(callPill ? [callPill] : []), ...(showSettings ? [settingsOverlay] : []));
+  } else {
+    app.replaceChildren(sidebar, chat, ...(callPill ? [callPill] : []), ...(showSettings ? [settingsOverlay] : []));
+  }
   // Which pane the phone shows. Wide screens ignore these classes entirely.
   const showingChat = Boolean(activePeer) && mobileShowChat;
   app.classList.toggle("show-chat", showingChat);
