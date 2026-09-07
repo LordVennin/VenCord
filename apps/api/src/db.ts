@@ -253,6 +253,17 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
       PRIMARY KEY (user_id, game_id, data_key),
       FOREIGN KEY (user_id) REFERENCES users (id)
     );
+
+    CREATE TABLE IF NOT EXISTS emotes (
+      user_id TEXT NOT NULL,
+      emote_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      bytes BLOB NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, emote_id),
+      FOREIGN KEY (user_id) REFERENCES users (id)
+    );
   `);
 
   return db;

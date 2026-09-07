@@ -29,6 +29,13 @@ import {
 } from "./models/prekeys.ts";
 import { BlobQuotaError, BlobRepository, MAX_BLOB_BYTES, PER_USER_BLOB_QUOTA_BYTES } from "./models/blobs.ts";
 import { GAME_ID_PATTERN, GAME_KEY_PATTERN, GameDataQuotaError, GameDataRepository } from "./models/gamedata.ts";
+import {
+  EMOTE_MIME_TYPES,
+  EmoteQuotaError,
+  EmoteRepository,
+  MAX_EMOTE_BYTES,
+  MAX_EMOTE_NAME_LENGTH,
+} from "./models/emotes.ts";
 import { fetchLiveRooms, loadCallsConfig, mintCallToken, roomForDm, roomForGroup, type LiveRoom } from "./calls.ts";
 import { PushService, PushValidationError, validatePushSubscription } from "./push.ts";
 import { MuteRepository, MuteValidationError, parseMuteUntil, validateConversationKey } from "./models/mutes.ts";
@@ -48,6 +55,7 @@ const mailbox = new MailboxRepository(db);
 const eventBus = new DeviceEventBus();
 const blobs = new BlobRepository(db, process.env.BLOB_DIR ?? join(dirname(resolveDatabasePath()), "blobs"));
 const gameData = new GameDataRepository(db);
+const emotes = new EmoteRepository(db);
 const push = new PushService(db);
 const mutes = new MuteRepository(db);
 const groups = new GroupRepository(db);
@@ -790,6 +798,116 @@ route("DELETE", "/games/:gameId/storage/:key", ({ req, res, params }) => {
   }
 
   sendJson(res, 200, { removed: params.key });
+});
+
+// ---------------------------------------------------------------------------
+// Personal emote/sticker library: persistent (never TTL'd like attachments)
+// and strictly per-account — only the owner can list, read, or change their
+// emotes. Stored as received, like avatars; sending an emote into a chat
+// still goes through the normal end-to-end encrypted attachment path.
+// ---------------------------------------------------------------------------
+function requireEmoteName(raw: unknown): string {
+  const name = typeof raw === "string" ? raw.trim() : "";
+
+  if (name.length === 0 || name.length > MAX_EMOTE_NAME_LENGTH || /[\u0000-\u001F\u007F]/.test(name)) {
+    throw new HttpError(400, "BAD_EMOTE_NAME", `Emote names are 1-${MAX_EMOTE_NAME_LENGTH} printable characters.`);
+  }
+
+  return name;
+}
+
+route("GET", "/me/emotes", ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  sendJson(res, 200, { emotes: emotes.list(session.userId) });
+});
+
+route("GET", "/me/emotes/:emoteId", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const emote = emotes.read(session.userId, params.emoteId);
+
+  if (!emote) {
+    throw new HttpError(404, "EMOTE_NOT_FOUND", "No such emote.");
+  }
+
+  res.writeHead(200, {
+    "Content-Type": emote.mimeType,
+    "Content-Length": emote.bytes.length,
+    "Cache-Control": "private, max-age=86400",
+  });
+  res.end(emote.bytes);
+});
+
+route("POST", "/me/emotes", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  takeRateLimit(`emotes:${session.userId}`, 30, 60 * 1000);
+  const name = requireEmoteName(new URL(req.url ?? "/", "http://localhost").searchParams.get("name"));
+  const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+
+  if (!EMOTE_MIME_TYPES.has(mimeType)) {
+    throw new HttpError(400, "UNSUPPORTED_EMOTE_TYPE", "Emotes must be PNG, JPEG, GIF, or WebP.");
+  }
+
+  const bytes = await readRawBody(req, MAX_EMOTE_BYTES);
+
+  if (bytes.length === 0) {
+    throw new HttpError(400, "EMPTY_EMOTE", "Emote body is empty.");
+  }
+
+  try {
+    sendJson(res, 201, emotes.create(session.userId, name, mimeType, bytes));
+  } catch (error) {
+    if (error instanceof EmoteQuotaError) {
+      throw new HttpError(413, "EMOTE_QUOTA", error.message);
+    }
+
+    throw error;
+  }
+});
+
+route("PATCH", "/me/emotes/:emoteId", async ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const body = asRecord(await readJsonBody(req));
+  const name = requireEmoteName(body.name);
+
+  if (!emotes.rename(session.userId, params.emoteId, name)) {
+    throw new HttpError(404, "EMOTE_NOT_FOUND", "No such emote.");
+  }
+
+  sendJson(res, 200, { renamed: params.emoteId, name });
+});
+
+route("DELETE", "/me/emotes/:emoteId", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  if (!emotes.delete(session.userId, params.emoteId)) {
+    throw new HttpError(404, "EMOTE_NOT_FOUND", "No such emote.");
+  }
+
+  sendJson(res, 200, { removed: params.emoteId });
 });
 
 // How much of the attachment quota this account is using. Counts only the

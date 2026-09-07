@@ -406,6 +406,70 @@ test("game storage is per-account, quota-capped, and auth-gated", async () => {
   assert.equal((afterDelete.entries as unknown[]).length, 0);
 });
 
+test("emote library: per-account CRUD with quotas and byte-exact reads", async () => {
+  const ursa = await createActor("ursa");
+  const vern = await createActor("vern");
+
+  // Upload a tiny image (the server checks the declared mime; bytes are opaque).
+  const pixels = new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4]);
+  const created = await fetch(`${API_BASE}/me/emotes?name=blob`, {
+    method: "POST",
+    headers: { "Content-Type": "image/png", Authorization: `Bearer ${ursa.token}` },
+    body: pixels,
+  });
+  assert.equal(created.status, 201);
+  const emote = (await created.json()) as { emoteId: string; name: string };
+  assert.equal(emote.name, "blob");
+
+  // Listed and read back byte-exact by the owner.
+  const listing = await ursa.api.request("GET", "/me/emotes");
+  assert.equal((listing.emotes as unknown[]).length, 1);
+  const back = await fetch(`${API_BASE}/me/emotes/${emote.emoteId}`, {
+    headers: { Authorization: `Bearer ${ursa.token}` },
+  });
+  assert.equal(back.status, 200);
+  assert.equal(back.headers.get("content-type"), "image/png");
+  assert.deepEqual(new Uint8Array(await back.arrayBuffer()), pixels);
+
+  // Strictly per-account: another user gets 404 on the same id.
+  const foreign = await fetch(`${API_BASE}/me/emotes/${emote.emoteId}`, {
+    headers: { Authorization: `Bearer ${vern.token}` },
+  });
+  assert.equal(foreign.status, 404);
+
+  // Rename round-trips.
+  await ursa.api.request("PATCH", `/me/emotes/${emote.emoteId}`, { name: "blobby" });
+  const renamed = await ursa.api.request("GET", "/me/emotes");
+  assert.equal((renamed.emotes as Array<{ name: string }>)[0].name, "blobby");
+
+  // Non-image mime and oversize bodies are refused.
+  const badMime = await fetch(`${API_BASE}/me/emotes?name=nope`, {
+    method: "POST",
+    headers: { "Content-Type": "text/html", Authorization: `Bearer ${ursa.token}` },
+    body: pixels,
+  });
+  assert.equal(badMime.status, 400);
+  const oversize = await fetch(`${API_BASE}/me/emotes?name=big`, {
+    method: "POST",
+    headers: { "Content-Type": "image/gif", Authorization: `Bearer ${ursa.token}` },
+    body: new Uint8Array(512 * 1024 + 1),
+  });
+  assert.equal(oversize.status, 413);
+
+  // No anonymous writes.
+  const anonymous = await fetch(`${API_BASE}/me/emotes?name=spam`, {
+    method: "POST",
+    headers: { "Content-Type": "image/png" },
+    body: pixels,
+  });
+  assert.equal(anonymous.status, 401);
+
+  // Delete round-trips.
+  await ursa.api.request("DELETE", `/me/emotes/${emote.emoteId}`);
+  const after = await ursa.api.request("GET", "/me/emotes");
+  assert.equal((after.emotes as unknown[]).length, 0);
+});
+
 test("safety numbers match on both sides after a session is established", async () => {
   const ivy = await createActor("ivy");
   const jack = await createActor("jack");

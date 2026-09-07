@@ -468,8 +468,8 @@ body[data-shell="rail"] .chat-actions button:hover {
   background: var(--accent);
 }
 
-/* Messages become a left-aligned log with name flags, like the mockup:
-   no bubbles, own messages flow the same direction as everyone else's. */
+/* Messages keep the mockup's name flags and avatars, but sit in soft
+   bubbles again — long lines were hard to track on a flat surface. */
 body[data-shell="rail"] .messages {
   gap: 14px;
   padding: 18px 5%;
@@ -482,13 +482,16 @@ body[data-shell="rail"] .msg-row {
 }
 
 body[data-shell="rail"] .msg {
-  background: transparent;
-  padding: 0;
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  padding: 7px 14px 9px;
   max-width: 100%;
 }
 
 body[data-shell="rail"] .msg.mine {
-  background: transparent;
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--edge));
 }
 
 /* Own messages stay on the right (group feedback); their flag mirrors so
@@ -502,7 +505,8 @@ body[data-shell="rail"] .mine-row .msg-author {
   border-radius: 9px 0 0 9px;
   padding: 2px 18px 2px 10px;
   margin-left: 0;
-  margin-right: -14px;
+  /* Clears the bubble's padding so the flag still points at the avatar. */
+  margin-right: -28px;
 }
 
 body[data-shell="rail"] .msg.mine .meta {
@@ -533,11 +537,11 @@ body[data-shell="rail"] .msg-head {
 }
 
 body[data-shell="rail"] .msg-author {
-  background: var(--panel);
+  background: var(--panel-raised);
   border: 1px solid var(--edge);
   border-radius: 0 9px 9px 0;
   padding: 2px 10px 2px 18px;
-  margin-left: -16px;
+  margin-left: -30px;
   font-weight: 700;
   font-size: 12px;
   color: var(--text);
@@ -1096,6 +1100,69 @@ input:focus {
   display: flex;
   gap: 8px;
   padding: 12px 16px 16px;
+}
+
+/* Emote/sticker picker: sits between the messages and the composer. */
+.emote-picker {
+  margin: 0 16px 8px;
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+}
+
+body[data-shell="rail"] .emote-picker {
+  margin: 0 5% 8px;
+}
+
+.emote-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.emote-tile,
+.emote-add {
+  width: 56px;
+  height: 56px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--panel-raised);
+  border: 1px solid var(--edge);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.emote-tile img {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 6px;
+}
+
+.emote-tile:hover,
+.emote-add:hover {
+  border-color: var(--accent);
+}
+
+.emote-add {
+  font-size: 22px;
+  color: var(--text-muted);
+}
+
+/* Sticker sends: the image stands alone, no bubble chrome behind it. */
+.msg.sticker-msg,
+.msg.mine.sticker-msg,
+body[data-shell="rail"] .msg.sticker-msg,
+body[data-shell="rail"] .msg.mine.sticker-msg {
+  background: transparent;
+  border-color: transparent;
+}
+
+.attachment-preview.sticker {
+  border-radius: 10px;
 }
 
 .attachment-tray {

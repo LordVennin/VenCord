@@ -1,5 +1,7 @@
 export type ApiUser = { id: string; username: string; displayName: string };
 
+export type EmoteSummary = { emoteId: string; name: string; mimeType: string; size: number; createdAt: string };
+
 export type ApiGroup = {
   id: string;
   name: string;
@@ -449,6 +451,59 @@ export class ApiClient {
     }
 
     return response.arrayBuffer();
+  }
+
+  // Personal emote/sticker library. The images live on the server (like
+  // avatars); sending one into a chat still uses the E2EE attachment path.
+  listEmotes(): Promise<{ emotes: EmoteSummary[] }> {
+    return this.request("GET", "/me/emotes");
+  }
+
+  async uploadEmote(name: string, mimeType: string, bytes: ArrayBuffer): Promise<EmoteSummary> {
+    const response = await fetch(`/api/me/emotes?name=${encodeURIComponent(name)}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": mimeType,
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+      body: bytes,
+    });
+
+    this.absorbRefreshedToken(response);
+    const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+
+    if (!response.ok) {
+      throw new ApiError(
+        response.status,
+        typeof payload.code === "string" ? payload.code : "UNKNOWN",
+        typeof payload.message === "string" ? payload.message : `Emote upload failed with status ${response.status}`
+      );
+    }
+
+    return payload as EmoteSummary;
+  }
+
+  async downloadEmote(emoteId: string): Promise<{ bytes: ArrayBuffer; mimeType: string }> {
+    const response = await fetch(`/api/me/emotes/${encodeURIComponent(emoteId)}`, {
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+    });
+
+    if (!response.ok) {
+      throw new ApiError(response.status, response.status === 404 ? "EMOTE_NOT_FOUND" : "UNKNOWN", "Emote unavailable.");
+    }
+
+    return {
+      bytes: await response.arrayBuffer(),
+      mimeType: response.headers.get("content-type") ?? "application/octet-stream",
+    };
+  }
+
+  renameEmote(emoteId: string, name: string): Promise<{ renamed: string; name: string }> {
+    return this.request("PATCH", `/me/emotes/${encodeURIComponent(emoteId)}`, { name });
+  }
+
+  deleteEmote(emoteId: string): Promise<{ removed: string }> {
+    return this.request("DELETE", `/me/emotes/${encodeURIComponent(emoteId)}`);
   }
 
   // waitMs > 0 long-polls: the server holds the response until mail arrives

@@ -1,4 +1,13 @@
-import { ApiClient, ApiError, type ApiDevice, type ApiGroup, type ApiUser, type FriendState, type MuteState } from "./api.ts";
+import {
+  ApiClient,
+  ApiError,
+  type ApiDevice,
+  type ApiGroup,
+  type ApiUser,
+  type EmoteSummary,
+  type FriendState,
+  type MuteState,
+} from "./api.ts";
 import {
   MAX_ATTACHMENT_BYTES,
   decryptAttachment,
@@ -1508,7 +1517,9 @@ async function attemptSessionRecovery(peerUsername: string, senderDeviceId: stri
 // Outbound queue: submitting captures text/files and clears the composer
 // instantly; this drain loop sends strictly in order. Rapid submissions can
 // neither race each other nor double-read the composer.
-type OutboundItem = { peer: ApiUser; kind: "text"; text: string } | { peer: ApiUser; kind: "file"; file: File; spoiler: boolean };
+type OutboundItem =
+  | { peer: ApiUser; kind: "text"; text: string }
+  | { peer: ApiUser; kind: "file"; file: File; spoiler: boolean; sticker?: boolean };
 
 const outboundQueue: OutboundItem[] = [];
 let drainingOutbound = false;
@@ -1533,7 +1544,7 @@ async function drainOutbound(): Promise<void> {
         if (item.kind === "text") {
           await sendPayloadTo(item.peer, { v: 1, kind: "text", text: item.text }, { text: item.text });
         } else {
-          await sendFileTo(item.peer, item.file, item.spoiler);
+          await sendFileTo(item.peer, item.file, item.spoiler, item.sticker ?? false);
         }
 
         outboundQueue.shift();
@@ -1599,7 +1610,234 @@ function clearStagedAttachments(): void {
   stagedAttachments = [];
 }
 
-async function sendFileTo(peer: ApiUser, file: File, spoiler = false): Promise<void> {
+// ---------------------------------------------------------------------------
+// Personal emote/sticker library. The collection lives on the API (persistent,
+// synced across devices); the picker caches the listing and image bytes for
+// the session. Sending one goes through the normal E2EE attachment path with
+// a sticker flag so it renders compactly.
+// ---------------------------------------------------------------------------
+
+const MAX_EMOTE_UPLOAD_BYTES = 512 * 1024;
+let emotePickerOpen = false;
+let emoteLibrary: EmoteSummary[] | null = null;
+const emoteUrlCache = new Map<string, string>();
+
+async function emoteObjectUrl(emote: EmoteSummary): Promise<string> {
+  const cached = emoteUrlCache.get(emote.emoteId);
+
+  if (cached) {
+    return cached;
+  }
+
+  const { bytes, mimeType } = await api.downloadEmote(emote.emoteId);
+  const url = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+  emoteUrlCache.set(emote.emoteId, url);
+  return url;
+}
+
+function defaultEmoteName(fileName: string): string {
+  const base = fileName
+    .replace(/\.[^.]*$/, "")
+    .replace(/[\u0000-\u001F\u007F]/g, "")
+    .trim();
+  return (base || "emote").slice(0, 32);
+}
+
+// Animated images must keep their original bytes — a canvas re-encode would
+// freeze them on the first frame. GIFs are assumed animated; WebP declares
+// animation in an ANIM chunk near the start of the file.
+function isAnimatedImage(type: string, bytes: ArrayBuffer): boolean {
+  if (type === "image/gif") {
+    return true;
+  }
+
+  if (type !== "image/webp") {
+    return false;
+  }
+
+  return String.fromCharCode(...new Uint8Array(bytes.slice(0, 64))).includes("ANIM");
+}
+
+async function prepareEmoteUpload(file: File): Promise<{ bytes: ArrayBuffer; mimeType: string }> {
+  const raw = await file.arrayBuffer();
+
+  if (isAnimatedImage(file.type, raw)) {
+    if (raw.byteLength > MAX_EMOTE_UPLOAD_BYTES) {
+      throw new Error(
+        `Animated emotes can't be shrunk without losing the animation — keep them under ${formatFileSize(MAX_EMOTE_UPLOAD_BYTES)}.`
+      );
+    }
+
+    return { bytes: raw, mimeType: file.type };
+  }
+
+  // Stills get downscaled to sticker size, so even a full-res photo becomes
+  // a few-KB emote.
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 320 / bitmap.width, 320 / bitmap.height);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  const blob = await new Promise<Blob | null>((resolvePromise) => canvas.toBlob(resolvePromise, "image/webp", 0.9));
+
+  if (!blob || blob.size > MAX_EMOTE_UPLOAD_BYTES) {
+    throw new Error("Couldn't shrink that image into an emote — try a simpler one.");
+  }
+
+  return { bytes: await blob.arrayBuffer(), mimeType: "image/webp" };
+}
+
+function openEmoteMenu(emote: EmoteSummary, x: number, y: number): void {
+  closeImageMenu();
+  const status = el("div", { class: "meta" });
+
+  const item = (label: string, action: () => Promise<void> | void) => {
+    const button = el("button", { class: "ghost" }, label);
+    button.addEventListener("click", () => {
+      void (async () => {
+        try {
+          await action();
+          closeImageMenu();
+        } catch (error) {
+          status.textContent = error instanceof Error ? error.message : "That did not work.";
+        }
+      })();
+    });
+    return button;
+  };
+
+  imageMenu = el(
+    "div",
+    { class: "image-menu" },
+    item("Rename", async () => {
+      const name = window.prompt("Rename emote", emote.name)?.trim();
+
+      if (!name) {
+        return;
+      }
+
+      await api.renameEmote(emote.emoteId, name);
+      emoteLibrary = null;
+      void renderMain();
+    }),
+    item("Delete", async () => {
+      await api.deleteEmote(emote.emoteId);
+      emoteLibrary = null;
+      const url = emoteUrlCache.get(emote.emoteId);
+
+      if (url) {
+        URL.revokeObjectURL(url);
+        emoteUrlCache.delete(emote.emoteId);
+      }
+
+      void renderMain();
+    }),
+    status
+  );
+  imageMenu.style.left = `${Math.min(x, window.innerWidth - 180)}px`;
+  imageMenu.style.top = `${Math.min(y, window.innerHeight - 110)}px`;
+  document.body.append(imageMenu);
+}
+
+function buildEmotePicker(peer: ApiUser): HTMLElement {
+  const statusLine = el("div", { class: "meta emote-status" });
+  const grid = el("div", { class: "emote-grid" });
+
+  const addInput = el("input", {
+    type: "file",
+    accept: "image/png,image/jpeg,image/gif,image/webp",
+    style: "display: none",
+  }) as HTMLInputElement;
+  const addTile = el(
+    "button",
+    { class: "emote-add", title: "Add an emote — png/jpg/webp are shrunk for you; gifs keep their animation" },
+    "＋"
+  );
+  addTile.addEventListener("click", () => addInput.click());
+  addInput.addEventListener("change", () => {
+    const file = addInput.files?.[0];
+    addInput.value = "";
+
+    if (!file) {
+      return;
+    }
+
+    statusLine.textContent = "Adding…";
+    void (async () => {
+      try {
+        const prepared = await prepareEmoteUpload(file);
+        await api.uploadEmote(defaultEmoteName(file.name), prepared.mimeType, prepared.bytes);
+        emoteLibrary = null;
+        void renderMain();
+      } catch (error) {
+        statusLine.textContent = error instanceof Error ? error.message : "Could not add that emote.";
+      }
+    })();
+  });
+
+  const fill = (library: EmoteSummary[]) => {
+    grid.replaceChildren(
+      ...library.map((emote) => {
+        const img = el("img", { alt: emote.name }) as HTMLImageElement;
+        void emoteObjectUrl(emote)
+          .then((url) => {
+            img.src = url;
+          })
+          .catch(() => {});
+        const tile = el("button", { class: "emote-tile", title: `${emote.name} — right-click to rename or delete` }, img);
+        tile.addEventListener("click", () => {
+          void (async () => {
+            try {
+              const { bytes, mimeType } = await api.downloadEmote(emote.emoteId);
+              const extension = (mimeType.split("/")[1] ?? "png").split("+")[0];
+              const file = new File([bytes], `${emote.name}.${extension}`, { type: mimeType });
+              emotePickerOpen = false;
+              enqueueSend({ peer, kind: "file", file, spoiler: false, sticker: true });
+              void renderMain();
+            } catch {
+              statusLine.textContent = "Could not send that emote.";
+            }
+          })();
+        });
+        tile.addEventListener("contextmenu", (event) => {
+          event.preventDefault();
+          openEmoteMenu(emote, event.clientX, event.clientY);
+        });
+        return tile;
+      }),
+      addTile
+    );
+  };
+
+  if (emoteLibrary) {
+    fill(emoteLibrary);
+  } else {
+    grid.replaceChildren(addTile);
+    void api
+      .listEmotes()
+      .then(({ emotes: library }) => {
+        emoteLibrary = library;
+        fill(library);
+      })
+      .catch(() => {
+        statusLine.textContent = "Could not load your emotes.";
+      });
+  }
+
+  return el(
+    "div",
+    { class: "emote-picker" },
+    el("div", { class: "admin-title" }, "Your emotes"),
+    grid,
+    addInput,
+    statusLine,
+    el("div", { class: "meta" }, "Yours on every device · sent as encrypted stickers · animated gifs welcome")
+  );
+}
+
+async function sendFileTo(peer: ApiUser, file: File, spoiler = false, sticker = false): Promise<void> {
   if (file.size > MAX_ATTACHMENT_BYTES) {
     throw new Error(`Files are limited to ${formatFileSize(MAX_ATTACHMENT_BYTES)} for now (${file.name} is ${formatFileSize(file.size)}).`);
   }
@@ -1622,6 +1860,7 @@ async function sendFileTo(peer: ApiUser, file: File, spoiler = false): Promise<v
     expiresAt: uploaded.expiresAt,
     ...(dimensions ?? {}),
     ...(spoiler ? { spoiler: true } : {}),
+    ...(sticker ? { sticker: true } : {}),
   };
 
   // Cache our own plaintext locally so the preview works without a refetch.
@@ -2812,9 +3051,16 @@ async function renderMain(): Promise<void> {
       }
 
       const pointer = entry.attachment;
+      // Emote-library sends render as compact stickers: image only, no
+      // filename/size/download chrome (right-click still offers Save).
+      const asSticker = Boolean(pointer.sticker) && pointer.mimeType.startsWith("image/");
       const info = el("div", { class: "attachment-info" }, `📎 ${pointer.name}`, el("small", {}, ` ${formatFileSize(pointer.size)}`));
       const downloadButton = el("button", { class: "ghost attachment-download" }, "Download");
       const status = el("div", { class: "meta attachment-status" });
+
+      if (asSticker) {
+        bubble.classList.add("sticker-msg");
+      }
 
       downloadButton.addEventListener("click", () => {
         void (async () => {
@@ -2839,7 +3085,9 @@ async function renderMain(): Promise<void> {
         })();
       });
 
-      bubble.append(info);
+      if (!asSticker) {
+        bubble.append(info);
+      }
 
       if (pointer.mimeType.startsWith("image/")) {
         // Known dimensions reserve the exact layout box before the image
@@ -2850,16 +3098,20 @@ async function renderMain(): Promise<void> {
         // decrypt+load — scaled down, never cropped or distorted. Unknown
         // dimensions: a fixed placeholder that relaxes once loaded. Click
         // opens the full-size image.
+        const maxW = asSticker ? 180 : 420;
+        const maxH = asSticker ? 180 : 320;
         const displayScale =
-          pointer.width && pointer.height ? Math.min(1, 420 / pointer.width, 320 / pointer.height) : null;
+          pointer.width && pointer.height ? Math.min(1, maxW / pointer.width, maxH / pointer.height) : null;
         const preview = el("img", {
-          class: "attachment-preview",
+          class: `attachment-preview${asSticker ? " sticker" : ""}`,
           alt: pointer.name,
-          title: "Click to view full size",
+          title: asSticker ? pointer.name : "Click to view full size",
           style:
             displayScale !== null && pointer.width && pointer.height
               ? `width: ${Math.max(1, Math.round(pointer.width * displayScale))}px; height: ${Math.max(1, Math.round(pointer.height * displayScale))}px`
-              : "height: 180px; width: 240px",
+              : asSticker
+                ? "height: 160px; width: 160px"
+                : "height: 180px; width: 240px",
         });
 
         if (!(pointer.width && pointer.height)) {
@@ -2969,7 +3221,12 @@ async function renderMain(): Promise<void> {
         bubble.append(placeholder);
       }
 
-      bubble.append(el("div", { class: "attachment-actions" }, downloadButton), status);
+      if (asSticker) {
+        bubble.append(status);
+      } else {
+        bubble.append(el("div", { class: "attachment-actions" }, downloadButton), status);
+      }
+
       return bubble;
     };
 
@@ -3021,6 +3278,11 @@ async function renderMain(): Promise<void> {
     const errorLine = el("div", { class: "error" });
     const fileInput = el("input", { type: "file", multiple: "", style: "display: none" });
     const attachButton = el("button", { class: "ghost", title: "Attach encrypted files (10 MB each) — sent when you press Send" }, "📎");
+    const emoteButton = el("button", { class: "ghost", title: "Your emotes & stickers" }, "😊");
+    emoteButton.addEventListener("click", () => {
+      emotePickerOpen = !emotePickerOpen;
+      void renderMain();
+    });
 
     // Enter/click enqueues staged files then the text, clearing the composer
     // immediately; the drain loop delivers in order.
@@ -3498,7 +3760,8 @@ async function renderMain(): Promise<void> {
       ...extras,
       messageList,
       ...(trayChips.length > 0 ? [el("div", { class: "attachment-tray" }, ...trayChips)] : []),
-      el("div", { class: "composer" }, attachButton, fileInput, input, sendButton),
+      ...(emotePickerOpen ? [buildEmotePicker(activePeer)] : []),
+      el("div", { class: "composer" }, attachButton, emoteButton, fileInput, input, sendButton),
       errorLine
     );
 

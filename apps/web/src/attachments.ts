@@ -24,6 +24,9 @@ export type AttachmentPointer = {
   height?: number;
   // Sender marked this as a spoiler: render blurred until clicked.
   spoiler?: boolean;
+  // Sent from the emote library: render as a compact sticker, without the
+  // filename/download chrome of a regular file.
+  sticker?: boolean;
 };
 
 export async function readImageDimensions(file: Blob): Promise<{ width: number; height: number } | null> {
