@@ -442,8 +442,12 @@ body[data-shell="rail"] .chat header {
   padding: 12px 5%;
 }
 
-body[data-shell="rail"] .chat-title .avatar {
+body[data-shell="rail"] .chat-title .avatar.ring-on {
   box-shadow: 0 0 0 2.5px var(--ok);
+}
+
+body[data-shell="rail"] .chat-title .avatar.ring-off {
+  box-shadow: 0 0 0 2.5px var(--edge);
 }
 
 body[data-shell="rail"] .peer-status {

@@ -3180,7 +3180,12 @@ async function renderMain(): Promise<void> {
         "span",
         { class: "chat-title" },
         backButton,
-        avatarEl(activePeer.username, activePeer.displayName, 30, Boolean(activeGroup)),
+        (() => {
+          const avatar = avatarEl(activePeer.username, activePeer.displayName, 30, Boolean(activeGroup));
+          // Groups have no single presence, so they get the neutral ring.
+          avatar.classList.add(!activeGroup && onlineUsers.has(activePeer.username) ? "ring-on" : "ring-off");
+          return avatar;
+        })(),
         el(
           "span",
           { class: "chat-peer" },
