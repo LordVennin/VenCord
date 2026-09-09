@@ -66,6 +66,15 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     db.exec("ALTER TABLE users ADD COLUMN avatar_updated_at TEXT;");
   }
 
+  // Profile page: a short bio and a wide banner image, same inline storage
+  // and trust boundary as avatars.
+  if (!userColumns.some((column) => column.name === "bio")) {
+    db.exec("ALTER TABLE users ADD COLUMN bio TEXT;");
+    db.exec("ALTER TABLE users ADD COLUMN banner BLOB;");
+    db.exec("ALTER TABLE users ADD COLUMN banner_type TEXT;");
+    db.exec("ALTER TABLE users ADD COLUMN banner_updated_at TEXT;");
+  }
+
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_devices_user ON devices (user_id);
   `);

@@ -406,6 +406,66 @@ test("game storage is per-account, quota-capped, and auth-gated", async () => {
   assert.equal((afterDelete.entries as unknown[]).length, 0);
 });
 
+test("profile bio and banner: friend-visible, limits enforced, ETag reads", async () => {
+  const zola = await createActor("zola");
+  const zeke = await createActor("zeke");
+  await befriend(zola, zeke);
+
+  // Bio round-trips (newlines allowed) and reaches the friend listing.
+  const bioText = "casts spells\nowns too many dice";
+  await zola.api.request("PUT", "/users/me/bio", { bio: bioText });
+  const mine = await zola.api.request("GET", "/me/profile");
+  assert.equal(mine.bio, bioText);
+  const zekeFriends = await zeke.api.request("GET", "/friends");
+  const zolaEntry = (zekeFriends.friends as Array<{ username: string; bio: string | null }>).find(
+    (entry) => entry.username === "zola"
+  );
+  assert.equal(zolaEntry?.bio, bioText);
+
+  // Oversize and control characters are refused.
+  let tooLong: unknown;
+  try {
+    await zola.api.request("PUT", "/users/me/bio", { bio: "x".repeat(401) });
+  } catch (error) {
+    tooLong = error;
+  }
+  assert.equal((tooLong as { status: number }).status, 400);
+  let controlChars: unknown;
+  try {
+    await zola.api.request("PUT", "/users/me/bio", { bio: "sneaky\u0007bell" });
+  } catch (error) {
+    controlChars = error;
+  }
+  assert.equal((controlChars as { status: number }).status, 400);
+
+  // Banner uploads like an avatar and reads back with ETag revalidation.
+  const bannerBytes = new Uint8Array([82, 73, 70, 70, 9, 9, 9, 9]);
+  const put = await fetch(`${API_BASE}/users/me/banner`, {
+    method: "PUT",
+    headers: { "Content-Type": "image/webp", Authorization: `Bearer ${zola.token}` },
+    body: bannerBytes,
+  });
+  assert.equal(put.status, 200);
+  const read = await fetch(`${API_BASE}/users/zola/banner`, {
+    headers: { Authorization: `Bearer ${zeke.token}` },
+  });
+  assert.equal(read.status, 200);
+  assert.equal(read.headers.get("content-type"), "image/webp");
+  assert.deepEqual(new Uint8Array(await read.arrayBuffer()), bannerBytes);
+  const etag = read.headers.get("etag");
+  const revalidated = await fetch(`${API_BASE}/users/zola/banner`, {
+    headers: { Authorization: `Bearer ${zeke.token}`, "If-None-Match": etag! },
+  });
+  assert.equal(revalidated.status, 304);
+
+  // Delete restores the 404 baseline.
+  await zola.api.request("DELETE", "/users/me/banner");
+  const gone = await fetch(`${API_BASE}/users/zola/banner`, {
+    headers: { Authorization: `Bearer ${zeke.token}` },
+  });
+  assert.equal(gone.status, 404);
+});
+
 test("emote library: per-account CRUD with quotas and byte-exact reads", async () => {
   const ursa = await createActor("ursa");
   const vern = await createActor("vern");

@@ -241,6 +241,8 @@ const AVATAR_UPLOADS_PER_HOUR = envLimit("RATE_LIMIT_AVATAR_UPLOADS_PER_HOUR", 1
 // Clients downscale to ~192px before uploading; this cap is a backstop, not
 // the expected size.
 const MAX_AVATAR_BYTES = 256 * 1024;
+const MAX_BANNER_BYTES = 1024 * 1024;
+const MAX_BIO_LENGTH = 400;
 const AVATAR_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 const MAX_STATUS_LENGTH = 100;
 
@@ -964,6 +966,109 @@ route("PUT", "/users/me/profile", async ({ req, res }) => {
   users.setStatusText(session.userId, raw || null);
   notifyFriendsOfProfileChange(session.userId, session.username);
   sendJson(res, 200, { status: raw || null });
+});
+
+// Bio: a short profile text, newlines allowed. Same audience as the status
+// line — it travels in the friends listing, so only friends ever read it.
+route("PUT", "/users/me/bio", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const body = asRecord(await readJsonBody(req));
+  const raw = typeof body.bio === "string" ? body.bio.trim() : "";
+
+  if (raw.length > MAX_BIO_LENGTH) {
+    throw new HttpError(400, "BIO_TOO_LONG", `Bios are limited to ${MAX_BIO_LENGTH} characters.`);
+  }
+
+  if (/[\u0000-\u0009\u000B-\u001F\u007F]/.test(raw)) {
+    throw new HttpError(400, "VALIDATION_ERROR", "Bio must not include control characters.");
+  }
+
+  users.setBio(session.userId, raw || null);
+  notifyFriendsOfProfileChange(session.userId, session.username);
+  sendJson(res, 200, { bio: raw || null });
+});
+
+// Own profile fields, for prefilling the editors after a fresh login.
+route("GET", "/me/profile", ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  sendJson(res, 200, { statusText: users.getStatusText(session.userId), bio: users.getBio(session.userId) });
+});
+
+route("PUT", "/users/me/banner", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  takeRateLimit(`avatar:${session.userId}`, AVATAR_UPLOADS_PER_HOUR, 60 * 60 * 1000);
+  const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+
+  if (!AVATAR_MIME_TYPES.has(mimeType)) {
+    throw new HttpError(400, "UNSUPPORTED_BANNER_TYPE", "Banners must be PNG, JPEG, or WebP.");
+  }
+
+  const bytes = await readRawBody(req, MAX_BANNER_BYTES);
+
+  if (bytes.length === 0) {
+    throw new HttpError(400, "EMPTY_BANNER", "Banner body is empty.");
+  }
+
+  users.setBanner(session.userId, bytes, mimeType);
+  notifyFriendsOfProfileChange(session.userId, session.username);
+  sendJson(res, 200, { ok: true });
+});
+
+route("DELETE", "/users/me/banner", ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  users.setBanner(session.userId, null, null);
+  notifyFriendsOfProfileChange(session.userId, session.username);
+  sendJson(res, 200, { ok: true });
+});
+
+route("GET", "/users/:username/banner", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const banner = users.getBanner(decodeURIComponent(params.username));
+
+  if (!banner) {
+    throw new HttpError(404, "NO_BANNER", "No banner set.");
+  }
+
+  const etag = `"${banner.updatedAt}"`;
+
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, { ETag: etag });
+    res.end();
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": banner.mimeType,
+    "Content-Length": banner.bytes.length,
+    "Cache-Control": "private, no-cache",
+    ETag: etag,
+  });
+  res.end(Buffer.from(banner.bytes));
 });
 
 route("PUT", "/users/me/avatar", async ({ req, res }) => {

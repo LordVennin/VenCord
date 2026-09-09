@@ -762,6 +762,195 @@ async function resizeAvatar(file: File): Promise<Blob> {
   return blob;
 }
 
+// Banners: same fetch/cache mechanics as avatars, keyed separately. They
+// show on profile cards and behind Home widgets.
+const bannerFetches = new Map<string, Promise<string | null>>();
+
+function bannerUrlFor(username: string): Promise<string | null> {
+  let pending = bannerFetches.get(username);
+
+  if (!pending) {
+    pending = api
+      .fetchBanner(username)
+      .then((blob) => (blob ? URL.createObjectURL(blob) : null))
+      .catch(() => null);
+    bannerFetches.set(username, pending);
+  }
+
+  return pending;
+}
+
+function invalidateBanner(username: string): void {
+  const pending = bannerFetches.get(username);
+  bannerFetches.delete(username);
+  void pending?.then((url) => {
+    if (url) {
+      URL.revokeObjectURL(url);
+    }
+  });
+}
+
+// Cover-crop to a wide 3:1 strip — banner uploads stay small like avatars.
+async function resizeBanner(file: File): Promise<Blob> {
+  const bitmap = await createImageBitmap(file);
+  const width = 900;
+  const height = 300;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d")!;
+  const scale = Math.max(width / bitmap.width, height / bitmap.height);
+  const sw = width / scale;
+  const sh = height / scale;
+  context.drawImage(bitmap, (bitmap.width - sw) / 2, (bitmap.height - sh) / 2, sw, sh, 0, 0, width, height);
+  bitmap.close();
+
+  const blob = await new Promise<Blob | null>((resolvePromise) => canvas.toBlob(resolvePromise, "image/webp", 0.85));
+
+  if (!blob) {
+    throw new Error("Could not process that image.");
+  }
+
+  return blob;
+}
+
+// Home wallpaper: purely local decoration (a data URL in localStorage),
+// per device like the theme editor — it never reaches the server.
+const WALLPAPER_KEY = "venpoint.wallpaper";
+
+function wallpaperUrl(): string | null {
+  try {
+    return localStorage.getItem(WALLPAPER_KEY);
+  } catch {
+    return null;
+  }
+}
+
+async function fileToWallpaper(file: File): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 1920 / bitmap.width, 1200 / bitmap.height);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return canvas.toDataURL("image/webp", 0.8);
+}
+
+// ---------------------------------------------------------------------------
+// Profile card: banner, avatar, status, bio — opened by clicking an avatar.
+// Bios travel in the friends listing, so the card only ever shows what the
+// server already shares with this account.
+// ---------------------------------------------------------------------------
+
+let profileOverlay: HTMLElement | null = null;
+
+function closeProfileCard(): void {
+  profileOverlay?.remove();
+  profileOverlay = null;
+  document.removeEventListener("keydown", profileEscapeHandler);
+}
+
+function profileEscapeHandler(event: KeyboardEvent): void {
+  if (event.key === "Escape") {
+    closeProfileCard();
+  }
+}
+
+function openProfileCard(username: string, displayName: string): void {
+  closeProfileCard();
+  const me = api.currentUser;
+  const isMe = me?.username === username;
+  const friend = friendState.friends.find((entry) => entry.username === username);
+  const online = isMe || onlineUsers.has(username);
+
+  const banner = el("div", { class: "profile-banner" });
+  void bannerUrlFor(username).then((url) => {
+    if (url) {
+      banner.style.backgroundImage = `url(${url})`;
+    }
+  });
+
+  const avatar = avatarEl(username, displayName, 72);
+  avatar.classList.add("profile-avatar", online ? "ring-on" : "ring-off");
+
+  const statusLine = el("div", { class: "peer-status profile-status-line" });
+  const bioLine = el("div", { class: "profile-bio" });
+  const fillText = (statusText: string | null, bio: string | null) => {
+    statusLine.textContent = statusText ? `“${statusText}”` : "";
+    statusLine.hidden = !statusText;
+    bioLine.textContent = bio ?? "";
+    bioLine.hidden = !bio;
+  };
+
+  if (isMe) {
+    fillText(null, null);
+    void api
+      .getMyProfile()
+      .then(({ statusText, bio }) => fillText(statusText, bio))
+      .catch(() => {});
+  } else {
+    // Group co-members who aren't friends share no bio — the card stays
+    // name-and-avatar only, which is exactly what they've shared.
+    fillText(friend?.statusText ?? null, friend?.bio ?? null);
+  }
+
+  const actions = el("div", { class: "profile-actions" });
+
+  if (isMe) {
+    const editButton = el("button", { class: "ghost" }, "Edit profile");
+    editButton.addEventListener("click", () => {
+      closeProfileCard();
+      settingsTab = "profile";
+      showSettings = true;
+      void renderMain();
+    });
+    actions.append(editButton);
+  } else {
+    const messageButton = el("button", {}, "Message");
+    messageButton.addEventListener("click", () => {
+      closeProfileCard();
+      openConversation(username);
+    });
+    actions.append(messageButton);
+  }
+
+  const card = el(
+    "div",
+    { class: "profile-card" },
+    banner,
+    avatar,
+    el(
+      "div",
+      { class: "profile-body" },
+      el("div", { class: "profile-names" }, el("b", {}, displayName), el("span", { class: "meta" }, `@${username}`)),
+      el("div", { class: `meta profile-presence ${online ? "on" : "off"}` }, online ? "● Online" : "○ Offline"),
+      statusLine,
+      bioLine,
+      actions
+    )
+  );
+
+  profileOverlay = el("div", { class: "profile-overlay" }, card);
+  profileOverlay.addEventListener("click", (event) => {
+    if (event.target === profileOverlay) {
+      closeProfileCard();
+    }
+  });
+  document.addEventListener("keydown", profileEscapeHandler);
+  document.body.append(profileOverlay);
+}
+
+function profileClickable(avatar: HTMLElement, username: string, displayName: string): HTMLElement {
+  avatar.classList.add("clickable");
+  avatar.title = "View profile";
+  avatar.addEventListener("click", (event) => {
+    event.stopPropagation();
+    openProfileCard(username, displayName);
+  });
+  return avatar;
+}
+
 function getInstallationId(): string {
   let id = localStorage.getItem(INSTALLATION_ID_KEY);
 
@@ -1430,6 +1619,7 @@ function startEventStream(): void {
 
             if (profilePing) {
               invalidateAvatar(profilePing[1]);
+              invalidateBanner(profilePing[1]);
               void refreshFriends().then(() => renderMain());
             }
 
@@ -2782,6 +2972,121 @@ async function renderMain(): Promise<void> {
         });
     });
 
+    // --- Bio + banner (the profile-card fields) -----------------------------
+    const bioInput = el("textarea", {
+      class: "bio-input",
+      maxlength: "400",
+      rows: "4",
+      placeholder: "bio — a few lines about you, shown on your profile card",
+    }) as HTMLTextAreaElement;
+    void store?.getValue<string>("myBio").then((cached) => {
+      if (cached && !bioInput.value) {
+        bioInput.value = cached;
+      }
+    });
+    // Server truth fills anything the local cache doesn't have (fresh device).
+    void api
+      .getMyProfile()
+      .then(({ statusText, bio }) => {
+        if (bio && !bioInput.value) {
+          bioInput.value = bio;
+        }
+
+        if (statusText && !statusInput.value) {
+          statusInput.value = statusText;
+        }
+      })
+      .catch(() => {});
+
+    bioInput.addEventListener("blur", () => {
+      const next = bioInput.value.trim();
+      void api
+        .setBio(next)
+        .then(async () => {
+          await store?.setValue("myBio", next);
+          profileStatus.textContent = next ? "Bio updated." : "Bio cleared.";
+        })
+        .catch((error) => {
+          profileStatus.textContent = error instanceof Error ? error.message : "Could not update bio.";
+        });
+    });
+
+    const bannerInput = el("input", { type: "file", accept: "image/*", hidden: "true" }) as HTMLInputElement;
+    const bannerButton = el("button", { class: "ghost" }, "Change banner");
+    bannerButton.addEventListener("click", () => bannerInput.click());
+    bannerInput.addEventListener("change", () => {
+      const file = bannerInput.files?.[0];
+      bannerInput.value = "";
+
+      if (!file || !me) {
+        return;
+      }
+
+      void (async () => {
+        try {
+          const resized = await resizeBanner(file);
+          await api.uploadBanner(resized);
+          invalidateBanner(me.username);
+          profileNotice = "Banner updated.";
+          await renderMain();
+        } catch (error) {
+          profileStatus.textContent = error instanceof Error ? error.message : "Banner upload failed.";
+        }
+      })();
+    });
+
+    const removeBannerButton = el("button", { class: "ghost" }, "Remove banner");
+    removeBannerButton.addEventListener("click", () => {
+      void api
+        .deleteBanner()
+        .then(async () => {
+          if (me) {
+            invalidateBanner(me.username);
+          }
+
+          profileNotice = "Banner removed.";
+          await renderMain();
+        })
+        .catch((error) => {
+          profileStatus.textContent = error instanceof Error ? error.message : "Could not remove banner.";
+        });
+    });
+
+    // --- Home wallpaper (Appearance tab; local-only) ------------------------
+    const wallpaperStatus = el("div", { class: "meta wallpaper-status" });
+    const wallpaperInput = el("input", { type: "file", accept: "image/*", hidden: "true" }) as HTMLInputElement;
+    const wallpaperButton = el("button", { class: "ghost" }, "Choose wallpaper");
+    wallpaperButton.addEventListener("click", () => wallpaperInput.click());
+    wallpaperInput.addEventListener("change", () => {
+      const file = wallpaperInput.files?.[0];
+      wallpaperInput.value = "";
+
+      if (!file) {
+        return;
+      }
+
+      void (async () => {
+        try {
+          const dataUrl = await fileToWallpaper(file);
+          localStorage.setItem(WALLPAPER_KEY, dataUrl);
+          await renderMain();
+        } catch {
+          wallpaperStatus.textContent = "Couldn't store that image — try a smaller one.";
+        }
+      })();
+    });
+
+    const removeWallpaperButton = el("button", { class: "ghost" }, "Remove wallpaper");
+    removeWallpaperButton.addEventListener("click", () => {
+      try {
+        localStorage.removeItem(WALLPAPER_KEY);
+      } catch {
+        // nothing stored anyway
+      }
+
+      void renderMain();
+    });
+
     // --- Tab assembly -------------------------------------------------------
     // One pane at a time instead of one endless column. Section content was
     // all built above; each tab just mounts its slice.
@@ -2796,6 +3101,16 @@ async function renderMain(): Promise<void> {
           themeEditor,
           resetColors,
           el("div", { class: "meta" }, "Yours alone, on this device — picks preview live and save when you let go."),
+          el("div", { class: "settings-section-title" }, "Home wallpaper"),
+          el(
+            "div",
+            { class: "profile-row" },
+            wallpaperButton,
+            ...(wallpaperUrl() ? [removeWallpaperButton] : []),
+            wallpaperInput
+          ),
+          wallpaperStatus,
+          el("div", { class: "meta" }, "Shown behind your Home dashboard, on this device only — it never leaves your browser."),
         ],
       },
       {
@@ -2805,8 +3120,13 @@ async function renderMain(): Promise<void> {
         content: () => [
           el("div", { class: "settings-section-title" }, "Avatar"),
           el("div", { class: "profile-row" }, avatarPreview, uploadButton, removeAvatarButton, avatarInput),
+          el("div", { class: "settings-section-title" }, "Banner"),
+          el("div", { class: "profile-row" }, bannerButton, removeBannerButton, bannerInput),
+          el("div", { class: "meta" }, "A wide image across your profile card and behind your widget on friends' Home screens."),
           el("div", { class: "settings-section-title" }, "Status"),
           statusInput,
+          el("div", { class: "settings-section-title" }, "Bio"),
+          bioInput,
           profileStatus,
         ],
       },
@@ -3001,7 +3321,7 @@ async function renderMain(): Promise<void> {
       el(
         "span",
         { class: "home-band-me" },
-        me ? avatarEl(me.username, me.displayName, 38) : el("span", {}),
+        me ? profileClickable(avatarEl(me.username, me.displayName, 38), me.username, me.displayName) : el("span", {}),
         el("b", {}, me?.displayName ?? "")
       ),
       statusInline,
@@ -3030,13 +3350,29 @@ async function renderMain(): Promise<void> {
           })()
         : null;
 
+    // The local wallpaper paints behind everything on Home, dimmed toward
+    // the theme background so cards and text stay readable.
+    const withWallpaper = (wrap: HTMLElement): HTMLElement => {
+      const wallpaper = wallpaperUrl();
+
+      if (wallpaper) {
+        wrap.classList.add("has-wallpaper");
+        wrap.style.backgroundImage =
+          `linear-gradient(color-mix(in srgb, var(--bg) 72%, transparent), color-mix(in srgb, var(--bg) 72%, transparent)), url(${wallpaper})`;
+      }
+
+      return wrap;
+    };
+
     if (withHistory.length === 0) {
-      return el(
-        "div",
-        { class: "home-wrap" },
-        band,
-        el("div", { class: "empty" }, hidden.size > 0 ? "Everything is hidden from Home." : "No conversations yet — search for a friend to start one."),
-        ...(hiddenNote ? [hiddenNote] : [])
+      return withWallpaper(
+        el(
+          "div",
+          { class: "home-wrap" },
+          band,
+          el("div", { class: "empty" }, hidden.size > 0 ? "Everything is hidden from Home." : "No conversations yet — search for a friend to start one."),
+          ...(hiddenNote ? [hiddenNote] : [])
+        )
       );
     }
 
@@ -3109,23 +3445,43 @@ async function renderMain(): Promise<void> {
         void renderMain();
       });
 
+      const cardAvatar = avatarEl(key, contact.displayName, 28, isGroup);
+
+      if (!isGroup) {
+        profileClickable(cardAvatar, key, contact.displayName);
+      }
+
+      const cardHead = el(
+        "div",
+        { class: "home-card-head" },
+        el(
+          "span",
+          { class: "avatar-wrap" },
+          cardAvatar,
+          !isGroup && onlineUsers.has(key) ? el("span", { class: "online-dot", title: "Online" }) : ""
+        ),
+        el("span", { class: "home-card-who" }, contact.displayName),
+        ...(unread > 0 ? [el("span", { class: "unread-badge" }, unread > 99 ? "99+" : String(unread))] : []),
+        el("span", { class: "meta home-card-when" }, lastAt ? formatCardTime(lastAt) : ""),
+        hideButton
+      );
+
+      // A friend's profile banner peeks through the card header, fading
+      // under the text so names stay readable over any image.
+      if (!isGroup) {
+        void bannerUrlFor(key).then((url) => {
+          if (url) {
+            cardHead.classList.add("has-banner");
+            cardHead.style.backgroundImage =
+              `linear-gradient(to right, var(--panel) 30%, color-mix(in srgb, var(--panel) 55%, transparent) 60%, transparent 100%), url(${url})`;
+          }
+        });
+      }
+
       const card = el(
         "div",
         { class: "home-card" },
-        el(
-          "div",
-          { class: "home-card-head" },
-          el(
-            "span",
-            { class: "avatar-wrap" },
-            avatarEl(key, contact.displayName, 28, isGroup),
-            !isGroup && onlineUsers.has(key) ? el("span", { class: "online-dot", title: "Online" }) : ""
-          ),
-          el("span", { class: "home-card-who" }, contact.displayName),
-          ...(unread > 0 ? [el("span", { class: "unread-badge" }, unread > 99 ? "99+" : String(unread))] : []),
-          el("span", { class: "meta home-card-when" }, lastAt ? formatCardTime(lastAt) : ""),
-          hideButton
-        ),
+        cardHead,
         msgs,
         ...(callStrip ? [callStrip] : []),
         reply
@@ -3167,7 +3523,7 @@ async function renderMain(): Promise<void> {
       : null;
 
     const body = el("div", { class: "home-body" }, grid, gamesTab, ...(gamesPanel ? [gamesPanel] : []));
-    return el("div", { class: "home-wrap" }, band, body, ...(hiddenNote ? [hiddenNote] : []));
+    return withWallpaper(el("div", { class: "home-wrap" }, band, body, ...(hiddenNote ? [hiddenNote] : [])));
   };
 
   if (!activePeer && appearance().shell === "rail") {
@@ -3610,6 +3966,11 @@ async function renderMain(): Promise<void> {
           const avatar = avatarEl(activePeer.username, activePeer.displayName, 30, Boolean(activeGroup));
           // Groups have no single presence, so they get the neutral ring.
           avatar.classList.add(!activeGroup && onlineUsers.has(activePeer.username) ? "ring-on" : "ring-off");
+
+          if (!activeGroup) {
+            profileClickable(avatar, activePeer.username, activePeer.displayName);
+          }
+
           return avatar;
         })(),
         el(

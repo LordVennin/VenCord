@@ -8,10 +8,12 @@ import type { DatabaseSync } from "node:sqlite";
 // cancel, and unfriend all at once — re-requesting afterwards is allowed and
 // rate limiting curbs abuse of that.
 
+type FriendEntry = { username: string; displayName: string; statusText: string | null; bio: string | null };
+
 export type FriendState = {
-  friends: Array<{ username: string; displayName: string }>;
-  incoming: Array<{ username: string; displayName: string }>;
-  outgoing: Array<{ username: string; displayName: string }>;
+  friends: FriendEntry[];
+  incoming: FriendEntry[];
+  outgoing: FriendEntry[];
 };
 
 export class FriendValidationError extends Error {
@@ -112,7 +114,7 @@ export class FriendRepository {
   listFor(userId: string): FriendState {
     const rows = this.db
       .prepare(
-        `SELECT f.status, f.requested_by, u.username, u.display_name, u.status_text
+        `SELECT f.status, f.requested_by, u.username, u.display_name, u.status_text, u.bio
          FROM friendships f
          JOIN users u ON u.id = CASE WHEN f.user_low_id = ? THEN f.user_high_id ELSE f.user_low_id END
          WHERE f.user_low_id = ? OR f.user_high_id = ?
@@ -124,12 +126,13 @@ export class FriendRepository {
       username: string;
       display_name: string;
       status_text: string | null;
+      bio: string | null;
     }>;
 
     const state: FriendState = { friends: [], incoming: [], outgoing: [] };
 
     for (const row of rows) {
-      const entry = { username: row.username, displayName: row.display_name, statusText: row.status_text };
+      const entry = { username: row.username, displayName: row.display_name, statusText: row.status_text, bio: row.bio };
 
       if (row.status === "accepted") {
         state.friends.push(entry);

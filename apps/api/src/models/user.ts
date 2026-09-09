@@ -178,6 +178,37 @@ export class UserRepository {
     return row?.status_text ?? null;
   }
 
+  setBio(userId: string, bio: string | null): void {
+    this.db.prepare("UPDATE users SET bio = ? WHERE id = ?").run(bio, userId);
+  }
+
+  getBio(userId: string): string | null {
+    const row = this.db.prepare("SELECT bio FROM users WHERE id = ?").get(userId) as
+      | { bio: string | null }
+      | undefined;
+    return row?.bio ?? null;
+  }
+
+  setBanner(userId: string, bytes: Uint8Array | null, mimeType: string | null, now = new Date()): void {
+    this.db
+      .prepare("UPDATE users SET banner = ?, banner_type = ?, banner_updated_at = ? WHERE id = ?")
+      .run(bytes, mimeType, bytes ? now.toISOString() : null, userId);
+  }
+
+  getBanner(username: string): { bytes: Uint8Array; mimeType: string; updatedAt: string } | undefined {
+    const row = this.db
+      .prepare("SELECT banner, banner_type, banner_updated_at FROM users WHERE username = ?")
+      .get(normalizeUsername(username)) as
+      | { banner: Uint8Array | null; banner_type: string | null; banner_updated_at: string | null }
+      | undefined;
+
+    if (!row?.banner || !row.banner_type) {
+      return undefined;
+    }
+
+    return { bytes: row.banner, mimeType: row.banner_type, updatedAt: row.banner_updated_at ?? "" };
+  }
+
   setAvatar(userId: string, bytes: Uint8Array | null, mimeType: string | null, now = new Date()): void {
     this.db
       .prepare("UPDATE users SET avatar = ?, avatar_type = ?, avatar_updated_at = ? WHERE id = ?")

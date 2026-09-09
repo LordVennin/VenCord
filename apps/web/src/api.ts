@@ -13,7 +13,7 @@ export type ApiGroup = {
 
 export type GroupRecipient = { username: string; devices: Array<{ id: string; hasBundle: boolean }> };
 
-export type FriendEntry = { username: string; displayName: string; statusText: string | null };
+export type FriendEntry = { username: string; displayName: string; statusText: string | null; bio: string | null };
 
 export type FriendState = {
   friends: FriendEntry[];
@@ -344,6 +344,52 @@ export class ApiClient {
 
   deleteAvatar(): Promise<{ ok: boolean }> {
     return this.request("DELETE", "/users/me/avatar");
+  }
+
+  setBio(bio: string): Promise<{ bio: string | null }> {
+    return this.request("PUT", "/users/me/bio", { bio });
+  }
+
+  getMyProfile(): Promise<{ statusText: string | null; bio: string | null }> {
+    return this.request("GET", "/me/profile");
+  }
+
+  async uploadBanner(bytes: Blob): Promise<void> {
+    const response = await fetch("/api/users/me/banner", {
+      method: "PUT",
+      headers: {
+        "Content-Type": bytes.type || "image/jpeg",
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+      body: bytes,
+    });
+
+    this.absorbRefreshedToken(response);
+
+    if (!response.ok) {
+      const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      throw new ApiError(
+        response.status,
+        typeof payload.code === "string" ? payload.code : "UNKNOWN",
+        typeof payload.message === "string" ? payload.message : "Banner upload failed."
+      );
+    }
+  }
+
+  deleteBanner(): Promise<{ ok: boolean }> {
+    return this.request("DELETE", "/users/me/banner");
+  }
+
+  async fetchBanner(username: string): Promise<Blob | null> {
+    const response = await fetch(`/api/users/${encodeURIComponent(username)}/banner`, {
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    return response.blob();
   }
 
   // Avatars need the bearer token, so they can't be plain <img src> URLs;
