@@ -293,6 +293,8 @@ async function startOrJoinCall(peer: ApiUser): Promise<void> {
 }
 let showAdminPanel = false;
 let showSettings = false;
+// Which settings tab is open; survives re-renders while the modal is up.
+let settingsTab = "appearance";
 // Narrow screens show one pane at a time: the contact list, or the open
 // conversation. This tracks which one the phone is currently looking at.
 let mobileShowChat = false;
@@ -2369,12 +2371,14 @@ async function renderMain(): Promise<void> {
         closeSettings();
       }
     });
+    // Tab nav fills in after the section content is built below.
+    const settingsTabs = el("div", { class: "settings-tabs" });
     settingsOverlay.append(
       el(
         "div",
         { class: "settings-modal" },
         el("div", { class: "settings-modal-header" }, el("h2", {}, "Settings"), closeButton),
-        settingsPanel
+        el("div", { class: "settings-body" }, settingsTabs, settingsPanel)
       )
     );
 
@@ -2684,36 +2688,92 @@ async function renderMain(): Promise<void> {
         });
     });
 
-    settingsPanel.append(
-      el("div", { class: "admin-title" }, "Appearance"),
-      appearanceRow,
-      el("div", { class: "admin-title" }, "Profile"),
-      el("div", { class: "profile-row" }, avatarPreview, uploadButton, removeAvatarButton, avatarInput),
-      statusInput,
-      profileStatus,
-      el("div", { class: "admin-title" }, "Notifications"),
-      el(
-        "label",
-        { class: "member-pick" },
-        previewToggle,
-        "Show message previews in notifications (this device)"
-      ),
-      el("div", { class: "admin-title" }, "Do not disturb"),
-      dndStatus,
-      dndButtons,
-      el("div", { class: "admin-title" }, "Audio & calls"),
-      audioSection,
-      el("div", { class: "admin-title" }, "Devices"),
-      deviceList,
-      el("div", { class: "admin-title" }, "Media storage"),
-      storageBar,
-      storageLine,
-      el("div", { class: "admin-title" }, "Change password"),
-      currentInput,
-      newInput,
-      saveButton,
-      passwordStatus
+    // --- Tab assembly -------------------------------------------------------
+    // One pane at a time instead of one endless column. Section content was
+    // all built above; each tab just mounts its slice.
+    const tabs: Array<{ id: string; icon: string; label: string; content: () => Node[] }> = [
+      {
+        id: "appearance",
+        icon: "🎨",
+        label: "Appearance",
+        content: () => [appearanceRow],
+      },
+      {
+        id: "profile",
+        icon: "👤",
+        label: "Profile",
+        content: () => [
+          el("div", { class: "settings-section-title" }, "Avatar"),
+          el("div", { class: "profile-row" }, avatarPreview, uploadButton, removeAvatarButton, avatarInput),
+          el("div", { class: "settings-section-title" }, "Status"),
+          statusInput,
+          profileStatus,
+        ],
+      },
+      {
+        id: "notifications",
+        icon: "🔔",
+        label: "Notifications",
+        content: () => [
+          el("label", { class: "member-pick" }, previewToggle, "Show message previews in notifications (this device)"),
+          el("div", { class: "settings-section-title" }, "Do not disturb"),
+          dndStatus,
+          dndButtons,
+        ],
+      },
+      {
+        id: "audio",
+        icon: "🎧",
+        label: "Audio & calls",
+        content: () => [audioSection],
+      },
+      {
+        id: "devices",
+        icon: "💻",
+        label: "Devices",
+        content: () => [deviceList],
+      },
+      {
+        id: "storage",
+        icon: "📦",
+        label: "Storage",
+        content: () => [storageBar, storageLine],
+      },
+      {
+        id: "account",
+        icon: "🔑",
+        label: "Account",
+        content: () => [
+          el("div", { class: "settings-section-title" }, "Change password"),
+          currentInput,
+          newInput,
+          saveButton,
+          passwordStatus,
+        ],
+      },
+    ];
+
+    if (!tabs.some((tab) => tab.id === settingsTab)) {
+      settingsTab = "appearance";
+    }
+
+    settingsTabs.append(
+      ...tabs.map((tab) => {
+        const button = el(
+          "button",
+          { class: `settings-tab${tab.id === settingsTab ? " active" : ""}` },
+          el("span", { class: "settings-tab-icon" }, tab.icon),
+          tab.label
+        );
+        button.addEventListener("click", () => {
+          settingsTab = tab.id;
+          void renderMain();
+        });
+        return button;
+      })
     );
+
+    settingsPanel.append(...tabs.find((tab) => tab.id === settingsTab)!.content());
   }
 
   const adminPanel = el("div", { class: "admin-panel" });
