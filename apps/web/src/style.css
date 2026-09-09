@@ -1602,6 +1602,20 @@ body[data-shell="rail"] .msg.mine.sticker-msg {
   align-self: flex-start;
 }
 
+/* Settings actions look like buttons, not stray text. */
+.settings-panel button.ghost {
+  background: var(--panel-raised);
+  border: 1px solid var(--edge);
+  color: var(--text);
+  border-radius: 6px;
+}
+
+.settings-panel button.ghost:hover {
+  background: var(--panel-raised);
+  border-color: var(--accent);
+  color: var(--text);
+}
+
 .settings-audio .call-devices {
   padding: 0;
 }
@@ -1869,9 +1883,30 @@ body[data-shell="rail"] .msg.mine.sticker-msg {
   flex-wrap: wrap;
 }
 
+/* The in-call controls are real pill buttons, not bare text. */
+.call-controls button.ghost {
+  background: var(--panel-raised);
+  border: 1px solid var(--edge);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 7px 13px;
+}
+
+.call-controls button.ghost:hover {
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel-raised));
+  color: var(--text);
+}
+
+.call-controls button.ghost.active {
+  background: var(--accent);
+  border-color: transparent;
+  color: #fff;
+}
+
 .call-controls button.danger {
   background: var(--danger);
   color: #fff;
+  border-radius: 8px;
 }
 
 .call-error {

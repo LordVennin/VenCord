@@ -2725,7 +2725,7 @@ async function renderMain(): Promise<void> {
     };
     buildThemeEditor();
 
-    const resetColors = el("button", { class: "ghost" }, "Reset colors to theme");
+    const resetColors = el("button", { class: "ghost" }, "Reset colors to default");
     resetColors.addEventListener("click", () => {
       rememberAppearance({ custom: {} });
       buildThemeEditor();
