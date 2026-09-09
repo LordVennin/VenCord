@@ -3287,30 +3287,15 @@ async function renderMain(): Promise<void> {
       .filter((contact) => Boolean(conversationMeta[contact.username]?.lastActivityAt) && !hidden.has(contact.username))
       .slice(0, 12);
 
-    // Your identity, status editor, and friend presence live in the band —
-    // Home is the place you'd look for them.
+    // Your identity and friend presence live in the band. The status shows
+    // read-only here — editing moved to Settings → Profile with the rest of
+    // the profile fields.
     const me = api.currentUser;
-    const statusInline = el("input", {
-      class: "status-inline",
-      placeholder: "Set a status — what are you up to?",
-      maxlength: "100",
-    }) as HTMLInputElement;
+    const statusInline = el("span", { class: "status-inline" });
     void store?.getValue<string>("myStatusText").then((cached) => {
-      if (cached && !statusInline.value) {
-        statusInline.value = cached;
+      if (cached) {
+        statusInline.textContent = `“${cached}”`;
       }
-    });
-    statusInline.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        statusInline.blur();
-      }
-    });
-    statusInline.addEventListener("blur", () => {
-      const next = statusInline.value.trim();
-      void api
-        .setStatus(next)
-        .then(() => store?.setValue("myStatusText", next))
-        .catch(() => {});
     });
 
     const onlineCount = friendState.friends.filter((friend) => onlineUsers.has(friend.username)).length;
@@ -3773,15 +3758,26 @@ async function renderMain(): Promise<void> {
 
       if (entry.direction === "out" && me) {
         withDaySeparators.push(
-          el("div", { class: "msg-row mine-row" }, renderEntry(entry), ringed(avatarEl(me.username, me.displayName, 30), true))
+          el(
+            "div",
+            { class: "msg-row mine-row" },
+            renderEntry(entry),
+            profileClickable(ringed(avatarEl(me.username, me.displayName, 30), true), me.username, me.displayName)
+          )
         );
       } else if (entry.direction === "in") {
         // Legacy group entries predating sender tracking have no name to
         // resolve an avatar from; they render bare rather than mislabeled.
         const sender = entry.sender ?? (activeGroup ? "" : activePeer!.username);
+        const senderDisplay = !activeGroup && sender === activePeer!.username ? activePeer!.displayName : sender;
         withDaySeparators.push(
           sender
-            ? el("div", { class: "msg-row" }, ringed(avatarEl(sender, sender, 30), onlineUsers.has(sender)), renderEntry(entry))
+            ? el(
+                "div",
+                { class: "msg-row" },
+                profileClickable(ringed(avatarEl(sender, sender, 30), onlineUsers.has(sender)), sender, senderDisplay),
+                renderEntry(entry)
+              )
             : renderEntry(entry)
         );
       } else {

@@ -47,11 +47,15 @@ body[data-theme="wine"] {
   min-height: 0;
 }
 
+/* Read-only status quote in the Home band (editing lives in Settings). */
 .status-inline {
   max-width: 300px;
-  border-radius: 999px;
-  padding: 7px 14px;
   font-size: 13px;
+  font-style: italic;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .presence-summary {
