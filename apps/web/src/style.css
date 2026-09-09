@@ -1404,6 +1404,39 @@ body[data-shell="rail"] .msg.mine.sticker-msg {
   margin-top: 0;
 }
 
+/* Theme editor: token pickers in a compact grid. */
+.theme-editor {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.theme-color {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--panel-raised);
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.theme-color.customized {
+  border-color: var(--accent);
+}
+
+.theme-color input[type="color"] {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+
 .settings-modal-header {
   display: flex;
   align-items: center;

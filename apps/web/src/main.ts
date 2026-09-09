@@ -73,7 +73,42 @@ const app = document.getElementById("app") as HTMLDivElement;
 // redesign's top bar + collapsible rail. CSS keys off body data attributes.
 // ---------------------------------------------------------------------------
 const APPEARANCE_KEY = "venpoint.appearance";
-type Appearance = { theme: "classic" | "wine"; shell: "classic" | "rail"; railOpen: boolean };
+type Appearance = {
+  theme: "classic" | "wine";
+  shell: "classic" | "rail";
+  railOpen: boolean;
+  custom: Record<string, string>;
+};
+
+// The user-editable slice of the palette. Every theme is just these tokens,
+// so custom colors are plain per-token overrides on top of the chosen theme.
+const CUSTOM_TOKENS: Array<[token: string, label: string]> = [
+  ["--bg", "Background"],
+  ["--panel", "Panels"],
+  ["--panel-raised", "Raised panels"],
+  ["--edge", "Borders"],
+  ["--accent", "Accent"],
+  ["--text", "Text"],
+  ["--text-muted", "Muted text"],
+  ["--band-a", "Chat band top"],
+  ["--band-b", "Chat band bottom"],
+];
+
+function sanitizeCustomColors(raw: unknown): Record<string, string> {
+  const custom: Record<string, string> = {};
+
+  if (raw && typeof raw === "object") {
+    for (const [token] of CUSTOM_TOKENS) {
+      const value = (raw as Record<string, unknown>)[token];
+
+      if (typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value)) {
+        custom[token] = value;
+      }
+    }
+  }
+
+  return custom;
+}
 
 function appearance(): Appearance {
   try {
@@ -82,9 +117,10 @@ function appearance(): Appearance {
       theme: parsed.theme === "wine" ? "wine" : "classic",
       shell: parsed.shell === "rail" ? "rail" : "classic",
       railOpen: parsed.railOpen !== false,
+      custom: sanitizeCustomColors(parsed.custom),
     };
   } catch {
-    return { theme: "classic", shell: "classic", railOpen: true };
+    return { theme: "classic", shell: "classic", railOpen: true, custom: {} };
   }
 }
 
@@ -103,6 +139,30 @@ function applyAppearance(): void {
   document.body.dataset.theme = current.theme;
   document.body.dataset.shell = current.shell;
   document.body.dataset.rail = current.railOpen ? "open" : "closed";
+  applyCustomColors(current.custom);
+}
+
+// Inline styles on <body> outrank the theme blocks, so overrides win no
+// matter which theme is underneath. Cleared first so a removed override
+// falls back to the theme's own value.
+function applyCustomColors(custom: Record<string, string>): void {
+  for (const [token] of CUSTOM_TOKENS) {
+    document.body.style.removeProperty(token);
+  }
+
+  document.body.style.removeProperty("--accent-hover");
+  document.body.style.removeProperty("--accent-soft");
+
+  for (const [token, value] of Object.entries(custom)) {
+    document.body.style.setProperty(token, value);
+  }
+
+  // Accent has two derived shades the themes tune by hand; derive them so a
+  // custom accent doesn't drag stale hover/soft colors along.
+  if (custom["--accent"]) {
+    document.body.style.setProperty("--accent-hover", `color-mix(in srgb, ${custom["--accent"]} 80%, #000)`);
+    document.body.style.setProperty("--accent-soft", `color-mix(in srgb, ${custom["--accent"]} 25%, #fff)`);
+  }
 }
 
 // Built-in games. Each opens in its own named window (clicking again
@@ -2447,6 +2507,40 @@ async function renderMain(): Promise<void> {
       el("div", { class: "meta" }, "Per-device. Layout applies on screens wider than a phone.")
     );
 
+    // Theme editor: per-token color pickers over the chosen theme. Edits
+    // preview live (inline styles beat the theme block) and persist on
+    // release; reset drops all overrides back to the theme.
+    const themeEditor = el("div", { class: "theme-editor" });
+    const buildThemeEditor = () => {
+      const current = appearance();
+      themeEditor.replaceChildren(
+        ...CUSTOM_TOKENS.map(([token, label]) => {
+          const effective =
+            current.custom[token] ?? getComputedStyle(document.body).getPropertyValue(token).trim();
+          const picker = el("input", { type: "color", value: effective }) as HTMLInputElement;
+          picker.addEventListener("input", () => {
+            applyCustomColors({ ...appearance().custom, [token]: picker.value });
+          });
+          picker.addEventListener("change", () => {
+            rememberAppearance({ custom: { ...appearance().custom, [token]: picker.value } });
+          });
+          return el(
+            "label",
+            { class: `theme-color${current.custom[token] ? " customized" : ""}` },
+            picker,
+            el("span", {}, label)
+          );
+        })
+      );
+    };
+    buildThemeEditor();
+
+    const resetColors = el("button", { class: "ghost" }, "Reset colors to theme");
+    resetColors.addEventListener("click", () => {
+      rememberAppearance({ custom: {} });
+      buildThemeEditor();
+    });
+
     // --- Audio & calls ------------------------------------------------------
     const audioSection = el("div", { class: "settings-audio" }, el("div", { class: "meta" }, "Loading audio devices…"));
 
@@ -2696,7 +2790,13 @@ async function renderMain(): Promise<void> {
         id: "appearance",
         icon: "🎨",
         label: "Appearance",
-        content: () => [appearanceRow],
+        content: () => [
+          appearanceRow,
+          el("div", { class: "settings-section-title" }, "Custom colors"),
+          themeEditor,
+          resetColors,
+          el("div", { class: "meta" }, "Yours alone, on this device — picks preview live and save when you let go."),
+        ],
       },
       {
         id: "profile",
