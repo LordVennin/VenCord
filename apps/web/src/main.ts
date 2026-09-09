@@ -3106,9 +3106,13 @@ async function renderMain(): Promise<void> {
           class: `attachment-preview${asSticker ? " sticker" : ""}`,
           alt: pointer.name,
           title: asSticker ? pointer.name : "Click to view full size",
+          // aspect-ratio rides along so the phone stylesheet (max-width:
+          // 100%; height: auto) still gets a fully reserved box before the
+          // bytes load — a collapsed box there shoved the chat off the
+          // bottom on every send/receive.
           style:
             displayScale !== null && pointer.width && pointer.height
-              ? `width: ${Math.max(1, Math.round(pointer.width * displayScale))}px; height: ${Math.max(1, Math.round(pointer.height * displayScale))}px`
+              ? `width: ${Math.max(1, Math.round(pointer.width * displayScale))}px; height: ${Math.max(1, Math.round(pointer.height * displayScale))}px; aspect-ratio: ${pointer.width} / ${pointer.height}`
               : asSticker
                 ? "height: 160px; width: 160px"
                 : "height: 180px; width: 240px",
