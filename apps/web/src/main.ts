@@ -277,6 +277,31 @@ function startPresencePolling(): void {
 let activeCalls: Record<string, number> = {};
 let activeCallsTimer: number | null = null;
 
+// A call announcement is authenticated E2EE from the caller, so the join
+// bar lights up from it INSTANTLY instead of waiting for the poll to see
+// the SFU room (caller connect time + server room cache + poll cadence
+// could stack to ~5s). Polling then confirms and takes over; an entry that
+// polls keep failing to confirm expires quietly (caller aborted).
+const ANNOUNCED_CALL_TTL_MS = 30_000;
+const ANNOUNCED_CALL_CONFIRM_GRACE_MS = 10_000;
+const announcedCalls: Record<string, number> = {};
+
+function liveCallParticipants(key: string): number | null {
+  const polled = activeCalls[key];
+
+  if (polled) {
+    return polled;
+  }
+
+  const announcedAt = announcedCalls[key];
+
+  if (announcedAt && Date.now() - announcedAt < ANNOUNCED_CALL_TTL_MS) {
+    return 1;
+  }
+
+  return null;
+}
+
 async function pollActiveCalls(): Promise<void> {
   if (!callsEnabled || !api.isAuthenticated) {
     return;
@@ -290,8 +315,23 @@ async function pollActiveCalls(): Promise<void> {
       next[call.conversation] = call.participants;
     }
 
+    // Reconcile announcements: confirmed ones hand over to polled state;
+    // ones the SFU still hasn't seen after the connect grace were aborted.
+    let droppedStaleAnnouncement = false;
+
+    for (const key of Object.keys(announcedCalls)) {
+      if (next[key]) {
+        delete announcedCalls[key];
+      } else if (Date.now() - announcedCalls[key] > ANNOUNCED_CALL_CONFIRM_GRACE_MS) {
+        delete announcedCalls[key];
+        droppedStaleAnnouncement = true;
+      }
+    }
+
     if (JSON.stringify(next) !== JSON.stringify(activeCalls)) {
       activeCalls = next;
+      await renderMain();
+    } else if (droppedStaleAnnouncement) {
       await renderMain();
     }
   } catch {
@@ -1759,9 +1799,18 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
             playRingChime();
           }
 
-          // Show the live-call bar promptly: staged polls straddle the
-          // server's cache window and the SFU registering the caller.
-          window.setTimeout(() => void pollActiveCalls(), 800);
+          // The authenticated announcement lights the join bar immediately;
+          // staged polls confirm it (they straddle the server's room cache
+          // and the caller's SFU connect) and take over the display.
+          announcedCalls[conversationKey] = Date.now();
+          window.setTimeout(() => {
+            // Drop the bar at TTL if polling never confirmed the room.
+            if (!activeCalls[conversationKey]) {
+              void renderMain();
+            }
+          }, ANNOUNCED_CALL_TTL_MS + 500);
+          void pollActiveCalls();
+          window.setTimeout(() => void pollActiveCalls(), 1200);
           window.setTimeout(() => void pollActiveCalls(), 2500);
           window.setTimeout(() => void pollActiveCalls(), 5000);
         } else if (payload.kind === "reaction") {
@@ -2776,7 +2825,7 @@ async function renderMain(): Promise<void> {
             ),
             ...(status ? [el("span", { class: "contact-status" }, status)] : [])
           ),
-          ...(activeCalls[contact.username]
+          ...(liveCallParticipants(contact.username)
             ? [el("span", { class: "call-mark", title: "Call in progress" }, "📞")]
             : []),
           ...(contactMuted ? [el("span", { class: "muted-mark", title: "Muted" }, "🔕")] : []),
@@ -3970,7 +4019,7 @@ async function renderMain(): Promise<void> {
         }
       });
 
-      const callStrip = activeCalls[key]
+      const callStrip = liveCallParticipants(key)
         ? el("div", { class: "home-card-call" }, "📞 Call in progress", el("span", { class: "home-card-join" }, "Join →"))
         : null;
 
@@ -4697,8 +4746,9 @@ async function renderMain(): Promise<void> {
       extras.push(callBar);
     }
 
-    // A call is live in this conversation and we're not in it: offer to join.
-    const liveHere = activeCalls[activePeer.username];
+    // A call is live in this conversation and we're not in it: offer to
+    // join. Fresh authenticated announcements count before polling confirms.
+    const liveHere = liveCallParticipants(activePeer.username);
 
     if (callsEnabled && liveHere && activeCallKey() !== activePeer.username) {
       const joinButton = el("button", {}, "Join");

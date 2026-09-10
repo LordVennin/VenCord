@@ -1652,8 +1652,10 @@ route("GET", "/push/public-key", ({ res }) => {
 // consent rules as messaging.
 // ---------------------------------------------------------------------------
 
-// Live rooms are polled by every open client; one 3-second cache keeps that
-// a single LiveKit round-trip regardless of how many clients ask.
+// Live rooms are polled by every open client; a short cache keeps that a
+// single LiveKit round-trip regardless of how many clients ask. 1.5s (was
+// 3s) halves the worst-case lag before a fresh call is visible without
+// meaningfully raising LiveKit chatter.
 let liveRoomsCache: { at: number; rooms: LiveRoom[] } = { at: 0, rooms: [] };
 
 async function getLiveRooms(): Promise<LiveRoom[]> {
@@ -1663,7 +1665,7 @@ async function getLiveRooms(): Promise<LiveRoom[]> {
     return [];
   }
 
-  if (Date.now() - liveRoomsCache.at > 3000) {
+  if (Date.now() - liveRoomsCache.at > 1500) {
     liveRoomsCache = { at: Date.now(), rooms: await fetchLiveRooms(config) };
   }
 
