@@ -24,6 +24,7 @@ import {
   type ReactionEmote,
 } from "./payload.ts";
 import { arrayBufferToBase64 } from "./b64.ts";
+import { guardRender } from "./pointer-guard.ts";
 import {
   activeCallKey,
   buildAudioSettings,
@@ -2810,6 +2811,12 @@ document.addEventListener("fullscreenchange", () => {
 });
 
 async function renderMain(): Promise<void> {
+  // A press in progress: rebuilding now would replace the element under
+  // the cursor and swallow the click. Queued and rerun after it completes.
+  if (guardRender("main", () => void renderMain())) {
+    return;
+  }
+
   // A fullscreened stream must not be yanked out of fullscreen by an
   // unrelated re-render (a message, a status change, a presence tick):
   // moving the fullscreen element exits fullscreen. Defer until exit.

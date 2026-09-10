@@ -1,4 +1,5 @@
 import { LocalAudioTrack, RemoteAudioTrack, Room, RoomEvent, ScreenSharePresets, Track } from "livekit-client";
+import { guardRender } from "./pointer-guard.ts";
 
 // Voice calls through the LiveKit SFU. This module owns all call state and
 // renders its own DOM subtree: speaking indicators and track changes update
@@ -1800,6 +1801,12 @@ async function rebuildDevicesSlot(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 function refreshBar(): void {
+  // Speaker changes fire constantly mid-call; rebuilding the bar during a
+  // press swallowed clicks on Mute/Share ("takes two clicks"). Defer.
+  if (guardRender("callbar", refreshBar)) {
+    return;
+  }
+
   if (!mountedBar?.isConnected || !active || !chipsSlot || !controlsSlot || !hooks) {
     return;
   }
