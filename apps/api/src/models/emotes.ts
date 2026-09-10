@@ -6,9 +6,12 @@ import type { DatabaseSync } from "node:sqlite";
 // tight quotas instead of the TTL'd blob store. Images are stored as the
 // server receives them (same trust boundary as avatars): sends of an emote
 // still travel as ordinary end-to-end encrypted attachments.
-export const MAX_EMOTE_BYTES = 512 * 1024;
+// 2MB per emote: animated GIFs can't be downscaled without freezing them,
+// and real-world GIFs are typically 1-2MB — the original 512KB cap made
+// GIF emotes effectively impossible.
+export const MAX_EMOTE_BYTES = 2 * 1024 * 1024;
 export const MAX_EMOTES_PER_USER = 80;
-export const MAX_EMOTE_TOTAL_BYTES_PER_USER = 12 * 1024 * 1024;
+export const MAX_EMOTE_TOTAL_BYTES_PER_USER = 32 * 1024 * 1024;
 export const MAX_EMOTE_NAME_LENGTH = 32;
 export const EMOTE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
@@ -52,7 +55,7 @@ export class EmoteRepository {
 
   create(userId: string, name: string, mimeType: string, bytes: Uint8Array): EmoteSummary {
     if (bytes.length > MAX_EMOTE_BYTES) {
-      throw new EmoteQuotaError(`Emotes are limited to ${Math.round(MAX_EMOTE_BYTES / 1024)} KB each.`);
+      throw new EmoteQuotaError(`Emotes are limited to ${Math.round(MAX_EMOTE_BYTES / 1024 / 1024)} MB each.`);
     }
 
     const existing = this.db

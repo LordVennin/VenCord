@@ -2344,7 +2344,7 @@ function clearStagedAttachments(): void {
 // a sticker flag so it renders compactly.
 // ---------------------------------------------------------------------------
 
-const MAX_EMOTE_UPLOAD_BYTES = 512 * 1024;
+const MAX_EMOTE_UPLOAD_BYTES = 2 * 1024 * 1024;
 let emotePickerOpen = false;
 let emoteLibrary: EmoteSummary[] | null = null;
 const emoteUrlCache = new Map<string, string>();
@@ -2416,6 +2416,58 @@ async function prepareEmoteUpload(file: File): Promise<{ bytes: ArrayBuffer; mim
   return { bytes: await blob.arrayBuffer(), mimeType: "image/webp" };
 }
 
+// In-app replacement for window.prompt — Electron doesn't implement it, so
+// any prompt-based flow silently breaks in the desktop shell. Resolves the
+// typed string on OK/Enter, null on Cancel/Escape/backdrop.
+function appPrompt(message: string, defaultValue = ""): Promise<string | null> {
+  return new Promise((resolvePrompt) => {
+    const input = el("input", { class: "app-dlg-input", value: defaultValue }) as HTMLInputElement;
+    const cancelButton = el("button", { class: "ghost" }, "Cancel");
+    const okButton = el("button", {}, "OK");
+    const overlay = el(
+      "div",
+      { class: "app-dlg-overlay" },
+      el(
+        "div",
+        { class: "app-dlg" },
+        el("div", { class: "app-dlg-msg" }, message),
+        input,
+        el("div", { class: "app-dlg-actions" }, cancelButton, okButton)
+      )
+    );
+
+    const close = (value: string | null) => {
+      document.removeEventListener("keydown", onKey, true);
+      overlay.remove();
+      resolvePrompt(value);
+    };
+
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        event.preventDefault();
+        close(null);
+      } else if (event.key === "Enter") {
+        event.stopPropagation();
+        event.preventDefault();
+        close(input.value);
+      }
+    };
+
+    overlay.addEventListener("mousedown", (event) => {
+      if (event.target === overlay) {
+        close(null);
+      }
+    });
+    cancelButton.addEventListener("click", () => close(null));
+    okButton.addEventListener("click", () => close(input.value));
+    document.addEventListener("keydown", onKey, true);
+    document.body.append(overlay);
+    input.focus();
+    input.select();
+  });
+}
+
 function openEmoteMenu(emote: EmoteSummary, x: number, y: number): void {
   closeImageMenu();
   const status = el("div", { class: "meta" });
@@ -2439,7 +2491,7 @@ function openEmoteMenu(emote: EmoteSummary, x: number, y: number): void {
     "div",
     { class: "image-menu" },
     item("Rename", async () => {
-      const name = window.prompt("Rename emote", emote.name)?.trim();
+      const name = (await appPrompt("Rename emote", emote.name))?.trim();
 
       if (!name) {
         return;

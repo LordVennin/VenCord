@@ -556,7 +556,7 @@ test("emote library: per-account CRUD with quotas and byte-exact reads", async (
   const oversize = await fetch(`${API_BASE}/me/emotes?name=big`, {
     method: "POST",
     headers: { "Content-Type": "image/gif", Authorization: `Bearer ${ursa.token}` },
-    body: new Uint8Array(512 * 1024 + 1),
+    body: new Uint8Array(2 * 1024 * 1024 + 1),
   });
   assert.equal(oversize.status, 413);
 
