@@ -12,9 +12,13 @@ __DOMAIN__ {
 
 	# Built-in games are static sites cloned from their own repos (the game
 	# repo stays the source of truth; update.sh pulls it). Served directly
-	# by Caddy — the Node process never sees game traffic.
+	# by Caddy — the Node process never sees game traffic. no-cache makes
+	# every load revalidate against the ETag (a cheap 304 when unchanged),
+	# so game fixes reach clients on the next window open instead of
+	# whenever Chromium's heuristic cache feels like expiring.
 	handle_path /games/mtg/* {
 		root * /opt/venpoint/games/mtg
+		header Cache-Control "no-cache"
 		file_server
 	}
 
