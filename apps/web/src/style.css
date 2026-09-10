@@ -292,7 +292,6 @@ body[data-shell="rail"][data-rail="closed"] .sidebar {
 
 .home-band .status-inline {
   max-width: 300px;
-  background: var(--panel);
 }
 
 .home-band .presence-summary {
@@ -1471,6 +1470,129 @@ body[data-shell="rail"] .msg.mine.sticker-msg {
   border-radius: 12px;
   overflow: hidden;
   box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+}
+
+/* Two-column profile view: identity left, content right. --pa is the
+   owner's accent color when they've set one. */
+.profile-card.two-col {
+  width: min(640px, calc(100vw - 32px));
+}
+
+.profile-card.accented {
+  border-color: color-mix(in srgb, var(--pa) 55%, var(--edge));
+}
+
+.profile-card.accented .profile-banner {
+  background: linear-gradient(120deg, var(--pa), color-mix(in srgb, var(--pa) 45%, #000));
+  background-size: cover;
+  background-position: center;
+}
+
+.profile-card.accented .profile-names b {
+  color: var(--pa);
+}
+
+.profile-columns {
+  display: flex;
+  gap: 20px;
+  padding: 46px 20px 18px;
+}
+
+.profile-card.two-col .profile-body {
+  padding: 0;
+}
+
+.profile-left {
+  width: 200px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.profile-right {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.profile-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.profile-field {
+  display: flex;
+  gap: 10px;
+  font-size: 13px;
+  background: var(--panel-raised);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+
+.profile-field-label {
+  color: var(--text-muted);
+  font-weight: 700;
+  min-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.profile-field-value {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .profile-columns {
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .profile-left {
+    width: auto;
+  }
+}
+
+/* Accent-tinted name flags in chats. */
+.msg-author.accented {
+  color: var(--acc);
+}
+
+body[data-shell="rail"] .msg-author.accented {
+  color: var(--text);
+  background: color-mix(in srgb, var(--acc) 28%, var(--panel-raised));
+  border-color: color-mix(in srgb, var(--acc) 55%, var(--edge));
+}
+
+/* Settings editors for accent + info fields. */
+.accent-picker {
+  width: 44px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.field-row {
+  display: flex;
+  gap: 8px;
+  max-width: 400px;
+}
+
+/* Outranks the settings-panel width:100% default on inputs. */
+.settings-panel .field-row input.field-label {
+  width: 130px;
+  flex-shrink: 0;
+}
+
+.settings-panel .field-row input.field-value {
+  flex: 1;
+  width: auto;
 }
 
 .profile-banner {

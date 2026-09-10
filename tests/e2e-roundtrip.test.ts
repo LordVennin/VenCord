@@ -458,6 +458,50 @@ test("profile bio and banner: friend-visible, limits enforced, ETag reads", asyn
   });
   assert.equal(revalidated.status, 304);
 
+  // Accent + custom fields round-trip to the friend listing.
+  await zola.api.request("PUT", "/users/me/accent", { accent: "#A1B2C3" });
+  await zola.api.request("PUT", "/users/me/fields", {
+    fields: [
+      { label: "Timezone", value: "CST" },
+      { label: "Favorite deck", value: "Grixis nonsense" },
+    ],
+  });
+  const refreshed = await zeke.api.request("GET", "/friends");
+  const zolaAgain = (
+    refreshed.friends as Array<{ username: string; accentColor: string | null; fields: Array<{ label: string; value: string }> }>
+  ).find((entry) => entry.username === "zola");
+  assert.equal(zolaAgain?.accentColor, "#A1B2C3");
+  assert.deepEqual(zolaAgain?.fields, [
+    { label: "Timezone", value: "CST" },
+    { label: "Favorite deck", value: "Grixis nonsense" },
+  ]);
+
+  // Bad accent, too many fields, oversize labels: refused.
+  for (const bad of [
+    ["/users/me/accent", { accent: "red" }],
+    ["/users/me/fields", { fields: Array.from({ length: 5 }, (_, i) => ({ label: `l${i}`, value: "v" })) }],
+    ["/users/me/fields", { fields: [{ label: "x".repeat(25), value: "v" }] }],
+  ] as const) {
+    let refused: unknown;
+    try {
+      await zola.api.request("PUT", bad[0], bad[1]);
+    } catch (error) {
+      refused = error;
+    }
+    assert.equal((refused as { status: number }).status, 400, `expected 400 for ${JSON.stringify(bad[1])}`);
+  }
+
+  // GIFs are accepted for banners and avatars (animated profiles).
+  const gifBytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0]);
+  for (const path of ["/users/me/banner", "/users/me/avatar"]) {
+    const gifPut = await fetch(`${API_BASE}${path}`, {
+      method: "PUT",
+      headers: { "Content-Type": "image/gif", Authorization: `Bearer ${zola.token}` },
+      body: gifBytes,
+    });
+    assert.equal(gifPut.status, 200, `gif upload to ${path}`);
+  }
+
   // Delete restores the 404 baseline.
   await zola.api.request("DELETE", "/users/me/banner");
   const gone = await fetch(`${API_BASE}/users/zola/banner`, {
@@ -982,9 +1026,10 @@ test("profiles: status text and avatars roundtrip with sane limits", async () =>
   // Unauthenticated fetches are refused; wrong types and giants are rejected.
   const anonymous = await fetch(`${API_BASE}/users/paolo/avatar`);
   assert.equal(anonymous.status, 401);
+  // SVG stays rejected (scriptable); GIF became legitimate for animation.
   const wrongType = await fetch(`${API_BASE}/users/me/avatar`, {
     method: "PUT",
-    headers: { "Content-Type": "image/gif", Authorization: `Bearer ${paolo.token}` },
+    headers: { "Content-Type": "image/svg+xml", Authorization: `Bearer ${paolo.token}` },
     body: png,
   });
   assert.equal(wrongType.status, 400);

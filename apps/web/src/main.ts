@@ -790,6 +790,28 @@ function invalidateBanner(username: string): void {
   });
 }
 
+// Animated profile images (GIF / animated WebP) keep their original bytes:
+// a canvas resize would freeze them on the first frame. Stills go through
+// the usual downscale.
+async function prepareProfileImage(
+  file: File,
+  resize: (file: File) => Promise<Blob>,
+  capBytes: number,
+  what: string
+): Promise<Blob> {
+  const raw = await file.arrayBuffer();
+
+  if (isAnimatedImage(file.type, raw)) {
+    if (raw.byteLength > capBytes) {
+      throw new Error(`Animated ${what}s can't be shrunk without losing the animation — keep them under ${formatFileSize(capBytes)}.`);
+    }
+
+    return new Blob([raw], { type: file.type });
+  }
+
+  return resize(file);
+}
+
 // Cover-crop to a wide 3:1 strip — banner uploads stay small like avatars.
 async function resizeBanner(file: File): Promise<Blob> {
   const bitmap = await createImageBitmap(file);
@@ -844,6 +866,17 @@ async function fileToWallpaper(file: File): Promise<string> {
 // ---------------------------------------------------------------------------
 
 let profileOverlay: HTMLElement | null = null;
+// Own accent color, mirrored locally so the "you" name flag can tint
+// without a lookup (friends' accents come from the friends listing).
+let myAccent: string | null = null;
+
+function accentFor(username: string): string | null {
+  if (username === api.currentUser?.username) {
+    return myAccent;
+  }
+
+  return friendState.friends.find((entry) => entry.username === username)?.accentColor ?? null;
+}
 
 function closeProfileCard(): void {
   profileOverlay?.remove();
@@ -876,23 +909,49 @@ function openProfileCard(username: string, displayName: string): void {
 
   const statusLine = el("div", { class: "peer-status profile-status-line" });
   const bioLine = el("div", { class: "profile-bio" });
-  const fillText = (statusText: string | null, bio: string | null) => {
+  const fieldsList = el("div", { class: "profile-fields" });
+  const card = el("div", { class: "profile-card two-col" });
+  const fillText = (
+    statusText: string | null,
+    bio: string | null,
+    accent: string | null,
+    fields: Array<{ label: string; value: string }>
+  ) => {
     statusLine.textContent = statusText ? `“${statusText}”` : "";
     statusLine.hidden = !statusText;
     bioLine.textContent = bio ?? "";
     bioLine.hidden = !bio;
+    fieldsList.replaceChildren(
+      ...fields.map((field) =>
+        el(
+          "div",
+          { class: "profile-field" },
+          el("span", { class: "profile-field-label" }, field.label),
+          el("span", { class: "profile-field-value" }, field.value)
+        )
+      )
+    );
+    fieldsList.hidden = fields.length === 0;
+
+    if (accent) {
+      card.style.setProperty("--pa", accent);
+      card.classList.add("accented");
+    }
   };
 
   if (isMe) {
-    fillText(null, null);
+    fillText(null, null, myAccent, []);
     void api
       .getMyProfile()
-      .then(({ statusText, bio }) => fillText(statusText, bio))
+      .then(({ statusText, bio, accentColor, fields }) => {
+        myAccent = accentColor;
+        fillText(statusText, bio, accentColor, fields);
+      })
       .catch(() => {});
   } else {
-    // Group co-members who aren't friends share no bio — the card stays
-    // name-and-avatar only, which is exactly what they've shared.
-    fillText(friend?.statusText ?? null, friend?.bio ?? null);
+    // Group co-members who aren't friends share no bio/fields — the card
+    // stays name-and-avatar only, which is exactly what they've shared.
+    fillText(friend?.statusText ?? null, friend?.bio ?? null, friend?.accentColor ?? null, friend?.fields ?? []);
   }
 
   const actions = el("div", { class: "profile-actions" });
@@ -915,19 +974,21 @@ function openProfileCard(username: string, displayName: string): void {
     actions.append(messageButton);
   }
 
-  const card = el(
-    "div",
-    { class: "profile-card" },
+  card.append(
     banner,
     avatar,
     el(
       "div",
-      { class: "profile-body" },
-      el("div", { class: "profile-names" }, el("b", {}, displayName), el("span", { class: "meta" }, `@${username}`)),
-      el("div", { class: `meta profile-presence ${online ? "on" : "off"}` }, online ? "● Online" : "○ Offline"),
-      statusLine,
-      bioLine,
-      actions
+      { class: "profile-columns" },
+      el(
+        "div",
+        { class: "profile-left" },
+        el("div", { class: "profile-names" }, el("b", {}, displayName), el("span", { class: "meta" }, `@${username}`)),
+        el("div", { class: `meta profile-presence ${online ? "on" : "off"}` }, online ? "● Online" : "○ Offline"),
+        statusLine,
+        actions
+      ),
+      el("div", { class: "profile-right" }, bioLine, fieldsList)
     )
   );
 
@@ -949,6 +1010,49 @@ function profileClickable(avatar: HTMLElement, username: string, displayName: st
     openProfileCard(username, displayName);
   });
   return avatar;
+}
+
+// ---------------------------------------------------------------------------
+// Hardware/browser Back as in-app navigation. The app is one page with no
+// router, so a real back-navigation falls off the history stack — in an
+// installed Android PWA that lands on a dead black document. Keep one
+// sentinel entry armed and translate every Back press into closing the
+// topmost thing instead (overlay → settings → chat → stay on the list).
+// ---------------------------------------------------------------------------
+
+function handleAppBack(): void {
+  if (profileOverlay) {
+    closeProfileCard();
+    return;
+  }
+
+  if (showSettings) {
+    showSettings = false;
+    void renderMain();
+    return;
+  }
+
+  if (activePeer && mobileShowChat) {
+    mobileShowChat = false;
+    void renderMain();
+    return;
+  }
+
+  // Conversation list / Home: nowhere further back to go — stay put. The
+  // OS home gesture is the way to leave the app.
+}
+
+try {
+  history.replaceState({ venpoint: "root" }, "");
+  history.pushState({ venpoint: "app" }, "");
+  window.addEventListener("popstate", () => {
+    handleAppBack();
+    // Re-arm the sentinel so the NEXT back press lands here again instead
+    // of leaving the document.
+    history.pushState({ venpoint: "app" }, "");
+  });
+} catch {
+  // Some embedders restrict history manipulation; the app works without it.
 }
 
 function getInstallationId(): string {
@@ -2944,7 +3048,7 @@ async function renderMain(): Promise<void> {
 
       void (async () => {
         try {
-          const resized = await resizeAvatar(file);
+          const resized = await prepareProfileImage(file, resizeAvatar, 256 * 1024, "avatar");
           await api.uploadAvatar(resized);
           invalidateAvatar(me.username);
           profileNotice = "Avatar updated.";
@@ -2984,10 +3088,56 @@ async function renderMain(): Promise<void> {
         bioInput.value = cached;
       }
     });
+    // --- Accent color -------------------------------------------------------
+    const accentPicker = el("input", { type: "color", class: "accent-picker", value: myAccent ?? "#5865f2" }) as HTMLInputElement;
+    accentPicker.addEventListener("change", () => {
+      void api
+        .setAccent(accentPicker.value)
+        .then(() => {
+          myAccent = accentPicker.value;
+          profileStatus.textContent = "Accent saved.";
+        })
+        .catch((error) => {
+          profileStatus.textContent = error instanceof Error ? error.message : "Could not save the accent.";
+        });
+    });
+    const clearAccentButton = el("button", { class: "ghost" }, "Clear accent");
+    clearAccentButton.addEventListener("click", () => {
+      void api
+        .setAccent(null)
+        .then(() => {
+          myAccent = null;
+          profileStatus.textContent = "Accent cleared.";
+        })
+        .catch((error) => {
+          profileStatus.textContent = error instanceof Error ? error.message : "Could not clear the accent.";
+        });
+    });
+
+    // --- Custom info fields (label / value rows, Steam-style) ---------------
+    const fieldRows = Array.from({ length: 4 }, () => ({
+      label: el("input", { class: "field-label", maxlength: "24", placeholder: "label" }) as HTMLInputElement,
+      value: el("input", { class: "field-value", maxlength: "80", placeholder: "value" }) as HTMLInputElement,
+    }));
+    const saveFieldsButton = el("button", { class: "ghost" }, "Save fields");
+    saveFieldsButton.addEventListener("click", () => {
+      const fields = fieldRows
+        .map((row) => ({ label: row.label.value.trim(), value: row.value.value.trim() }))
+        .filter((field) => field.label || field.value);
+      void api
+        .setProfileFields(fields)
+        .then(({ fields: saved }) => {
+          profileStatus.textContent = saved.length > 0 ? "Fields saved." : "Fields cleared.";
+        })
+        .catch((error) => {
+          profileStatus.textContent = error instanceof Error ? error.message : "Could not save the fields.";
+        });
+    });
+
     // Server truth fills anything the local cache doesn't have (fresh device).
     void api
       .getMyProfile()
-      .then(({ statusText, bio }) => {
+      .then(({ statusText, bio, accentColor, fields }) => {
         if (bio && !bioInput.value) {
           bioInput.value = bio;
         }
@@ -2995,6 +3145,21 @@ async function renderMain(): Promise<void> {
         if (statusText && !statusInput.value) {
           statusInput.value = statusText;
         }
+
+        myAccent = accentColor;
+
+        if (accentColor) {
+          accentPicker.value = accentColor;
+        }
+
+        fields.forEach((field, index) => {
+          const row = fieldRows[index];
+
+          if (row && !row.label.value && !row.value.value) {
+            row.label.value = field.label;
+            row.value.value = field.value;
+          }
+        });
       })
       .catch(() => {});
 
@@ -3024,7 +3189,7 @@ async function renderMain(): Promise<void> {
 
       void (async () => {
         try {
-          const resized = await resizeBanner(file);
+          const resized = await prepareProfileImage(file, resizeBanner, 1024 * 1024, "banner");
           await api.uploadBanner(resized);
           invalidateBanner(me.username);
           profileNotice = "Banner updated.";
@@ -3123,10 +3288,17 @@ async function renderMain(): Promise<void> {
           el("div", { class: "settings-section-title" }, "Banner"),
           el("div", { class: "profile-row" }, bannerButton, removeBannerButton, bannerInput),
           el("div", { class: "meta" }, "A wide image across your profile card and behind your widget on friends' Home screens."),
+          el("div", { class: "settings-section-title" }, "Accent color"),
+          el("div", { class: "profile-row" }, accentPicker, clearAccentButton),
+          el("div", { class: "meta" }, "Tints your profile card and your name flag in chats."),
           el("div", { class: "settings-section-title" }, "Status"),
           statusInput,
           el("div", { class: "settings-section-title" }, "Bio"),
           bioInput,
+          el("div", { class: "settings-section-title" }, "Info fields"),
+          ...fieldRows.map((row) => el("div", { class: "field-row" }, row.label, row.value)),
+          saveFieldsButton,
+          el("div", { class: "meta" }, "Up to four label / value rows on your profile — favorite deck, timezone, anything."),
           profileStatus,
         ],
       },
@@ -3522,13 +3694,23 @@ async function renderMain(): Promise<void> {
     const renderEntry = (entry: HistoryEntry): HTMLElement => {
       // Author and time as separate spans: classic renders them inline as
       // before; the rail shell styles the author as a name-tag flag.
+      const authorUsername = entry.direction === "out" ? api.currentUser?.username ?? "" : entry.sender ?? activePeer!.username;
+      const authorFlag = el("span", { class: "msg-author" }, entry.direction === "out" ? "you" : authorUsername);
+      const authorAccent = accentFor(authorUsername);
+
+      if (authorAccent) {
+        // The sender's profile accent tints their name flag.
+        authorFlag.style.setProperty("--acc", authorAccent);
+        authorFlag.classList.add("accented");
+      }
+
       const bubble = el(
         "div",
         { class: `msg${entry.direction === "out" ? " mine" : ""}${entry.failed ? " failed" : ""}` },
         el(
           "div",
           { class: "meta msg-head" },
-          el("span", { class: "msg-author" }, entry.direction === "out" ? "you" : entry.sender ?? activePeer!.username),
+          authorFlag,
           el("span", { class: "msg-time" }, new Date(entry.at).toLocaleTimeString())
         )
       );
@@ -4559,6 +4741,14 @@ async function bootstrapSession(): Promise<void> {
 
   void pollPresence();
   startPresencePolling();
+
+  // Own accent tints the "you" name flag; fetched once per login.
+  void api
+    .getMyProfile()
+    .then((profile) => {
+      myAccent = profile.accentColor;
+    })
+    .catch(() => {});
 
   // Admin status is discovered, not stored: the only signal is whether the
   // admin API answers, so a non-admin never sees the panel exists.

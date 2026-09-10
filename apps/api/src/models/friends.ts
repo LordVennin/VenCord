@@ -8,7 +8,25 @@ import type { DatabaseSync } from "node:sqlite";
 // cancel, and unfriend all at once — re-requesting afterwards is allowed and
 // rate limiting curbs abuse of that.
 
-type FriendEntry = { username: string; displayName: string; statusText: string | null; bio: string | null };
+type FriendEntry = {
+  username: string;
+  displayName: string;
+  statusText: string | null;
+  bio: string | null;
+  accentColor: string | null;
+  fields: Array<{ label: string; value: string }>;
+};
+
+function parseFields(raw: string | null): Array<{ label: string; value: string }> {
+  try {
+    const parsed = JSON.parse(raw ?? "[]");
+    return Array.isArray(parsed)
+      ? parsed.filter((entry) => entry && typeof entry.label === "string" && typeof entry.value === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
 
 export type FriendState = {
   friends: FriendEntry[];
@@ -114,7 +132,7 @@ export class FriendRepository {
   listFor(userId: string): FriendState {
     const rows = this.db
       .prepare(
-        `SELECT f.status, f.requested_by, u.username, u.display_name, u.status_text, u.bio
+        `SELECT f.status, f.requested_by, u.username, u.display_name, u.status_text, u.bio, u.accent_color, u.profile_fields
          FROM friendships f
          JOIN users u ON u.id = CASE WHEN f.user_low_id = ? THEN f.user_high_id ELSE f.user_low_id END
          WHERE f.user_low_id = ? OR f.user_high_id = ?
@@ -127,12 +145,21 @@ export class FriendRepository {
       display_name: string;
       status_text: string | null;
       bio: string | null;
+      accent_color: string | null;
+      profile_fields: string | null;
     }>;
 
     const state: FriendState = { friends: [], incoming: [], outgoing: [] };
 
     for (const row of rows) {
-      const entry = { username: row.username, displayName: row.display_name, statusText: row.status_text, bio: row.bio };
+      const entry = {
+        username: row.username,
+        displayName: row.display_name,
+        statusText: row.status_text,
+        bio: row.bio,
+        accentColor: row.accent_color,
+        fields: parseFields(row.profile_fields),
+      };
 
       if (row.status === "accepted") {
         state.friends.push(entry);

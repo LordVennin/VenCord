@@ -75,6 +75,13 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     db.exec("ALTER TABLE users ADD COLUMN banner_updated_at TEXT;");
   }
 
+  // Profile v2: a personal accent color and free-form label/value fields
+  // (stored as a JSON array, validated at the route).
+  if (!userColumns.some((column) => column.name === "accent_color")) {
+    db.exec("ALTER TABLE users ADD COLUMN accent_color TEXT;");
+    db.exec("ALTER TABLE users ADD COLUMN profile_fields TEXT;");
+  }
+
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_devices_user ON devices (user_id);
   `);

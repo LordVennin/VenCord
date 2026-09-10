@@ -13,7 +13,16 @@ export type ApiGroup = {
 
 export type GroupRecipient = { username: string; devices: Array<{ id: string; hasBundle: boolean }> };
 
-export type FriendEntry = { username: string; displayName: string; statusText: string | null; bio: string | null };
+export type ProfileField = { label: string; value: string };
+
+export type FriendEntry = {
+  username: string;
+  displayName: string;
+  statusText: string | null;
+  bio: string | null;
+  accentColor: string | null;
+  fields: ProfileField[];
+};
 
 export type FriendState = {
   friends: FriendEntry[];
@@ -350,7 +359,20 @@ export class ApiClient {
     return this.request("PUT", "/users/me/bio", { bio });
   }
 
-  getMyProfile(): Promise<{ statusText: string | null; bio: string | null }> {
+  setAccent(accent: string | null): Promise<{ accent: string | null }> {
+    return this.request("PUT", "/users/me/accent", { accent: accent ?? "" });
+  }
+
+  setProfileFields(fields: ProfileField[]): Promise<{ fields: ProfileField[] }> {
+    return this.request("PUT", "/users/me/fields", { fields });
+  }
+
+  getMyProfile(): Promise<{
+    statusText: string | null;
+    bio: string | null;
+    accentColor: string | null;
+    fields: ProfileField[];
+  }> {
     return this.request("GET", "/me/profile");
   }
 

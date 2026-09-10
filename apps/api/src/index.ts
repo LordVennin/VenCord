@@ -243,7 +243,12 @@ const AVATAR_UPLOADS_PER_HOUR = envLimit("RATE_LIMIT_AVATAR_UPLOADS_PER_HOUR", 1
 const MAX_AVATAR_BYTES = 256 * 1024;
 const MAX_BANNER_BYTES = 1024 * 1024;
 const MAX_BIO_LENGTH = 400;
-const AVATAR_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+const MAX_PROFILE_FIELDS = 4;
+const MAX_FIELD_LABEL_LENGTH = 24;
+const MAX_FIELD_VALUE_LENGTH = 80;
+// GIF joined for animated avatars/banners; the client keeps animated
+// originals instead of canvas-resizing them (which would freeze them).
+const AVATAR_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const MAX_STATUS_LENGTH = 100;
 
 const rateBuckets = new Map<string, number[]>();
@@ -1001,7 +1006,89 @@ route("GET", "/me/profile", ({ req, res }) => {
     return;
   }
 
-  sendJson(res, 200, { statusText: users.getStatusText(session.userId), bio: users.getBio(session.userId) });
+  const extras = users.getProfileExtras(session.userId);
+  let fields: Array<{ label: string; value: string }> = [];
+
+  try {
+    const parsed = JSON.parse(extras.fieldsJson ?? "[]");
+    fields = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    fields = [];
+  }
+
+  sendJson(res, 200, {
+    statusText: users.getStatusText(session.userId),
+    bio: users.getBio(session.userId),
+    accentColor: extras.accentColor,
+    fields,
+  });
+});
+
+// Accent color: a single hex the profile card and name flags tint with.
+route("PUT", "/users/me/accent", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const body = asRecord(await readJsonBody(req));
+  const raw = typeof body.accent === "string" ? body.accent.trim() : "";
+
+  if (raw && !/^#[0-9a-f]{6}$/i.test(raw)) {
+    throw new HttpError(400, "BAD_ACCENT", "Accent must be a #rrggbb color.");
+  }
+
+  users.setAccentColor(session.userId, raw || null);
+  notifyFriendsOfProfileChange(session.userId, session.username);
+  sendJson(res, 200, { accent: raw || null });
+});
+
+// Free-form profile fields: up to 4 short label/value rows.
+route("PUT", "/users/me/fields", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const body = asRecord(await readJsonBody(req));
+
+  if (!Array.isArray(body.fields) || body.fields.length > MAX_PROFILE_FIELDS) {
+    throw new HttpError(400, "BAD_FIELDS", `Fields must be a list of at most ${MAX_PROFILE_FIELDS} entries.`);
+  }
+
+  const fields: Array<{ label: string; value: string }> = [];
+
+  for (const entry of body.fields) {
+    const record = asRecord(entry);
+    const label = typeof record.label === "string" ? record.label.trim() : "";
+    const value = typeof record.value === "string" ? record.value.trim() : "";
+
+    if (!label && !value) {
+      continue; // blank rows are simply dropped
+    }
+
+    if (
+      !label ||
+      !value ||
+      label.length > MAX_FIELD_LABEL_LENGTH ||
+      value.length > MAX_FIELD_VALUE_LENGTH ||
+      /[\u0000-\u001F\u007F]/.test(label + value)
+    ) {
+      throw new HttpError(
+        400,
+        "BAD_FIELDS",
+        `Each field needs a label (max ${MAX_FIELD_LABEL_LENGTH} chars) and a value (max ${MAX_FIELD_VALUE_LENGTH} chars), no control characters.`
+      );
+    }
+
+    fields.push({ label, value });
+  }
+
+  users.setProfileFields(session.userId, fields.length > 0 ? JSON.stringify(fields) : null);
+  notifyFriendsOfProfileChange(session.userId, session.username);
+  sendJson(res, 200, { fields });
 });
 
 route("PUT", "/users/me/banner", async ({ req, res }) => {

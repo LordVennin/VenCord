@@ -189,6 +189,21 @@ export class UserRepository {
     return row?.bio ?? null;
   }
 
+  setAccentColor(userId: string, color: string | null): void {
+    this.db.prepare("UPDATE users SET accent_color = ? WHERE id = ?").run(color, userId);
+  }
+
+  setProfileFields(userId: string, fieldsJson: string | null): void {
+    this.db.prepare("UPDATE users SET profile_fields = ? WHERE id = ?").run(fieldsJson, userId);
+  }
+
+  getProfileExtras(userId: string): { accentColor: string | null; fieldsJson: string | null } {
+    const row = this.db.prepare("SELECT accent_color, profile_fields FROM users WHERE id = ?").get(userId) as
+      | { accent_color: string | null; profile_fields: string | null }
+      | undefined;
+    return { accentColor: row?.accent_color ?? null, fieldsJson: row?.profile_fields ?? null };
+  }
+
   setBanner(userId: string, bytes: Uint8Array | null, mimeType: string | null, now = new Date()): void {
     this.db
       .prepare("UPDATE users SET banner = ?, banner_type = ?, banner_updated_at = ? WHERE id = ?")
