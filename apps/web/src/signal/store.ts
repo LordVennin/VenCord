@@ -11,6 +11,7 @@ export interface KeyValueBackend {
   get(key: string): Promise<unknown>;
   put(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<void>;
+  keys?(): Promise<string[]>;
 }
 
 export class MapBackend implements KeyValueBackend {
@@ -87,6 +88,11 @@ export class IndexedDbBackend implements KeyValueBackend {
 
   async delete(key: string): Promise<void> {
     await this.committedWrite((store) => store.delete(key));
+  }
+
+  async keys(): Promise<string[]> {
+    const all = await this.awaitRequest((await this.transaction("readonly")).getAllKeys());
+    return all.filter((key): key is string => typeof key === "string");
   }
 }
 
@@ -216,5 +222,22 @@ export class SignalProtocolStore implements StorageType {
 
   async setValue<T>(key: string, value: T): Promise<void> {
     await this.backend.put(`app:${key}`, value);
+  }
+
+  async deleteValue(key: string): Promise<void> {
+    await this.backend.delete(`app:${key}`);
+  }
+
+  // App keys matching a prefix (prefixes stripped of the app: namespace),
+  // for local-storage management: clearing caches, deleting history.
+  async listValueKeys(prefix: string): Promise<string[]> {
+    if (!this.backend.keys) {
+      return [];
+    }
+
+    const nsPrefix = `app:${prefix}`;
+    return (await this.backend.keys())
+      .filter((key) => key.startsWith(nsPrefix))
+      .map((key) => key.slice("app:".length));
   }
 }

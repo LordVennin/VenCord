@@ -16,7 +16,14 @@ import {
   readImageDimensions,
   type AttachmentPointer,
 } from "./attachments.ts";
-import { decodePayload, encodePayload, type MessagePayload } from "./payload.ts";
+import {
+  decodePayload,
+  encodePayload,
+  type MessagePayload,
+  type QuoteRef,
+  type ReactionEmote,
+} from "./payload.ts";
+import { arrayBufferToBase64 } from "./b64.ts";
 import {
   activeCallKey,
   buildAudioSettings,
@@ -39,6 +46,13 @@ type HistoryEntry = {
   sender?: string;
   failed?: boolean;
   attachment?: AttachmentPointer;
+  // Stable id (sender-generated UUID) so reactions and replies can point at
+  // this message across devices. Absent on messages predating ids.
+  id?: string;
+  replyTo?: QuoteRef;
+  // Aggregated reactions: key is the unicode emoji, or "emote:<name>" for a
+  // custom emote (whose image rides in `emote`). users lists who reacted.
+  reactions?: Record<string, { users: string[]; emote?: ReactionEmote }>;
 };
 
 // SSE is the primary delivery signal. When the stream is down (flaky
@@ -486,7 +500,13 @@ function openImageMenu(pointer: AttachmentPointer, preview: HTMLImageElement, x:
 // element so the click-away closer covers both. Skipped when the user
 // right-clicks an existing selection — the native (or shell) copy menu is
 // the right tool there.
-function openMessageMenu(text: string, textNode: HTMLElement, x: number, y: number): void {
+function openMessageMenu(
+  text: string,
+  textNode: HTMLElement | null,
+  x: number,
+  y: number,
+  context?: { entry: HistoryEntry; peer: ApiUser; author: string }
+): void {
   closeImageMenu();
   const status = el("div", { class: "meta" });
 
@@ -505,22 +525,189 @@ function openMessageMenu(text: string, textNode: HTMLElement, x: number, y: numb
     return button;
   };
 
-  imageMenu = el(
-    "div",
-    { class: "image-menu" },
-    item("Copy text", () => navigator.clipboard.writeText(text)),
-    item("Select text", () => {
-      const range = document.createRange();
-      range.selectNodeContents(textNode);
-      const selection = window.getSelection();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-    }),
-    status
-  );
-  imageMenu.style.left = `${Math.min(x, window.innerWidth - 180)}px`;
-  imageMenu.style.top = `${Math.min(y, window.innerHeight - 110)}px`;
+  const parts: Node[] = [];
+
+  // Reaction row: quick emojis plus the user's own emotes. Only messages
+  // with ids can be reacted to (older messages predate ids).
+  if (context?.entry.id) {
+    const { entry, peer } = context;
+    const row = el("div", { class: "react-row" });
+
+    for (const emoji of QUICK_REACTIONS) {
+      const button = el("button", { class: "react-option" }, emoji);
+      button.addEventListener("click", () => {
+        void sendReaction(peer, entry, { emoji });
+        closeImageMenu();
+      });
+      row.append(button);
+    }
+
+    const emoteRow = el("div", { class: "react-row react-emotes" });
+    const fillEmotes = (library: EmoteSummary[]) => {
+      for (const emote of library.slice(0, 8)) {
+        const img = el("img", { alt: emote.name, title: emote.name }) as HTMLImageElement;
+        void emoteObjectUrl(emote)
+          .then((url) => {
+            img.src = url;
+          })
+          .catch(() => {});
+        const button = el("button", { class: "react-option" }, img);
+        button.addEventListener("click", () => {
+          void (async () => {
+            try {
+              const inline = await emoteAsReaction(emote);
+              void sendReaction(peer, entry, { emote: inline });
+              closeImageMenu();
+            } catch (error) {
+              status.textContent = error instanceof Error ? error.message : "That emote can't be used.";
+            }
+          })();
+        });
+        emoteRow.append(button);
+      }
+    };
+
+    if (emoteLibrary) {
+      fillEmotes(emoteLibrary);
+    } else {
+      void api
+        .listEmotes()
+        .then(({ emotes: library }) => {
+          emoteLibrary = library;
+          fillEmotes(library);
+        })
+        .catch(() => {});
+    }
+
+    parts.push(row, emoteRow);
+    parts.push(
+      item("Reply", () => {
+        replyDraft = {
+          id: entry.id ?? null,
+          sender: context.author,
+          snippet: (entry.text || "").slice(0, 120),
+        };
+        void renderMain();
+      })
+    );
+  }
+
+  if (text) {
+    parts.push(item("Copy text", () => navigator.clipboard.writeText(text)));
+  }
+
+  if (textNode) {
+    parts.push(
+      item("Select text", () => {
+        const range = document.createRange();
+        range.selectNodeContents(textNode);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+      })
+    );
+  }
+
+  imageMenu = el("div", { class: "image-menu" }, ...parts, status);
+  imageMenu.style.left = `${Math.min(x, window.innerWidth - 240)}px`;
+  imageMenu.style.top = `${Math.min(y, window.innerHeight - 220)}px`;
   document.body.append(imageMenu);
+}
+
+// Reply being composed: cleared on send or cancel. The quote snippet is
+// captured here so it travels inside the encrypted reply.
+let replyDraft: QuoteRef | null = null;
+
+// ---------------------------------------------------------------------------
+// Local conversation search. History is E2EE and lives only on this device,
+// so search is purely client-side — the server cannot search messages, but
+// your own device can.
+// ---------------------------------------------------------------------------
+
+let chatSearchOpen = false;
+let chatSearchQuery = "";
+
+function buildChatSearchBar(): HTMLElement {
+  const input = el("input", {
+    class: "chat-search-input",
+    placeholder: "Search this conversation…",
+    value: chatSearchQuery,
+  }) as HTMLInputElement;
+  const countLabel = el("span", { class: "meta chat-search-count" });
+  let matches: HTMLElement[] = [];
+  let index = -1;
+
+  const closeSearch = () => {
+    chatSearchOpen = false;
+    chatSearchQuery = "";
+    void renderMain();
+  };
+
+  const update = () => {
+    chatSearchQuery = input.value;
+
+    for (const hit of document.querySelectorAll(".msg.search-hit")) {
+      hit.classList.remove("search-hit", "current");
+    }
+
+    const query = input.value.trim().toLowerCase();
+    matches = [];
+    index = -1;
+
+    if (!query) {
+      countLabel.textContent = "";
+      return;
+    }
+
+    for (const bubble of document.querySelectorAll<HTMLElement>(".messages .msg")) {
+      const text =
+        (bubble.querySelector(".msg-text")?.textContent ?? "") + (bubble.querySelector(".attachment-info")?.textContent ?? "");
+
+      if (text.toLowerCase().includes(query)) {
+        matches.push(bubble);
+        bubble.classList.add("search-hit");
+      }
+    }
+
+    countLabel.textContent = matches.length === 0 ? "No matches" : `${matches.length} match${matches.length === 1 ? "" : "es"}`;
+  };
+
+  const jump = (delta: number) => {
+    if (matches.length === 0) {
+      return;
+    }
+
+    if (index >= 0) {
+      matches[index].classList.remove("current");
+    }
+
+    index = (index + delta + matches.length) % matches.length;
+    const hit = matches[index];
+    hit.classList.add("current");
+    hit.scrollIntoView({ block: "center" });
+    countLabel.textContent = `${index + 1} of ${matches.length}`;
+  };
+
+  input.addEventListener("input", update);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      jump(event.shiftKey ? -1 : 1);
+    } else if (event.key === "Escape") {
+      closeSearch();
+    }
+  });
+
+  const prev = el("button", { class: "ghost", title: "Previous match" }, "↑");
+  prev.addEventListener("click", () => jump(-1));
+  const next = el("button", { class: "ghost", title: "Next match" }, "↓");
+  next.addEventListener("click", () => jump(1));
+  const close = el("button", { class: "ghost", title: "Close search" }, "✕");
+  close.addEventListener("click", closeSearch);
+
+  // Highlighting needs the message list attached; this builder runs while
+  // the new DOM is still being assembled, so defer one microtask.
+  queueMicrotask(update);
+  return el("div", { class: "chat-search" }, input, countLabel, prev, next, close);
 }
 
 function openLightbox(src: string, alt: string): void {
@@ -1083,6 +1270,108 @@ async function appendHistory(username: string, entry: HistoryEntry): Promise<voi
 }
 
 // ---------------------------------------------------------------------------
+// Reactions. The wire payload references the target message id; each device
+// applies it to its local copy. A reaction to a message this device never
+// received is dropped silently — there is nothing to attach it to.
+// ---------------------------------------------------------------------------
+
+const REACTION_EMOTE_MAX_BYTES = 24 * 1024;
+const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
+
+function reactionKeyOf(choice: { emoji?: string; emote?: ReactionEmote }): string | null {
+  if (choice.emoji) {
+    return choice.emoji;
+  }
+
+  if (choice.emote) {
+    return `emote:${choice.emote.name}`;
+  }
+
+  return null;
+}
+
+async function applyReactionLocally(
+  conversationKey: string,
+  from: string,
+  targetId: string,
+  key: string,
+  emote: ReactionEmote | undefined,
+  remove: boolean
+): Promise<boolean> {
+  const history = await loadHistory(conversationKey);
+  const target = history.find((entry) => entry.id === targetId);
+
+  if (!target) {
+    return false;
+  }
+
+  const reactions = (target.reactions ??= {});
+  const bucket = (reactions[key] ??= { users: [], ...(emote ? { emote } : {}) });
+
+  if (remove) {
+    bucket.users = bucket.users.filter((user) => user !== from);
+  } else if (!bucket.users.includes(from)) {
+    bucket.users.push(from);
+  }
+
+  if (bucket.users.length === 0) {
+    delete reactions[key];
+  }
+
+  if (Object.keys(reactions).length === 0) {
+    delete target.reactions;
+  }
+
+  await store?.setValue(`history:${conversationKey}`, history);
+  return true;
+}
+
+async function sendReaction(peer: ApiUser, entry: HistoryEntry, choice: { emoji?: string; emote?: ReactionEmote }): Promise<void> {
+  const me = api.currentUser;
+  const key = reactionKeyOf(choice);
+
+  if (!entry.id || !me || !key) {
+    return;
+  }
+
+  // Toggle: reacting with something you already reacted with retracts it.
+  const had = Boolean(entry.reactions?.[key]?.users.includes(me.username));
+  await applyReactionLocally(peer.username, me.username, entry.id, key, choice.emote, had);
+  void renderMain();
+
+  try {
+    await sendPayloadTo(
+      peer,
+      {
+        v: 1,
+        kind: "reaction",
+        target: entry.id,
+        ...(choice.emoji ? { emoji: choice.emoji } : {}),
+        ...(choice.emote ? { emote: choice.emote } : {}),
+        ...(had ? { remove: true } : {}),
+      },
+      null
+    );
+  } catch {
+    // Send failed: roll the local toggle back so UI matches reality.
+    await applyReactionLocally(peer.username, me.username, entry.id, key, choice.emote, !had);
+    void renderMain();
+  }
+}
+
+// Reacting with a custom emote inlines the image (the library is private to
+// its owner). Oversized ones are refused with a clear message.
+async function emoteAsReaction(emote: EmoteSummary): Promise<ReactionEmote> {
+  const { bytes, mimeType } = await api.downloadEmote(emote.emoteId);
+
+  if (bytes.byteLength > REACTION_EMOTE_MAX_BYTES) {
+    throw new Error(`${emote.name} is too large to react with (limit ${formatFileSize(REACTION_EMOTE_MAX_BYTES)}).`);
+  }
+
+  return { name: emote.name, mimeType, dataB64: arrayBufferToBase64(bytes) };
+}
+
+// ---------------------------------------------------------------------------
 // Per-conversation unread counts and activity ordering
 // ---------------------------------------------------------------------------
 
@@ -1475,6 +1764,24 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
           window.setTimeout(() => void pollActiveCalls(), 800);
           window.setTimeout(() => void pollActiveCalls(), 2500);
           window.setTimeout(() => void pollActiveCalls(), 5000);
+        } else if (payload.kind === "reaction") {
+          const groupTag = payload.group;
+          const conversationKey = groupTag ? groupKeyFor(groupTag.id) : message.senderUsername;
+          const key = reactionKeyOf(payload);
+
+          // Cap inline emote size defensively (the sender's client already
+          // enforces it); no unread bump and no notification — a reaction
+          // decorates existing mail rather than being mail.
+          if (key && (!payload.emote || payload.emote.dataB64.length <= REACTION_EMOTE_MAX_BYTES * 2)) {
+            await applyReactionLocally(
+              conversationKey,
+              message.senderUsername,
+              payload.target,
+              key,
+              payload.emote,
+              Boolean(payload.remove)
+            );
+          }
         } else {
           // The conversation a message belongs to comes from INSIDE the
           // ratchet: a group tag there is authenticated by the sender, so the
@@ -1493,6 +1800,8 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
             direction: "in",
             text: payload.kind === "attachment" ? payload.caption ?? payload.attachment.name : payload.text,
             ...(payload.kind === "attachment" ? { attachment: payload.attachment } : {}),
+            ...(payload.id ? { id: payload.id } : {}),
+            ...(payload.kind === "text" && payload.replyTo ? { replyTo: payload.replyTo } : {}),
             sender: message.senderUsername,
             at: message.createdAt,
           });
@@ -1764,7 +2073,12 @@ function startEventStream(): void {
 // Sending
 // ---------------------------------------------------------------------------
 
-async function sendPayloadTo(peer: ApiUser, payload: MessagePayload, historyEntry: Omit<HistoryEntry, "direction" | "at">): Promise<void> {
+async function sendPayloadTo(
+  peer: ApiUser,
+  payload: MessagePayload,
+  // null = no history entry of its own (reactions mutate an existing entry).
+  historyEntry: Omit<HistoryEntry, "direction" | "at"> | null
+): Promise<void> {
   if (!signal || !myDevice) {
     return;
   }
@@ -1829,9 +2143,12 @@ async function sendPayloadTo(peer: ApiUser, payload: MessagePayload, historyEntr
   }
 
   await api.sendMessages(myDevice.id, encrypted, group?.id);
-  const sentAt = new Date().toISOString();
-  await appendHistory(peer.username, { direction: "out", at: sentAt, ...historyEntry });
-  await noteConversationActivity(peer.username, sentAt, false);
+
+  if (historyEntry) {
+    const sentAt = new Date().toISOString();
+    await appendHistory(peer.username, { direction: "out", at: sentAt, ...historyEntry });
+    await noteConversationActivity(peer.username, sentAt, false);
+  }
 }
 
 // Automatic session reset (what Signal does): when an established session
@@ -1874,7 +2191,7 @@ async function attemptSessionRecovery(peerUsername: string, senderDeviceId: stri
 // instantly; this drain loop sends strictly in order. Rapid submissions can
 // neither race each other nor double-read the composer.
 type OutboundItem =
-  | { peer: ApiUser; kind: "text"; text: string }
+  | { peer: ApiUser; kind: "text"; text: string; replyTo?: QuoteRef }
   | { peer: ApiUser; kind: "file"; file: File; spoiler: boolean; sticker?: boolean };
 
 const outboundQueue: OutboundItem[] = [];
@@ -1898,7 +2215,12 @@ async function drainOutbound(): Promise<void> {
 
       try {
         if (item.kind === "text") {
-          await sendPayloadTo(item.peer, { v: 1, kind: "text", text: item.text }, { text: item.text });
+          const id = crypto.randomUUID();
+          await sendPayloadTo(
+            item.peer,
+            { v: 1, kind: "text", id, text: item.text, ...(item.replyTo ? { replyTo: item.replyTo } : {}) },
+            { id, text: item.text, ...(item.replyTo ? { replyTo: item.replyTo } : {}) }
+          );
         } else {
           await sendFileTo(item.peer, item.file, item.spoiler, item.sticker ?? false);
         }
@@ -2221,7 +2543,12 @@ async function sendFileTo(peer: ApiUser, file: File, spoiler = false, sticker = 
 
   // Cache our own plaintext locally so the preview works without a refetch.
   await cacheAttachmentBytes(pointer.blobId, await file.arrayBuffer());
-  await sendPayloadTo(peer, { v: 1, kind: "attachment", attachment: pointer }, { text: file.name, attachment: pointer });
+  const id = crypto.randomUUID();
+  await sendPayloadTo(
+    peer,
+    { v: 1, kind: "attachment", id, attachment: pointer },
+    { id, text: file.name, attachment: pointer }
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -3252,6 +3579,51 @@ async function renderMain(): Promise<void> {
       void renderMain();
     });
 
+    // --- Local device storage (history + attachment cache live here) -------
+    const localUsageLine = el("div", { class: "meta" }, "Measuring local data…");
+    void (async () => {
+      try {
+        const estimate = await navigator.storage?.estimate?.();
+        localUsageLine.textContent = estimate?.usage
+          ? `App data on this device: about ${formatFileSize(estimate.usage)} (messages, attachment cache, keys).`
+          : "Local usage unavailable in this browser.";
+      } catch {
+        localUsageLine.textContent = "Local usage unavailable in this browser.";
+      }
+    })();
+
+    const localStatus = el("div", { class: "meta local-storage-status" });
+    const clearCacheButton = el("button", { class: "ghost" }, "Clear cached attachment files");
+    clearCacheButton.addEventListener("click", () => {
+      void (async () => {
+        const keys = (await store?.listValueKeys("blobcache:")) ?? [];
+
+        for (const key of keys) {
+          await store?.deleteValue(key);
+        }
+
+        localStatus.textContent = `Cleared ${keys.length} cached file${keys.length === 1 ? "" : "s"}. Attachments still on the server re-download when viewed.`;
+      })();
+    });
+
+    const deleteAllHistoryButton = el("button", { class: "ghost" }, "Delete all message history on this device");
+    deleteAllHistoryButton.addEventListener("click", () => {
+      if (!window.confirm("Delete ALL message history stored on this device? Other devices keep their copies. This cannot be undone.")) {
+        return;
+      }
+
+      void (async () => {
+        const keys = (await store?.listValueKeys("history:")) ?? [];
+
+        for (const key of keys) {
+          await store?.deleteValue(key);
+        }
+
+        localStatus.textContent = "All local message history deleted.";
+        await renderMain();
+      })();
+    });
+
     // --- Tab assembly -------------------------------------------------------
     // One pane at a time instead of one endless column. Section content was
     // all built above; each tab just mounts its slice.
@@ -3329,7 +3701,20 @@ async function renderMain(): Promise<void> {
         id: "storage",
         icon: "📦",
         label: "Storage",
-        content: () => [storageBar, storageLine],
+        content: () => [
+          el("div", { class: "settings-section-title" }, "Server media quota"),
+          storageBar,
+          storageLine,
+          el("div", { class: "settings-section-title" }, "On this device"),
+          localUsageLine,
+          el("div", { class: "profile-row" }, clearCacheButton, deleteAllHistoryButton),
+          localStatus,
+          el(
+            "div",
+            { class: "meta" },
+            "Messages live only on your devices (that's the E2EE deal), so deleting them here is per-device and permanent. Each conversation also has a 🗑 in its header."
+          ),
+        ],
       },
       {
         id: "account",
@@ -3715,10 +4100,89 @@ async function renderMain(): Promise<void> {
         )
       );
 
+      if (entry.id) {
+        bubble.dataset.mid = entry.id;
+      }
+
+      const menuContext = { entry, peer: activePeer!, author: entry.direction === "out" ? "you" : authorUsername };
+
+      // Replies carry their quoted context inline, so the quote renders even
+      // when the original message never reached this device.
+      if (entry.replyTo) {
+        const quoted = entry.replyTo;
+        const quoteNote = el("span", { class: "msg-quote-note" });
+        const quote = el(
+          "button",
+          { class: "msg-quote", title: "Jump to the original message" },
+          el("b", {}, quoted.sender),
+          el("span", { class: "msg-quote-snippet" }, ` ${quoted.snippet}`),
+          quoteNote
+        );
+        quote.addEventListener("click", (event) => {
+          event.stopPropagation();
+          const target = quoted.id ? document.querySelector<HTMLElement>(`[data-mid="${quoted.id}"]`) : null;
+
+          if (target) {
+            target.scrollIntoView({ block: "center", behavior: "smooth" });
+            target.classList.add("flash");
+            window.setTimeout(() => target.classList.remove("flash"), 1400);
+          } else {
+            quoteNote.textContent = " — original message isn't on this device";
+            window.setTimeout(() => {
+              quoteNote.textContent = "";
+            }, 3000);
+          }
+        });
+        bubble.append(quote);
+      }
+
+      // Aggregated reactions render as chips; clicking a chip toggles your
+      // own reaction of that kind.
+      const reactionChips = (): HTMLElement | null => {
+        const reactions = entry.reactions;
+
+        if (!reactions || Object.keys(reactions).length === 0) {
+          return null;
+        }
+
+        const mine = api.currentUser?.username;
+        const wrap = el("div", { class: "reaction-chips" });
+
+        for (const [key, bucket] of Object.entries(reactions)) {
+          if (bucket.users.length === 0) {
+            continue;
+          }
+
+          const own = mine ? bucket.users.includes(mine) : false;
+          const chip = el("button", { class: `reaction-chip${own ? " own" : ""}`, title: bucket.users.join(", ") });
+
+          if (bucket.emote) {
+            chip.append(el("img", { src: `data:${bucket.emote.mimeType};base64,${bucket.emote.dataB64}`, alt: bucket.emote.name }));
+          } else {
+            chip.append(el("span", {}, key));
+          }
+
+          chip.append(el("span", { class: "reaction-count" }, String(bucket.users.length)));
+          chip.addEventListener("click", (event) => {
+            event.stopPropagation();
+            void sendReaction(activePeer!, entry, bucket.emote ? { emote: bucket.emote } : { emoji: key });
+          });
+          wrap.append(chip);
+        }
+
+        return wrap;
+      };
+
       if (!entry.attachment) {
         const textWrap = el("span", { class: "msg-text" });
         textWrap.append(linkifyText(entry.text));
         bubble.append(textWrap);
+        const chips = reactionChips();
+
+        if (chips) {
+          bubble.append(chips);
+        }
+
         bubble.addEventListener("contextmenu", (event) => {
           const selection = window.getSelection();
 
@@ -3728,7 +4192,7 @@ async function renderMain(): Promise<void> {
           }
 
           event.preventDefault();
-          openMessageMenu(entry.text, textWrap, event.clientX, event.clientY);
+          openMessageMenu(entry.text, textWrap, event.clientX, event.clientY, menuContext);
         });
         return bubble;
       }
@@ -3914,6 +4378,23 @@ async function renderMain(): Promise<void> {
         bubble.append(el("div", { class: "attachment-actions" }, downloadButton), status);
       }
 
+      const chips = reactionChips();
+
+      if (chips) {
+        bubble.append(chips);
+      }
+
+      // Right-click on the bubble (outside the image, which has its own
+      // menu) offers reactions and reply for attachments too.
+      bubble.addEventListener("contextmenu", (event) => {
+        if ((event.target as HTMLElement).classList?.contains("attachment-preview")) {
+          return;
+        }
+
+        event.preventDefault();
+        openMessageMenu("", null, event.clientX, event.clientY, menuContext);
+      });
+
       return bubble;
     };
 
@@ -4002,7 +4483,8 @@ async function renderMain(): Promise<void> {
       }
 
       if (text) {
-        enqueueSend({ peer, kind: "text", text });
+        enqueueSend({ peer, kind: "text", text, ...(replyDraft ? { replyTo: replyDraft } : {}) });
+        replyDraft = null;
       }
 
       // Clear the tray surgically — a full re-render here would swap the
@@ -4171,7 +4653,41 @@ async function renderMain(): Promise<void> {
             : [])
         )
       ),
-      el("span", { class: "chat-actions" }, callButton, muteButton, verifyButton)
+      el(
+        "span",
+        { class: "chat-actions" },
+        callButton,
+        (() => {
+          const searchButton = el("button", { class: "ghost chat-search-toggle", title: "Search this conversation (stored on this device only)" }, "🔍");
+          searchButton.addEventListener("click", () => {
+            chatSearchOpen = !chatSearchOpen;
+
+            if (!chatSearchOpen) {
+              chatSearchQuery = "";
+            }
+
+            void renderMain();
+          });
+          return searchButton;
+        })(),
+        muteButton,
+        verifyButton,
+        (() => {
+          const clearButton = el(
+            "button",
+            { class: "ghost chat-clear", title: "Delete this conversation's messages from this device" },
+            "🗑"
+          );
+          clearButton.addEventListener("click", () => {
+            if (!window.confirm("Delete your local copy of this conversation's messages? Other devices and the other person keep theirs.")) {
+              return;
+            }
+
+            void store?.deleteValue(`history:${activePeer!.username}`).then(() => renderMain());
+          });
+          return clearButton;
+        })()
+      )
     );
 
     const extras: HTMLElement[] = [];
@@ -4458,12 +4974,31 @@ async function renderMain(): Promise<void> {
       }
     });
 
+    // Reply-in-progress bar above the composer.
+    let replyBar: HTMLElement | null = null;
+
+    if (replyDraft) {
+      const cancelReply = el("button", { class: "ghost reply-cancel", title: "Cancel reply" }, "✕");
+      cancelReply.addEventListener("click", () => {
+        replyDraft = null;
+        void renderMain();
+      });
+      replyBar = el(
+        "div",
+        { class: "reply-bar" },
+        el("span", { class: "reply-bar-text" }, "↩ Replying to ", el("b", {}, replyDraft.sender), `: ${replyDraft.snippet}`),
+        cancelReply
+      );
+    }
+
     chat.append(
       header,
       ...extras,
+      ...(chatSearchOpen ? [buildChatSearchBar()] : []),
       messageList,
       ...(trayChips.length > 0 ? [el("div", { class: "attachment-tray" }, ...trayChips)] : []),
       ...(emotePickerOpen ? [buildEmotePicker(activePeer)] : []),
+      ...(replyBar ? [replyBar] : []),
       el("div", { class: "composer" }, attachButton, emoteButton, fileInput, input, sendButton),
       errorLine
     );
