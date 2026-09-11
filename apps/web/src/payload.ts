@@ -14,9 +14,13 @@ export type GroupTag = { id: string; name: string };
 // id is null when the quoted message predates message ids.
 export type QuoteRef = { id: string | null; sender: string; snippet: string };
 
-// Reacting with a custom emote inlines the (small) image bytes — the
-// sender's emote library is private, so the recipient can't fetch it.
-export type ReactionEmote = { name: string; mimeType: string; dataB64: string };
+// Reacting with a custom emote always inlines image bytes so every client
+// can render something. Small emotes inline at full quality; larger ones
+// (animated GIFs) inline a downscaled poster frame and carry owner+emoteId,
+// which recipients use to fetch the full-resolution original from the
+// server (emote images live server-side by design, like avatars — only the
+// reaction itself, i.e. which message it decorates, is end-to-end encrypted).
+export type ReactionEmote = { name: string; mimeType: string; dataB64: string; owner?: string; emoteId?: string };
 
 export type MessagePayload =
   | { v: 1; kind: "text"; id?: string; text: string; replyTo?: QuoteRef; group?: GroupTag }

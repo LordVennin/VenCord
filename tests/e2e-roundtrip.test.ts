@@ -541,6 +541,26 @@ test("emote library: per-account CRUD with quotas and byte-exact reads", async (
   });
   assert.equal(foreign.status, 404);
 
+  // By-reference fetch (how reaction emotes too large to inline reach
+  // recipients): any signed-in user with the id reads the owner's emote
+  // byte-exact; anonymous and wrong-id requests do not.
+  const byRef = await fetch(`${API_BASE}/users/ursa/emotes/${emote.emoteId}`, {
+    headers: { Authorization: `Bearer ${vern.token}` },
+  });
+  assert.equal(byRef.status, 200);
+  assert.equal(byRef.headers.get("content-type"), "image/png");
+  assert.deepEqual(new Uint8Array(await byRef.arrayBuffer()), pixels);
+  const byRefAnonymous = await fetch(`${API_BASE}/users/ursa/emotes/${emote.emoteId}`);
+  assert.equal(byRefAnonymous.status, 401);
+  const byRefWrongId = await fetch(`${API_BASE}/users/ursa/emotes/not-a-real-id`, {
+    headers: { Authorization: `Bearer ${vern.token}` },
+  });
+  assert.equal(byRefWrongId.status, 404);
+  const byRefWrongOwner = await fetch(`${API_BASE}/users/vern/emotes/${emote.emoteId}`, {
+    headers: { Authorization: `Bearer ${vern.token}` },
+  });
+  assert.equal(byRefWrongOwner.status, 404);
+
   // Rename round-trips.
   await ursa.api.request("PATCH", `/me/emotes/${emote.emoteId}`, { name: "blobby" });
   const renamed = await ursa.api.request("GET", "/me/emotes");

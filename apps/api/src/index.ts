@@ -917,6 +917,35 @@ route("DELETE", "/me/emotes/:emoteId", ({ req, res, params }) => {
   sendJson(res, 200, { removed: params.emoteId });
 });
 
+// Fetch one emote from another user's library, by id. This is how reaction
+// emotes too large to inline in the encrypted payload reach recipients at
+// full resolution. The emote id is an unguessable capability the owner
+// shared by reacting with it — the library itself stays unlistable to
+// anyone but its owner.
+route("GET", "/users/:username/emotes/:emoteId", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const owner = users.getByUsername(decodeURIComponent(params.username));
+  const emote = owner ? emotes.read(owner.id, params.emoteId) : null;
+
+  if (!emote) {
+    throw new HttpError(404, "EMOTE_NOT_FOUND", "No such emote.");
+  }
+
+  // An emote id's bytes never change (rename keeps them, delete 404s), so
+  // clients may cache the response for as long as they like.
+  res.writeHead(200, {
+    "Content-Type": emote.mimeType,
+    "Content-Length": emote.bytes.length,
+    "Cache-Control": "private, max-age=31536000, immutable",
+  });
+  res.end(emote.bytes);
+});
+
 // How much of the attachment quota this account is using. Counts only the
 // caller's own uploads (what the quota is charged against), never anything
 // about other users.

@@ -1222,14 +1222,58 @@ body[data-shell="rail"] .emote-picker {
 }
 
 .reaction-chip img {
-  width: 18px;
-  height: 18px;
+  width: 24px;
+  height: 24px;
   object-fit: contain;
+}
+
+.reaction-glyph {
+  font-size: 18px;
+  line-height: 24px;
 }
 
 .reaction-count {
   font-size: 12px;
   color: var(--text-muted);
+}
+
+/* Hover preview: the enlarged reaction plus who reacted. */
+.reaction-peek {
+  position: fixed;
+  z-index: 300;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  max-width: 260px;
+  padding: 10px 14px;
+  background: var(--panel-raised);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  box-shadow: 0 6px 24px rgb(0 0 0 / 35%);
+  pointer-events: none;
+}
+
+.reaction-peek img {
+  width: 96px;
+  height: 96px;
+  object-fit: contain;
+}
+
+.reaction-peek-glyph {
+  font-size: 56px;
+  line-height: 1.1;
+}
+
+.reaction-peek-name {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.reaction-peek-users {
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
 }
 
 .react-row {
@@ -1252,8 +1296,8 @@ body[data-shell="rail"] .emote-picker {
 }
 
 .react-option img {
-  width: 22px;
-  height: 22px;
+  width: 28px;
+  height: 28px;
   object-fit: contain;
   display: block;
 }

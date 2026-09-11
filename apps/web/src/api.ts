@@ -566,6 +566,22 @@ export class ApiClient {
     };
   }
 
+  // Someone else's emote, by the id they shared by reacting with it.
+  async downloadUserEmote(username: string, emoteId: string): Promise<{ bytes: ArrayBuffer; mimeType: string }> {
+    const response = await fetch(`/api/users/${encodeURIComponent(username)}/emotes/${encodeURIComponent(emoteId)}`, {
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+    });
+
+    if (!response.ok) {
+      throw new ApiError(response.status, response.status === 404 ? "EMOTE_NOT_FOUND" : "UNKNOWN", "Emote unavailable.");
+    }
+
+    return {
+      bytes: await response.arrayBuffer(),
+      mimeType: response.headers.get("content-type") ?? "application/octet-stream",
+    };
+  }
+
   renameEmote(emoteId: string, name: string): Promise<{ renamed: string; name: string }> {
     return this.request("PATCH", `/me/emotes/${encodeURIComponent(emoteId)}`, { name });
   }

@@ -1400,16 +1400,141 @@ async function sendReaction(peer: ApiUser, entry: HistoryEntry, choice: { emoji?
   }
 }
 
-// Reacting with a custom emote inlines the image (the library is private to
-// its owner). Oversized ones are refused with a clear message.
+// Reacting with a custom emote: small ones inline at full quality inside
+// the encrypted payload. Larger ones (animated GIFs) inline a downscaled
+// poster frame plus a server reference (owner + emoteId) that recipients
+// use to fetch the full-resolution original — so any emote in the library
+// works as a reaction while the payload stays small.
 async function emoteAsReaction(emote: EmoteSummary): Promise<ReactionEmote> {
   const { bytes, mimeType } = await api.downloadEmote(emote.emoteId);
 
-  if (bytes.byteLength > REACTION_EMOTE_MAX_BYTES) {
-    throw new Error(`${emote.name} is too large to react with (limit ${formatFileSize(REACTION_EMOTE_MAX_BYTES)}).`);
+  if (bytes.byteLength <= REACTION_EMOTE_MAX_BYTES) {
+    return { name: emote.name, mimeType, dataB64: arrayBufferToBase64(bytes) };
   }
 
-  return { name: emote.name, mimeType, dataB64: arrayBufferToBase64(bytes) };
+  const me = api.currentUser;
+
+  if (!me) {
+    throw new Error("Not signed in.");
+  }
+
+  const poster = await emotePosterFrame(bytes, mimeType);
+  return { name: emote.name, mimeType: poster.mimeType, dataB64: poster.dataB64, owner: me.username, emoteId: emote.emoteId };
+}
+
+// First frame of an emote, downscaled until it fits the inline budget —
+// drawImage of an animated source paints frame one, which is exactly what
+// a static fallback poster needs.
+async function emotePosterFrame(bytes: ArrayBuffer, mimeType: string): Promise<{ dataB64: string; mimeType: string }> {
+  const bitmap = await createImageBitmap(new Blob([bytes], { type: mimeType }));
+
+  try {
+    for (const side of [96, 64, 48]) {
+      const scale = Math.min(1, side / Math.max(bitmap.width, bitmap.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise<Blob | null>((resolvePromise) => canvas.toBlob(resolvePromise, "image/webp", 0.8));
+
+      if (blob && blob.size <= REACTION_EMOTE_MAX_BYTES) {
+        return { dataB64: arrayBufferToBase64(await blob.arrayBuffer()), mimeType: blob.type };
+      }
+    }
+  } finally {
+    bitmap.close();
+  }
+
+  throw new Error("Could not shrink that emote for a reaction.");
+}
+
+// Full-resolution reaction emotes: a chip renders its inline poster
+// immediately, then swaps to the fetched original (cached in IndexedDB
+// alongside attachment blobs, and as an object URL in memory). A deleted
+// emote keeps the poster forever; transient fetch failures retry on the
+// next render.
+const reactionEmoteUrls = new Map<string, string | null | Promise<string | null>>();
+
+function reactionEmoteFullUrl(emote: ReactionEmote): Promise<string | null> {
+  const { owner, emoteId } = emote;
+
+  if (!owner || !emoteId) {
+    return Promise.resolve(null);
+  }
+
+  const cacheKey = `${owner}:${emoteId}`;
+  const known = reactionEmoteUrls.get(cacheKey);
+
+  if (known !== undefined) {
+    return Promise.resolve(known);
+  }
+
+  const pending = (async (): Promise<string | null> => {
+    const storeKey = `blobcache:emote:${cacheKey}`;
+    let cached = await store?.getValue<{ bytes: ArrayBuffer; mimeType: string }>(storeKey);
+
+    if (!cached) {
+      try {
+        cached = await api.downloadUserEmote(owner, emoteId);
+        await store?.setValue(storeKey, cached);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) {
+          reactionEmoteUrls.set(cacheKey, null);
+        } else {
+          reactionEmoteUrls.delete(cacheKey);
+        }
+
+        return null;
+      }
+    }
+
+    const url = URL.createObjectURL(new Blob([cached.bytes], { type: cached.mimeType }));
+    reactionEmoteUrls.set(cacheKey, url);
+    return url;
+  })();
+
+  reactionEmoteUrls.set(cacheKey, pending);
+  return pending;
+}
+
+// Hovering a reaction chip answers "what IS that tiny image": an enlarged
+// rendering plus who reacted. Pointer-hover only — touch keeps tap-to-
+// toggle untouched.
+let reactionPeek: HTMLElement | null = null;
+
+function closeReactionPeek(): void {
+  reactionPeek?.remove();
+  reactionPeek = null;
+}
+
+function openReactionPeek(anchor: HTMLElement, key: string, bucket: { users: string[]; emote?: ReactionEmote }): void {
+  closeReactionPeek();
+  const peek = el("div", { class: "reaction-peek" });
+
+  if (bucket.emote) {
+    const img = el("img", {
+      src: `data:${bucket.emote.mimeType};base64,${bucket.emote.dataB64}`,
+      alt: bucket.emote.name,
+    }) as HTMLImageElement;
+    void reactionEmoteFullUrl(bucket.emote).then((url) => {
+      if (url) {
+        img.src = url;
+      }
+    });
+    peek.append(img, el("div", { class: "reaction-peek-name" }, `:${bucket.emote.name}:`));
+  } else {
+    peek.append(el("div", { class: "reaction-peek-glyph" }, key));
+  }
+
+  peek.append(el("div", { class: "reaction-peek-users" }, bucket.users.join(", ")));
+  document.body.append(peek);
+  const rect = anchor.getBoundingClientRect();
+  const size = peek.getBoundingClientRect();
+  const left = Math.max(8, Math.min(window.innerWidth - size.width - 8, rect.left + rect.width / 2 - size.width / 2));
+  const above = rect.top - size.height - 8;
+  peek.style.left = `${left}px`;
+  peek.style.top = `${above < 8 ? rect.bottom + 8 : above}px`;
+  reactionPeek = peek;
 }
 
 // ---------------------------------------------------------------------------
@@ -2816,6 +2941,10 @@ async function renderMain(): Promise<void> {
   if (guardRender("main", () => void renderMain())) {
     return;
   }
+
+  // A rebuild replaces the chip a peek is anchored to; without this the
+  // preview would float orphaned until the next hover.
+  closeReactionPeek();
 
   // A fullscreened stream must not be yanked out of fullscreen by an
   // unrelated re-render (a message, a status change, a presence tick):
@@ -4262,17 +4391,31 @@ async function renderMain(): Promise<void> {
           }
 
           const own = mine ? bucket.users.includes(mine) : false;
-          const chip = el("button", { class: `reaction-chip${own ? " own" : ""}`, title: bucket.users.join(", ") });
+          const chip = el("button", { class: `reaction-chip${own ? " own" : ""}` });
 
           if (bucket.emote) {
-            chip.append(el("img", { src: `data:${bucket.emote.mimeType};base64,${bucket.emote.dataB64}`, alt: bucket.emote.name }));
+            const img = el("img", {
+              src: `data:${bucket.emote.mimeType};base64,${bucket.emote.dataB64}`,
+              alt: bucket.emote.name,
+            }) as HTMLImageElement;
+            // Poster paints now; the full-resolution original swaps in once
+            // fetched (instant when already cached).
+            void reactionEmoteFullUrl(bucket.emote).then((url) => {
+              if (url && img.isConnected) {
+                img.src = url;
+              }
+            });
+            chip.append(img);
           } else {
-            chip.append(el("span", {}, key));
+            chip.append(el("span", { class: "reaction-glyph" }, key));
           }
 
           chip.append(el("span", { class: "reaction-count" }, String(bucket.users.length)));
+          chip.addEventListener("mouseenter", () => openReactionPeek(chip, key, bucket));
+          chip.addEventListener("mouseleave", closeReactionPeek);
           chip.addEventListener("click", (event) => {
             event.stopPropagation();
+            closeReactionPeek();
             void sendReaction(activePeer!, entry, bucket.emote ? { emote: bucket.emote } : { emoji: key });
           });
           wrap.append(chip);
