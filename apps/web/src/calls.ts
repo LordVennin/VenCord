@@ -1346,6 +1346,39 @@ function syncShareVolume(entry: { volume: HTMLElement }, identity: string): void
   entry.volume.append(el("span", "", "🔊"), slider, label);
 }
 
+// The tallest a stream may be stretched: it must leave the resize handle,
+// a slice of messages, and the composer on screen — otherwise a big drag
+// (or shrinking the window after one) strands the handle below the
+// viewport with no way to drag the stream back up.
+const SHARE_BOX_RESERVED_BELOW = 150;
+
+function maxShareBoxHeight(box: HTMLElement): number {
+  const available = window.innerHeight - box.getBoundingClientRect().top - SHARE_BOX_RESERVED_BELOW;
+  return Math.max(140, Math.min(window.innerHeight * 0.85, available));
+}
+
+// Re-clamp every visible stream whose height was hand-set. Runs on window
+// resize and when the carousel reveals a panel that was sized while hidden.
+function clampShareBoxes(): void {
+  if (document.fullscreenElement) {
+    return; // fullscreen overrides height; don't rewrite it underneath
+  }
+
+  for (const box of document.querySelectorAll<HTMLElement>(".share-video-box")) {
+    if (!box.style.height || box.offsetParent === null) {
+      continue;
+    }
+
+    const max = maxShareBoxHeight(box);
+
+    if (parseFloat(box.style.height) > max) {
+      box.style.height = `${Math.round(max)}px`;
+    }
+  }
+}
+
+window.addEventListener("resize", clampShareBoxes);
+
 function syncShareSlot(): void {
   if (!shareSlot) {
     return;
@@ -1533,7 +1566,7 @@ function syncShareSlot(): void {
 
       const videoBox = el("div", "share-video-box", video);
       const resizeHandle = el("div", "share-resize-handle");
-      resizeHandle.setAttribute("title", "Drag to resize");
+      resizeHandle.setAttribute("title", "Drag to resize · double-click to reset");
       let dragStartY = 0;
       let dragStartHeight = 0;
       resizeHandle.addEventListener("pointerdown", (event) => {
@@ -1543,9 +1576,13 @@ function syncShareSlot(): void {
       });
       resizeHandle.addEventListener("pointermove", (event) => {
         if (resizeHandle.hasPointerCapture(event.pointerId)) {
-          const next = Math.min(Math.max(dragStartHeight + event.clientY - dragStartY, 140), window.innerHeight * 0.85);
+          const next = Math.min(Math.max(dragStartHeight + event.clientY - dragStartY, 140), maxShareBoxHeight(videoBox));
           videoBox.style.height = `${Math.round(next)}px`;
         }
+      });
+      // Escape hatch: double-click snaps back to the default height.
+      resizeHandle.addEventListener("dblclick", () => {
+        videoBox.style.height = "";
       });
 
       const panel = el(
@@ -1622,6 +1659,7 @@ function syncShareSlot(): void {
       entry.panel.hidden = false;
     }
 
+    clampShareBoxes();
     return;
   }
 
@@ -1659,6 +1697,7 @@ function syncShareSlot(): void {
       next
     )
   );
+  clampShareBoxes();
 }
 
 // ---------------------------------------------------------------------------

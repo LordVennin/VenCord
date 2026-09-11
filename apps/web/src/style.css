@@ -2417,10 +2417,23 @@ button.ghost.active {
   margin-top: 8px;
 }
 
+/* Real button chrome — the bare ghost style reads as plain text. */
+.share-nav button.ghost {
+  background: var(--panel-raised);
+  border: 1px solid var(--edge);
+  color: var(--text);
+  border-radius: 8px;
+}
+
+.share-nav button.ghost:hover {
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel-raised));
+  color: var(--text);
+}
+
 .share-arrow {
   font-size: 18px;
   line-height: 1;
-  padding: 2px 10px;
+  padding: 5px 14px;
 }
 
 .msg-row.mine-row {
