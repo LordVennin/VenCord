@@ -367,11 +367,16 @@ export class ApiClient {
     return this.request("PUT", "/users/me/fields", { fields });
   }
 
+  setAppearOffline(enabled: boolean): Promise<{ appearOffline: boolean }> {
+    return this.request("PUT", "/users/me/appear-offline", { enabled });
+  }
+
   getMyProfile(): Promise<{
     statusText: string | null;
     bio: string | null;
     accentColor: string | null;
     fields: ProfileField[];
+    appearOffline: boolean;
   }> {
     return this.request("GET", "/me/profile");
   }

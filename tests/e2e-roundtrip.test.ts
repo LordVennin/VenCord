@@ -1814,6 +1814,25 @@ test("presence: online means a live event stream, visible to friends only", asyn
     // ...but a stranger sees nothing at all.
     const strangerView = await zed.api.request("GET", "/presence");
     assert.deepEqual(strangerView.online, []);
+
+    // Appear offline hides yusuf even while his stream stays connected,
+    // round-trips through the profile, and only booleans are accepted.
+    await yusuf.api.request("PUT", "/users/me/appear-offline", { enabled: true });
+    const hidden = await xandra.api.request("GET", "/presence");
+    assert.deepEqual(hidden.online, []);
+    const profile = await yusuf.api.request("GET", "/me/profile");
+    assert.equal(profile.appearOffline, true);
+    const badValue = await fetch(`${API_BASE}/users/me/appear-offline`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${yusuf.token}` },
+      body: JSON.stringify({ enabled: "yes" }),
+    });
+    assert.equal(badValue.status, 400);
+
+    // Switching it back off restores live presence immediately.
+    await yusuf.api.request("PUT", "/users/me/appear-offline", { enabled: false });
+    const visibleAgain = await xandra.api.request("GET", "/presence");
+    assert.deepEqual(visibleAgain.online, ["yusuf"]);
   } finally {
     controller.abort();
     await reader.cancel().catch(() => {});

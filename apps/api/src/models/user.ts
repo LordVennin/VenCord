@@ -197,6 +197,17 @@ export class UserRepository {
     this.db.prepare("UPDATE users SET profile_fields = ? WHERE id = ?").run(fieldsJson, userId);
   }
 
+  setAppearOffline(userId: string, enabled: boolean): void {
+    this.db.prepare("UPDATE users SET appear_offline = ? WHERE id = ?").run(enabled ? 1 : 0, userId);
+  }
+
+  getAppearOffline(userId: string): boolean {
+    const row = this.db.prepare("SELECT appear_offline FROM users WHERE id = ?").get(userId) as
+      | { appear_offline: number | null }
+      | undefined;
+    return Boolean(row?.appear_offline);
+  }
+
   getProfileExtras(userId: string): { accentColor: string | null; fieldsJson: string | null } {
     const row = this.db.prepare("SELECT accent_color, profile_fields FROM users WHERE id = ?").get(userId) as
       | { accent_color: string | null; profile_fields: string | null }

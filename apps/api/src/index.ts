@@ -1050,7 +1050,28 @@ route("GET", "/me/profile", ({ req, res }) => {
     bio: users.getBio(session.userId),
     accentColor: extras.accentColor,
     fields,
+    appearOffline: users.getAppearOffline(session.userId),
   });
+});
+
+// Appear offline: while enabled, /presence reports this user as offline to
+// friends and group co-members. Everything else — message delivery, calls,
+// streams — is unaffected.
+route("PUT", "/users/me/appear-offline", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const body = asRecord(await readJsonBody(req));
+
+  if (typeof body.enabled !== "boolean") {
+    throw new HttpError(400, "VALIDATION_ERROR", "enabled must be a boolean.");
+  }
+
+  users.setAppearOffline(session.userId, body.enabled);
+  sendJson(res, 200, { appearOffline: body.enabled });
 });
 
 // Accent color: a single hex the profile card and name flags tint with.
@@ -1754,7 +1775,11 @@ route("GET", "/presence", ({ req, res }) => {
   const online: string[] = [];
 
   for (const userId of visibleIds) {
-    const connected = devices.listActiveByUserId(userId).some((device) => eventBus.isConnected(device.id));
+    // Appear-offline wins over a live connection: the user reads as
+    // offline no matter how many devices are connected.
+    const connected =
+      !users.getAppearOffline(userId) &&
+      devices.listActiveByUserId(userId).some((device) => eventBus.isConnected(device.id));
 
     if (connected) {
       const user = users.getById(userId);

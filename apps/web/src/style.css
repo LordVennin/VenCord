@@ -2417,6 +2417,18 @@ button.ghost.active {
   margin-top: 8px;
 }
 
+/* The label absorbs all width variation (long usernames included), so the
+   arrows sit at fixed positions and repeated clicks don't chase a moving
+   target. */
+.share-nav .meta {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Real button chrome — the bare ghost style reads as plain text. */
 .share-nav button.ghost {
   background: var(--panel-raised);

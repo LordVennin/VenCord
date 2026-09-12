@@ -244,6 +244,9 @@ let callNotice = "";
 // Usernames currently online (friends + group co-members), refreshed ~30s.
 let onlineUsers = new Set<string>();
 let presenceTimer: number | null = null;
+// Mirrors the server-side appear-offline flag so your own profile card
+// shows the presence your friends actually see.
+let myAppearOffline = false;
 
 async function pollPresence(): Promise<void> {
   if (!api.isAuthenticated) {
@@ -1123,7 +1126,7 @@ function openProfileCard(username: string, displayName: string): void {
   const me = api.currentUser;
   const isMe = me?.username === username;
   const friend = friendState.friends.find((entry) => entry.username === username);
-  const online = isMe || onlineUsers.has(username);
+  const online = isMe ? !myAppearOffline : onlineUsers.has(username);
 
   const banner = el("div", { class: "profile-banner" });
   void bannerUrlFor(username).then((url) => {
@@ -3571,6 +3574,19 @@ async function renderMain(): Promise<void> {
     // --- Profile ------------------------------------------------------------
     const me = api.currentUser;
     const profileStatus = el("div", { class: "meta profile-status" }, profileNotice);
+
+    // Appear offline is server truth (it applies across all your devices),
+    // so the checkbox fills from getMyProfile below and saves on change.
+    const appearOfflineToggle = el("input", { type: "checkbox", class: "appear-offline-toggle" }) as HTMLInputElement;
+    appearOfflineToggle.addEventListener("change", () => {
+      const enabled = appearOfflineToggle.checked;
+      myAppearOffline = enabled;
+      api.setAppearOffline(enabled).catch((error) => {
+        appearOfflineToggle.checked = !enabled;
+        myAppearOffline = !enabled;
+        profileStatus.textContent = error instanceof Error ? error.message : "Could not change presence.";
+      });
+    });
     profileNotice = "";
     const statusInput = el("input", { placeholder: "status (what you're up to)", maxlength: "100" });
     void store?.getValue<string>("myStatusText").then((cached) => {
@@ -3701,7 +3717,10 @@ async function renderMain(): Promise<void> {
     // Server truth fills anything the local cache doesn't have (fresh device).
     void api
       .getMyProfile()
-      .then(({ statusText, bio, accentColor, fields }) => {
+      .then(({ statusText, bio, accentColor, fields, appearOffline }) => {
+        appearOfflineToggle.checked = Boolean(appearOffline);
+        myAppearOffline = Boolean(appearOffline);
+
         if (bio && !bioInput.value) {
           bioInput.value = bio;
         }
@@ -3900,6 +3919,13 @@ async function renderMain(): Promise<void> {
           el("div", { class: "settings-section-title" }, "Accent color"),
           el("div", { class: "profile-row" }, accentPicker, clearAccentButton),
           el("div", { class: "meta" }, "Tints your profile card and your name flag in chats."),
+          el("div", { class: "settings-section-title" }, "Presence"),
+          el("label", { class: "member-pick" }, appearOfflineToggle, "Appear offline"),
+          el(
+            "div",
+            { class: "meta" },
+            "Friends see you as offline on every device. Messages, calls, and streams still work normally."
+          ),
           el("div", { class: "settings-section-title" }, "Status"),
           statusInput,
           el("div", { class: "settings-section-title" }, "Bio"),
@@ -5534,6 +5560,7 @@ async function bootstrapSession(): Promise<void> {
     .getMyProfile()
     .then((profile) => {
       myAccent = profile.accentColor;
+      myAppearOffline = Boolean(profile.appearOffline);
     })
     .catch(() => {});
 

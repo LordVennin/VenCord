@@ -82,6 +82,12 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     db.exec("ALTER TABLE users ADD COLUMN profile_fields TEXT;");
   }
 
+  // Appear offline: while set, /presence reports this user as offline —
+  // nothing else changes (messages, calls, and streams work as usual).
+  if (!userColumns.some((column) => column.name === "appear_offline")) {
+    db.exec("ALTER TABLE users ADD COLUMN appear_offline INTEGER NOT NULL DEFAULT 0;");
+  }
+
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_devices_user ON devices (user_id);
   `);
