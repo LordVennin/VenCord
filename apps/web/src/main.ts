@@ -193,6 +193,9 @@ const GAMES = [
 ] as const;
 
 let showGames = false;
+// The classic shell has no Home dashboard (where the rail shell's games
+// tab lives), so it gets a 🎮 menu in the sidebar header instead.
+let showGamesMenu = false;
 
 function openGameWindow(game: (typeof GAMES)[number]): void {
   window.open(game.path, `venpoint-game-${game.id}`);
@@ -3211,6 +3214,17 @@ async function renderMain(): Promise<void> {
   });
   headerChildren.push(groupButton);
 
+  // Classic shell only: the rail shell reaches games via the Home
+  // dashboard's edge tab, which classic doesn't have.
+  if (appearance().shell === "classic") {
+    const gamesButton = el("button", { class: "ghost games-open" }, showGamesMenu ? "Close games" : "🎮 Games");
+    gamesButton.addEventListener("click", () => {
+      showGamesMenu = !showGamesMenu;
+      void renderMain();
+    });
+    headerChildren.push(gamesButton);
+  }
+
   if (isAdminUser) {
     const adminButton = el("button", { class: "ghost" }, showAdminPanel ? "Close admin" : "🛡 Admin");
     adminButton.addEventListener("click", () => {
@@ -4084,10 +4098,30 @@ async function renderMain(): Promise<void> {
   });
 
 
+  const gamesMenuPanel = el("div", { class: "admin-panel games-menu" });
+
+  if (showGamesMenu && appearance().shell === "classic") {
+    gamesMenuPanel.append(
+      el("div", { class: "admin-title" }, "Games"),
+      ...GAMES.map((game) => {
+        const item = el(
+          "button",
+          { class: "ghost game-item" },
+          game.name,
+          el("small", {}, `${game.note} · opens in its own window`)
+        );
+        item.addEventListener("click", () => openGameWindow(game));
+        return item;
+      }),
+      el("div", { class: "meta" }, "Keep Venpoint open while playing.")
+    );
+  }
+
   const sidebar = el(
     "div",
     { class: "sidebar" },
     el("header", {}, ...headerChildren),
+    ...(showGamesMenu && appearance().shell === "classic" ? [gamesMenuPanel] : []),
     ...(showGroupPanel ? [groupPanel] : []),
     ...(requestsPanel.childElementCount > 0 ? [requestsPanel] : []),
     ...(isAdminUser && showAdminPanel ? [adminPanel] : []),
