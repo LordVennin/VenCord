@@ -27,6 +27,14 @@ export type MessagePayload =
   | { v: 1; kind: "attachment"; id?: string; attachment: AttachmentPointer; caption?: string; group?: GroupTag }
   // Reaction to a message by its id; remove retracts the sender's reaction.
   | { v: 1; kind: "reaction"; target: string; emoji?: string; emote?: ReactionEmote; remove?: boolean; group?: GroupTag }
+  // The sender rewrites their own earlier message's text. Recipients verify
+  // the editor IS the original sender before applying.
+  | { v: 1; kind: "edit"; target: string; text: string; group?: GroupTag }
+  // The sender deletes their own earlier message everywhere: recipients
+  // replace their local copy with a tombstone (same authorship check).
+  | { v: 1; kind: "retract"; target: string; group?: GroupTag }
+  // Pin/unpin a message for the whole conversation — anyone in it may pin.
+  | { v: 1; kind: "pin"; target: string; remove?: boolean; group?: GroupTag }
   // Announces that the sender started a voice call in this conversation —
   // authenticated by the ratchet like any message; the server learns nothing.
   | { v: 1; kind: "call"; action: "start"; group?: GroupTag }
@@ -51,6 +59,9 @@ export function decodePayload(plaintext: string): MessagePayload {
       (parsed.kind === "text" ||
         parsed.kind === "attachment" ||
         parsed.kind === "reaction" ||
+        parsed.kind === "edit" ||
+        parsed.kind === "retract" ||
+        parsed.kind === "pin" ||
         parsed.kind === "call" ||
         parsed.kind === "control")
     ) {

@@ -1161,7 +1161,7 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
       playLeaveChime();
       refreshBar();
     })
-    .on(RoomEvent.ActiveSpeakersChanged, refreshBar)
+    .on(RoomEvent.ActiveSpeakersChanged, () => updateSpeakingChips(room))
     .on(RoomEvent.TrackMuted, refreshBar)
     .on(RoomEvent.TrackUnmuted, refreshBar)
     .on(RoomEvent.LocalTrackPublished, refreshBar)
@@ -1839,9 +1839,24 @@ async function rebuildDevicesSlot(): Promise<void> {
 // Chips + controls — rebuilt on every event
 // ---------------------------------------------------------------------------
 
+// Speaking is the highest-frequency signal in a call, so it flips a class
+// on the existing chips instead of rebuilding the bar — instant, and immune
+// to the press-time render deferral (which used to hold the ring back for
+// as long as a button or slider was held down).
+function updateSpeakingChips(room: Room): void {
+  if (!chipsSlot) {
+    return;
+  }
+
+  for (const participant of [room.localParticipant, ...room.remoteParticipants.values()]) {
+    const chip = chipsSlot.querySelector(`.call-chip[data-identity="${CSS.escape(participant.identity)}"]`);
+    chip?.classList.toggle("speaking", participant.isSpeaking);
+  }
+}
+
 function refreshBar(): void {
-  // Speaker changes fire constantly mid-call; rebuilding the bar during a
-  // press swallowed clicks on Mute/Share ("takes two clicks"). Defer.
+  // Roster/track changes rebuild the bar; during a press that swallowed
+  // the in-flight click ("takes two clicks"), so rebuilds are deferred.
   if (guardRender("callbar", refreshBar)) {
     return;
   }
@@ -1865,6 +1880,7 @@ function refreshBar(): void {
       el("span", "", isLocal ? "you" : participant.identity),
       micOff ? el("span", "call-mic-off", "🎙️̸") : ""
     );
+    chip.dataset.identity = participant.identity;
 
     if (!isLocal) {
       chip.setAttribute("title", "Right-click: adjust their volume");

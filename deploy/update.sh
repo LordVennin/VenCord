@@ -33,6 +33,22 @@ else
   echo "WARNING: could not determine the domain — /etc/caddy/Caddyfile NOT updated." >&2
 fi
 
+# One-time: installs that predate the audio block get the faster
+# speaking-indicator tuning (see setup.sh). Restarting livekit drops any
+# call that is live at that exact moment — once, on this update.
+LK_YAML=/etc/venpoint/livekit.yaml
+if [ -f "$LK_YAML" ] && ! grep -q '^audio:' "$LK_YAML"; then
+  cat >> "$LK_YAML" <<'LKAUDIO'
+audio:
+  active_level: 40
+  min_percentile: 40
+  update_interval: 200
+  smooth_intervals: 2
+LKAUDIO
+  systemctl restart livekit
+  echo "livekit audio-level tuning added (faster speaking indicator)"
+fi
+
 systemctl restart venpoint
 sleep 1
 curl -fsS http://127.0.0.1:3001/health && echo " — healthy"

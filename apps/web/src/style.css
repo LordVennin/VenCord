@@ -1370,6 +1370,75 @@ body[data-shell="rail"] .emote-picker {
   transition: outline 0.2s;
 }
 
+/* Edits, deletes, pins */
+.msg-edited {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-left: 4px;
+}
+
+.msg-pin {
+  font-size: 11px;
+  margin-left: 4px;
+}
+
+.msg.deleted {
+  opacity: 0.75;
+}
+
+.msg-deleted {
+  font-style: italic;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.pinned-panel {
+  margin: 0 16px 6px;
+  padding: 8px 12px;
+  background: var(--panel-raised);
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pinned-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.pinned-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  padding: 5px 8px;
+  color: var(--text);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.pinned-row:hover {
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel-raised));
+}
+
+.pinned-snippet {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
 .reply-bar {
   display: flex;
   align-items: center;

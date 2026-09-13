@@ -54,6 +54,12 @@ type HistoryEntry = {
   // Aggregated reactions: key is the unicode emoji, or "emote:<name>" for a
   // custom emote (whose image rides in `emote`). users lists who reacted.
   reactions?: Record<string, { users: string[]; emote?: ReactionEmote }>;
+  // Set when the sender edited this message (shown as "(edited)").
+  editedAt?: string;
+  // The sender deleted this message for everyone — a tombstone remains.
+  deleted?: boolean;
+  // Pinned for the whole conversation (anyone in it may pin/unpin).
+  pinned?: boolean;
 };
 
 // SSE is the primary delivery signal. When the stream is down (flaky
@@ -637,6 +643,42 @@ function openMessageMenu(
         void renderMain();
       })
     );
+
+    parts.push(
+      item(entry.pinned ? "📌 Unpin" : "📌 Pin", async () => {
+        await sendPin(peer, entry, Boolean(entry.pinned));
+      })
+    );
+
+    // Edit and delete belong to the message's sender alone. Attachments
+    // can be deleted but not edited (there is no caption editor).
+    if (entry.direction === "out") {
+      if (!entry.attachment) {
+        parts.push(
+          item("✏️ Edit", async () => {
+            const next = await appPrompt("Edit message", entry.text);
+
+            if (next === null) {
+              return;
+            }
+
+            const trimmed = next.trim();
+
+            if (trimmed && trimmed !== entry.text) {
+              await sendEdit(peer, entry, trimmed);
+            }
+          })
+        );
+      }
+
+      parts.push(
+        item("🗑 Delete for everyone", async () => {
+          if (window.confirm("Delete this message for everyone? Devices that are offline right now apply it when they reconnect.")) {
+            await sendRetract(peer, entry);
+          }
+        })
+      );
+    }
   }
 
   if (text) {
@@ -673,6 +715,47 @@ let replyDraft: QuoteRef | null = null;
 
 let chatSearchOpen = false;
 let chatSearchQuery = "";
+
+// Pinned panel: a list of this conversation's pinned messages under the
+// header; clicking one jumps to the message (if this device has it).
+let pinnedPanelOpen = false;
+
+function buildPinnedPanel(history: HistoryEntry[]): HTMLElement {
+  const pinned = history.filter((entry) => entry.pinned && !entry.deleted);
+  const panel = el("div", { class: "pinned-panel" });
+  panel.append(el("div", { class: "pinned-title" }, `📌 Pinned messages (${pinned.length})`));
+
+  if (pinned.length === 0) {
+    panel.append(el("div", { class: "meta" }, "Nothing pinned yet — right-click a message and choose 📌 Pin."));
+  }
+
+  for (const entry of pinned.slice(-30).reverse()) {
+    const who = entry.direction === "out" ? "you" : entry.sender ?? activePeer?.username ?? "";
+    const row = el(
+      "button",
+      { class: "pinned-row", title: "Jump to this message" },
+      el("b", {}, who),
+      el(
+        "span",
+        { class: "pinned-snippet" },
+        entry.attachment ? `🖼 ${entry.attachment.name}` : entry.text.slice(0, 140)
+      ),
+      el("span", { class: "meta" }, new Date(entry.at).toLocaleDateString())
+    );
+    row.addEventListener("click", () => {
+      const target = entry.id ? document.querySelector<HTMLElement>(`[data-mid="${entry.id}"]`) : null;
+
+      if (target) {
+        target.scrollIntoView({ block: "center", behavior: "smooth" });
+        target.classList.add("flash");
+        window.setTimeout(() => target.classList.remove("flash"), 1400);
+      }
+    });
+    panel.append(row);
+  }
+
+  return panel;
+}
 
 function buildChatSearchBar(): HTMLElement {
   const input = el("input", {
@@ -1544,6 +1627,109 @@ function openReactionPeek(anchor: HTMLElement, key: string, bucket: { users: str
 }
 
 // ---------------------------------------------------------------------------
+// Edits, deletes, pins. Like reactions these are payloads that mutate an
+// existing history entry by id on every device that has it. Edits and
+// deletes apply ONLY when the requester is the message's original sender —
+// an impersonated edit from anyone else is dropped silently.
+// ---------------------------------------------------------------------------
+
+function entryAuthoredBy(entry: HistoryEntry, conversationKey: string, from: string): boolean {
+  if (entry.direction === "out") {
+    return from === api.currentUser?.username;
+  }
+
+  return isGroupKey(conversationKey) ? entry.sender === from : from === conversationKey;
+}
+
+async function applyEditLocally(conversationKey: string, from: string, targetId: string, text: string): Promise<boolean> {
+  const history = await loadHistory(conversationKey);
+  const target = history.find((entry) => entry.id === targetId);
+
+  if (!target || target.deleted || target.attachment || !entryAuthoredBy(target, conversationKey, from)) {
+    return false;
+  }
+
+  target.text = text;
+  target.editedAt = new Date().toISOString();
+  await store?.setValue(`history:${conversationKey}`, history);
+  return true;
+}
+
+async function applyRetractLocally(conversationKey: string, from: string, targetId: string): Promise<boolean> {
+  const history = await loadHistory(conversationKey);
+  const target = history.find((entry) => entry.id === targetId);
+
+  if (!target || !entryAuthoredBy(target, conversationKey, from)) {
+    return false;
+  }
+
+  target.deleted = true;
+  target.text = "";
+  delete target.attachment;
+  delete target.reactions;
+  delete target.replyTo;
+  delete target.editedAt;
+  delete target.pinned;
+  await store?.setValue(`history:${conversationKey}`, history);
+  return true;
+}
+
+async function applyPinLocally(conversationKey: string, targetId: string, remove: boolean): Promise<boolean> {
+  const history = await loadHistory(conversationKey);
+  const target = history.find((entry) => entry.id === targetId);
+
+  if (!target || target.deleted) {
+    return false;
+  }
+
+  if (remove) {
+    delete target.pinned;
+  } else {
+    target.pinned = true;
+  }
+
+  await store?.setValue(`history:${conversationKey}`, history);
+  return true;
+}
+
+// Unlike reactions these send FIRST and apply locally only once the send
+// succeeded — a failed edit/delete leaving local and remote copies
+// disagreeing forever is worse than a moment's latency.
+async function sendEdit(peer: ApiUser, entry: HistoryEntry, text: string): Promise<void> {
+  const me = api.currentUser;
+
+  if (!entry.id || !me) {
+    return;
+  }
+
+  await sendPayloadTo(peer, { v: 1, kind: "edit", target: entry.id, text }, null);
+  await applyEditLocally(peer.username, me.username, entry.id, text);
+  void renderMain();
+}
+
+async function sendRetract(peer: ApiUser, entry: HistoryEntry): Promise<void> {
+  const me = api.currentUser;
+
+  if (!entry.id || !me) {
+    return;
+  }
+
+  await sendPayloadTo(peer, { v: 1, kind: "retract", target: entry.id }, null);
+  await applyRetractLocally(peer.username, me.username, entry.id);
+  void renderMain();
+}
+
+async function sendPin(peer: ApiUser, entry: HistoryEntry, remove: boolean): Promise<void> {
+  if (!entry.id) {
+    return;
+  }
+
+  await sendPayloadTo(peer, { v: 1, kind: "pin", target: entry.id, ...(remove ? { remove: true } : {}) }, null);
+  await applyPinLocally(peer.username, entry.id, remove);
+  void renderMain();
+}
+
+// ---------------------------------------------------------------------------
 // Per-conversation unread counts and activity ordering
 // ---------------------------------------------------------------------------
 
@@ -1962,6 +2148,20 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
               payload.emote,
               Boolean(payload.remove)
             );
+          }
+        } else if (payload.kind === "edit" || payload.kind === "retract" || payload.kind === "pin") {
+          // Like reactions these decorate existing mail: no unread bump, no
+          // notification. Authorship of edits/deletes is enforced inside
+          // the apply helpers.
+          const groupTag = payload.group;
+          const conversationKey = groupTag ? groupKeyFor(groupTag.id) : message.senderUsername;
+
+          if (payload.kind === "edit") {
+            await applyEditLocally(conversationKey, message.senderUsername, payload.target, payload.text);
+          } else if (payload.kind === "retract") {
+            await applyRetractLocally(conversationKey, message.senderUsername, payload.target);
+          } else {
+            await applyPinLocally(conversationKey, payload.target, Boolean(payload.remove));
           }
         } else {
           // The conversation a message belongs to comes from INSIDE the
@@ -4401,6 +4601,26 @@ async function renderMain(): Promise<void> {
         bubble.dataset.mid = entry.id;
       }
 
+      const head = bubble.querySelector(".msg-head")!;
+
+      if (entry.pinned) {
+        head.append(el("span", { class: "msg-pin", title: "Pinned in this conversation" }, "📌"));
+      }
+
+      if (entry.editedAt) {
+        head.append(
+          el("span", { class: "msg-edited", title: `Edited ${new Date(entry.editedAt).toLocaleString()}` }, "(edited)")
+        );
+      }
+
+      // A deleted message keeps its slot as a tombstone: no text, no
+      // attachment, no reactions, no menu.
+      if (entry.deleted) {
+        bubble.classList.add("deleted");
+        bubble.append(el("span", { class: "msg-deleted" }, "🚫 message deleted"));
+        return bubble;
+      }
+
       const menuContext = { entry, peer: activePeer!, author: entry.direction === "out" ? "you" : authorUsername };
 
       // Replies carry their quoted context inline, so the quote renders even
@@ -4981,6 +5201,14 @@ async function renderMain(): Promise<void> {
           });
           return searchButton;
         })(),
+        (() => {
+          const pinsButton = el("button", { class: "ghost chat-pins-toggle", title: "Pinned messages" }, "📌");
+          pinsButton.addEventListener("click", () => {
+            pinnedPanelOpen = !pinnedPanelOpen;
+            void renderMain();
+          });
+          return pinsButton;
+        })(),
         muteButton,
         verifyButton,
         (() => {
@@ -5307,6 +5535,7 @@ async function renderMain(): Promise<void> {
       header,
       ...extras,
       ...(chatSearchOpen ? [buildChatSearchBar()] : []),
+      ...(pinnedPanelOpen ? [buildPinnedPanel(history)] : []),
       messageList,
       ...(trayChips.length > 0 ? [el("div", { class: "attachment-tray" }, ...trayChips)] : []),
       ...(emotePickerOpen ? [buildEmotePicker(activePeer)] : []),

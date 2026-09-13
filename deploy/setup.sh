@@ -133,6 +133,14 @@ rtc:
   use_external_ip: true
 keys:
   $LIVEKIT_KEY: $LIVEKIT_SECRET
+# Speaking-indicator responsiveness: level updates every 200ms smoothed
+# over 2 intervals (defaults 400ms/2 lag the ring ~a second behind the
+# voice), with a slightly more sensitive threshold for quiet mics.
+audio:
+  active_level: 40
+  min_percentile: 40
+  update_interval: 200
+  smooth_intervals: 2
 logging:
   level: info
 LKEOF
