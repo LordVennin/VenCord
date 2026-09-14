@@ -297,6 +297,10 @@ let activeCallsTimer: number | null = null;
 // polls keep failing to confirm expires quietly (caller aborted).
 const ANNOUNCED_CALL_TTL_MS = 30_000;
 const ANNOUNCED_CALL_CONFIRM_GRACE_MS = 10_000;
+// Announcements older than this (server timestamp) are mailbox replays —
+// a device that was offline when the call started must not ring or show
+// a phantom join bar for it.
+const CALL_ANNOUNCEMENT_FRESH_MS = 45_000;
 const announcedCalls: Record<string, number> = {};
 
 function liveCallParticipants(key: string): number | null {
@@ -372,6 +376,10 @@ function startActiveCallsPolling(): void {
 // Two soft beeps for an incoming call — no asset, no loop, and silently
 // nothing if the browser's autoplay policy objects.
 function playRingChime(): void {
+  // Test-observable counter, same pattern as the join/leave chimes.
+  const counters = window as unknown as Record<string, number>;
+  counters.__venpointRingChimes = (counters.__venpointRingChimes ?? 0) + 1;
+
   try {
     const ctx = new AudioContext();
     const beep = (frequency: number, at: number, duration: number) => {
@@ -2106,31 +2114,43 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
             at: message.createdAt,
           });
           await noteConversationActivity(conversationKey, message.createdAt, !isViewingConversation(conversationKey));
-          notifyBatch.push({
-            key: conversationKey,
-            title: groupTag ? groupTag.name : message.senderUsername,
-            text: groupTag ? `${message.senderUsername}: 📞 started a call` : "📞 started a call",
-            sender: message.senderUsername,
-          });
 
-          if (!isConversationMuted(conversationKey)) {
-            playRingChime();
-          }
+          // Mailbox replay: a device that was closed when a call started
+          // receives the announcement hours later, the moment it comes
+          // online. Only a FRESH announcement rings, notifies, and lights
+          // the join bar — a stale one is just history (a genuinely
+          // still-running call shows up through the room poll within a
+          // second or two anyway).
+          const announcementAge = Date.now() - Date.parse(message.createdAt);
+          const freshCall = Number.isFinite(announcementAge) && announcementAge < CALL_ANNOUNCEMENT_FRESH_MS;
 
-          // The authenticated announcement lights the join bar immediately;
-          // staged polls confirm it (they straddle the server's room cache
-          // and the caller's SFU connect) and take over the display.
-          announcedCalls[conversationKey] = Date.now();
-          window.setTimeout(() => {
-            // Drop the bar at TTL if polling never confirmed the room.
-            if (!activeCalls[conversationKey]) {
-              void renderMain();
+          if (freshCall) {
+            notifyBatch.push({
+              key: conversationKey,
+              title: groupTag ? groupTag.name : message.senderUsername,
+              text: groupTag ? `${message.senderUsername}: 📞 started a call` : "📞 started a call",
+              sender: message.senderUsername,
+            });
+
+            if (!isConversationMuted(conversationKey)) {
+              playRingChime();
             }
-          }, ANNOUNCED_CALL_TTL_MS + 500);
-          void pollActiveCalls();
-          window.setTimeout(() => void pollActiveCalls(), 1200);
-          window.setTimeout(() => void pollActiveCalls(), 2500);
-          window.setTimeout(() => void pollActiveCalls(), 5000);
+
+            // The authenticated announcement lights the join bar immediately;
+            // staged polls confirm it (they straddle the server's room cache
+            // and the caller's SFU connect) and take over the display.
+            announcedCalls[conversationKey] = Date.now();
+            window.setTimeout(() => {
+              // Drop the bar at TTL if polling never confirmed the room.
+              if (!activeCalls[conversationKey]) {
+                void renderMain();
+              }
+            }, ANNOUNCED_CALL_TTL_MS + 500);
+            void pollActiveCalls();
+            window.setTimeout(() => void pollActiveCalls(), 1200);
+            window.setTimeout(() => void pollActiveCalls(), 2500);
+            window.setTimeout(() => void pollActiveCalls(), 5000);
+          }
         } else if (payload.kind === "reaction") {
           const groupTag = payload.group;
           const conversationKey = groupTag ? groupKeyFor(groupTag.id) : message.senderUsername;
