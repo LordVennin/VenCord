@@ -367,6 +367,27 @@ function shareQuality(): "1080" | "720" {
   return savedDevice(SHARE_QUALITY_KEY) === "720" ? "720" : "1080";
 }
 let shareIndex = 0;
+// With several streams up, the viewer picks a layout: "focus" cycles one
+// at a time (the ‹ › carousel), "grid" tiles them all at once. Streams
+// stay subscribed and decoding either way, so the grid costs nothing
+// extra — it only changes what is painted. Persisted per device.
+const SHARE_LAYOUT_KEY = "venpoint.call.sharelayout";
+
+let shareLayout: "focus" | "grid" = (() => {
+  try {
+    return localStorage.getItem(SHARE_LAYOUT_KEY) === "grid" ? "grid" : "focus";
+  } catch {
+    return "focus";
+  }
+})();
+
+function rememberShareLayout(): void {
+  try {
+    localStorage.setItem(SHARE_LAYOUT_KEY, shareLayout);
+  } catch {
+    // per-device convenience only
+  }
+}
 // Linux desktop app: system audio captured from the Pulse/PipeWire monitor
 // device and published alongside the screen share (see maybeAddMonitorAudio).
 let monitorAudioTrack: MediaStreamTrack | null = null;
@@ -1456,7 +1477,30 @@ function syncShareSlot(): void {
       const hint = el("div", "meta capture-quirk-hint");
       const viewControls = el("div", "share-view-controls");
 
-      const hideButton = el("button", "ghost share-view-btn", "\ud83d\ude48");
+      // Grid mode only (CSS-hidden otherwise): collapse back to focus mode
+      // on this stream.
+      const focusButton = el("button", "ghost share-view-btn share-focus-btn", "\u2316 Focus");
+      focusButton.setAttribute("title", "Show only this stream");
+      const focusSid = share.sid;
+      focusButton.addEventListener("click", () => {
+        shareLayout = "focus";
+        rememberShareLayout();
+        const visible = findShareTracks().filter((candidate) =>
+          candidate.local ? !ownShareHidden : watchedShares.has(candidate.identity)
+        );
+        const index = visible.findIndex((candidate) => candidate.sid === focusSid);
+
+        if (index >= 0) {
+          shareIndex = index;
+        }
+
+        syncShareSlot();
+      });
+      viewControls.append(focusButton);
+
+      // Labelled, not just an icon: with several streams up, hiding a
+      // specific one needs to be findable at a glance.
+      const hideButton = el("button", "ghost share-view-btn share-hide-btn", "\ud83d\ude48 Hide");
       hideButton.setAttribute(
         "title",
         share.local ? "Hide your own preview" : "Hide this stream (stops downloading it, audio included)"
@@ -1645,12 +1689,15 @@ function syncShareSlot(): void {
     }
   }
 
-  // Several shares: show one at a time behind \u2039 \u203a arrows. All elements stay
-  // mounted (hidden), so the streams stay subscribed; adaptiveStream pauses
-  // hidden videos and resumes on reveal with at most a brief keyframe wait.
+  // Several shares: the viewer's saved layout decides. Grid tiles every
+  // panel at once; focus shows one behind \u2039 \u203a arrows. All panels stay
+  // mounted (hidden) either way, so the streams stay subscribed;
+  // adaptiveStream pauses hidden videos and resumes on reveal with at most
+  // a brief keyframe wait.
   const nav = shareSlot.querySelector(".share-nav");
   nav?.remove();
   shareSlot.classList.toggle("multi", shares.length > 1);
+  shareSlot.classList.toggle("grid", shares.length > 1 && shareLayout === "grid");
 
   if (shares.length <= 1) {
     shareIndex = 0;
@@ -1659,6 +1706,25 @@ function syncShareSlot(): void {
       entry.panel.hidden = false;
     }
 
+    clampShareBoxes();
+    return;
+  }
+
+  if (shareLayout === "grid") {
+    for (const entry of sharePanels.values()) {
+      entry.panel.hidden = false;
+    }
+
+    const focusToggle = el("button", "ghost share-arrow share-layout-toggle", "\u25ad Focus");
+    focusToggle.setAttribute("title", "Show one stream at a time");
+    focusToggle.addEventListener("click", () => {
+      shareLayout = "focus";
+      rememberShareLayout();
+      syncShareSlot();
+    });
+    shareSlot.prepend(
+      el("div", "share-nav", el("span", "meta", `${shares.length} streams`), focusToggle)
+    );
     clampShareBoxes();
     return;
   }
@@ -1684,6 +1750,13 @@ function syncShareSlot(): void {
     shareIndex += 1;
     syncShareSlot();
   });
+  const gridToggle = el("button", "ghost share-arrow share-layout-toggle", "⊞ Grid");
+  gridToggle.setAttribute("title", "Show all streams at once");
+  gridToggle.addEventListener("click", () => {
+    shareLayout = "grid";
+    rememberShareLayout();
+    syncShareSlot();
+  });
   shareSlot.prepend(
     el(
       "div",
@@ -1694,7 +1767,8 @@ function syncShareSlot(): void {
         "meta",
         `${shareIndex + 1}/${shares.length} · ${current.local ? "your screen" : `${current.identity}'s screen`}`
       ),
-      next
+      next,
+      gridToggle
     )
   );
   clampShareBoxes();

@@ -2554,6 +2554,51 @@ button.ghost.active {
   padding: 5px 14px;
 }
 
+.share-layout-toggle {
+  font-size: 13px;
+  padding: 6px 12px;
+  white-space: nowrap;
+}
+
+/* Grid layout: every stream tiled at once (Discord-style). Streams stay
+   subscribed in both layouts — this only changes what is painted. */
+.share-slot.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
+  gap: 10px;
+  align-items: start;
+}
+
+.share-slot.grid .share-nav,
+.share-slot.grid .hidden-shares {
+  grid-column: 1 / -1;
+  margin-top: 0;
+}
+
+.share-slot.grid .screen-share-panel {
+  min-width: 0;
+}
+
+/* Uniform tile height; the per-stream drag-resize belongs to focus mode. */
+.share-slot.grid .screen-share-panel:not(:fullscreen) .share-video-box {
+  height: 26vh !important;
+  min-height: 140px;
+  max-height: none;
+}
+
+.share-slot.grid .share-resize-handle {
+  display: none;
+}
+
+/* The per-tile "show only this one" escape hatch exists only in the grid. */
+.share-focus-btn {
+  display: none;
+}
+
+.share-slot.grid .share-focus-btn {
+  display: inline-block;
+}
+
 .msg-row.mine-row {
   align-self: flex-end;
 }
