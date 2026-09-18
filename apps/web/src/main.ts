@@ -8,6 +8,7 @@ import {
   type FriendState,
   type MuteState,
 } from "./api.ts";
+import { dayLabel, messageStamp } from "./timestamps.ts";
 import {
   MAX_ATTACHMENT_BYTES,
   decryptAttachment,
@@ -1807,27 +1808,6 @@ function isNarrowScreen(): boolean {
   return window.matchMedia("(max-width: 720px)").matches;
 }
 
-function dayLabel(iso: string): string {
-  const date = new Date(iso);
-
-  if (Number.isNaN(date.getTime())) {
-    return "";
-  }
-
-  const today = new Date();
-  const yesterday = new Date(today);
-  yesterday.setDate(today.getDate() - 1);
-
-  if (date.toDateString() === today.toDateString()) {
-    return "Today";
-  }
-
-  if (date.toDateString() === yesterday.toDateString()) {
-    return "Yesterday";
-  }
-
-  return date.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
-}
 
 // Single entry point for "show me this conversation", used by contact clicks,
 // notification clicks, and the ?chat= deep link.
@@ -4613,7 +4593,10 @@ async function renderMain(): Promise<void> {
           "div",
           { class: "meta msg-head" },
           authorFlag,
-          el("span", { class: "msg-time" }, new Date(entry.at).toLocaleTimeString())
+          (() => {
+            const stamp = messageStamp(entry.at);
+            return el("span", { class: "msg-time", title: stamp.full }, stamp.text);
+          })()
         )
       );
 
