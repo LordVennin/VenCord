@@ -1731,21 +1731,21 @@ route("GET", "/calls/active", async ({ req, res }) => {
 
   // Only conversations this user belongs to are visible — the same rule as
   // everything else. A live room they are not part of does not exist to them.
-  const calls: Array<{ conversation: string; participants: number }> = [];
+  const calls: Array<{ conversation: string; participants: number; members: string[] }> = [];
 
   for (const room of await getLiveRooms()) {
     if (room.name.startsWith("group:")) {
       const groupId = room.name.slice("group:".length);
 
       if (groups.isMember(groupId, session.userId)) {
-        calls.push({ conversation: `group:${groupId}`, participants: room.participants });
+        calls.push({ conversation: `group:${groupId}`, participants: room.participants, members: room.members });
       }
     } else if (room.name.startsWith("dm:")) {
       const pair = room.name.slice("dm:".length).split("|");
 
       if (pair.includes(session.username)) {
         const other = pair[0] === session.username ? pair[1] : pair[0];
-        calls.push({ conversation: other, participants: room.participants });
+        calls.push({ conversation: other, participants: room.participants, members: room.members });
       }
     }
   }

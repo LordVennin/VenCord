@@ -303,6 +303,11 @@ const ANNOUNCED_CALL_CONFIRM_GRACE_MS = 10_000;
 // a phantom join bar for it.
 const CALL_ANNOUNCEMENT_FRESH_MS = 45_000;
 const announcedCalls: Record<string, number> = {};
+// Who is in each live call (usernames, from the SFU) — shown before you
+// join, so a group call isn't a mystery box. The announcing caller stands
+// in until polling confirms the room.
+let activeCallMembers: Record<string, string[]> = {};
+const announcedCallers: Record<string, string> = {};
 
 function liveCallParticipants(key: string): number | null {
   const polled = activeCalls[key];
@@ -320,6 +325,32 @@ function liveCallParticipants(key: string): number | null {
   return null;
 }
 
+function liveCallMembers(key: string): string[] {
+  if (activeCalls[key]) {
+    return activeCallMembers[key] ?? [];
+  }
+
+  const announcedAt = announcedCalls[key];
+
+  if (announcedAt && Date.now() - announcedAt < ANNOUNCED_CALL_TTL_MS && announcedCallers[key]) {
+    return [announcedCallers[key]];
+  }
+
+  return [];
+}
+
+// "harry, ginny" — or the count when the SFU gave no names.
+function callMembersLabel(key: string): string {
+  const members = liveCallMembers(key);
+
+  if (members.length > 0) {
+    return members.join(", ");
+  }
+
+  const count = liveCallParticipants(key) ?? 0;
+  return `${count} in call`;
+}
+
 async function pollActiveCalls(): Promise<void> {
   if (!callsEnabled || !api.isAuthenticated) {
     return;
@@ -328,9 +359,11 @@ async function pollActiveCalls(): Promise<void> {
   try {
     const { calls } = await api.getActiveCalls();
     const next: Record<string, number> = {};
+    const nextMembers: Record<string, string[]> = {};
 
     for (const call of calls) {
       next[call.conversation] = call.participants;
+      nextMembers[call.conversation] = call.members ?? [];
     }
 
     // Reconcile announcements: confirmed ones hand over to polled state;
@@ -340,16 +373,21 @@ async function pollActiveCalls(): Promise<void> {
     for (const key of Object.keys(announcedCalls)) {
       if (next[key]) {
         delete announcedCalls[key];
+        delete announcedCallers[key];
       } else if (Date.now() - announcedCalls[key] > ANNOUNCED_CALL_CONFIRM_GRACE_MS) {
         delete announcedCalls[key];
+        delete announcedCallers[key];
         droppedStaleAnnouncement = true;
       }
     }
 
+    const membersChanged = JSON.stringify(nextMembers) !== JSON.stringify(activeCallMembers);
+    activeCallMembers = nextMembers;
+
     if (JSON.stringify(next) !== JSON.stringify(activeCalls)) {
       activeCalls = next;
       await renderMain();
-    } else if (droppedStaleAnnouncement) {
+    } else if (droppedStaleAnnouncement || membersChanged) {
       await renderMain();
     }
   } catch {
@@ -2120,6 +2158,7 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
             // staged polls confirm it (they straddle the server's room cache
             // and the caller's SFU connect) and take over the display.
             announcedCalls[conversationKey] = Date.now();
+            announcedCallers[conversationKey] = message.senderUsername;
             window.setTimeout(() => {
               // Drop the bar at TTL if polling never confirmed the room.
               if (!activeCalls[conversationKey]) {
@@ -3220,7 +3259,7 @@ async function renderMain(): Promise<void> {
             ...(status ? [el("span", { class: "contact-status" }, status)] : [])
           ),
           ...(liveCallParticipants(contact.username)
-            ? [el("span", { class: "call-mark", title: "Call in progress" }, "📞")]
+            ? [el("span", { class: "call-mark", title: `In call: ${callMembersLabel(contact.username)}` }, "📞")]
             : []),
           ...(contactMuted ? [el("span", { class: "muted-mark", title: "Muted" }, "🔕")] : []),
           // A muted conversation still counts unread — muting silences the
@@ -4468,7 +4507,12 @@ async function renderMain(): Promise<void> {
       });
 
       const callStrip = liveCallParticipants(key)
-        ? el("div", { class: "home-card-call" }, "📞 Call in progress", el("span", { class: "home-card-join" }, "Join →"))
+        ? el(
+            "div",
+            { class: "home-card-call" },
+            el("span", { class: "home-card-call-who" }, `📞 In call: ${callMembersLabel(key)}`),
+            el("span", { class: "home-card-join" }, "Join →")
+          )
         : null;
 
       const hideButton = el(
@@ -5253,7 +5297,7 @@ async function renderMain(): Promise<void> {
         el(
           "div",
           { class: "call-live-bar" },
-          el("span", {}, `📞 Call in progress · ${liveHere} in call`),
+          el("span", { class: "call-live-who" }, `📞 Call in progress · ${callMembersLabel(activePeer.username)}`),
           joinButton
         )
       );

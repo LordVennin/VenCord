@@ -2905,3 +2905,13 @@ button.ghost.active {
 .call-pill.pill-tr { top: 14px; right: 14px; }
 .call-pill.pill-bl { bottom: 84px; left: 14px; }
 .call-pill.pill-br { bottom: 84px; right: 14px; }
+
+/* Names of who is in a call, shown before joining; long lists ellipsize
+   so the Join control never gets pushed out of view. */
+.home-card-call-who,
+.call-live-who {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

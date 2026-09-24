@@ -223,7 +223,7 @@ export class ApiClient {
     return this.request("POST", "/calls/token", { conversation });
   }
 
-  getActiveCalls(): Promise<{ calls: Array<{ conversation: string; participants: number }> }> {
+  getActiveCalls(): Promise<{ calls: Array<{ conversation: string; participants: number; members: string[] }> }> {
     return this.request("GET", "/calls/active");
   }
 
