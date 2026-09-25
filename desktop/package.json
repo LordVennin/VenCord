@@ -18,6 +18,7 @@
   },
   "build": {
     "appId": "fyi.venpoint.desktop",
+    "npmRebuild": false,
     "productName": "Venpoint",
     "files": [
       "main.js",

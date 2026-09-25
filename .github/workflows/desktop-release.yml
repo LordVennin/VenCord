@@ -45,9 +45,13 @@ jobs:
       - name: Build installers
         working-directory: desktop
         run: npx electron-builder ${{ matrix.args }} --publish never
+      # Installers are big; the account's artifact storage quota fills up
+      # fast when every build keeps them for 90 days. Tagged builds land on
+      # the Release page anyway.
       - uses: actions/upload-artifact@v4
         with:
           name: installers-${{ matrix.os }}
+          retention-days: 3
           path: |
             desktop/dist/*.exe
             desktop/dist/*.AppImage
