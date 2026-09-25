@@ -64,6 +64,39 @@ const APP_ORIGIN = new URL(APP_URL).origin;
 
 let mainWindow = null;
 
+// Shell settings that must be known before the page loads (the renderer's
+// localStorage is too late for launch-time decisions). Tiny JSON file.
+function shellSettingsFile() {
+  return path.join(app.getPath("userData"), "shell-settings.json");
+}
+
+function readShellSettings() {
+  try {
+    return JSON.parse(fs.readFileSync(shellSettingsFile(), "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function writeShellSettings(patch) {
+  const next = { ...readShellSettings(), ...patch };
+
+  try {
+    fs.mkdirSync(path.dirname(shellSettingsFile()), { recursive: true });
+    fs.writeFileSync(shellSettingsFile(), JSON.stringify(next));
+  } catch (error) {
+    console.warn("Could not save shell settings:", error.message);
+  }
+
+  return next;
+}
+
+// Linux capture rewires the default sink; users with a mixer/multi-channel
+// interface (per-app routing to specific channels) can turn it off.
+function systemAudioCaptureEnabled() {
+  return readShellSettings().systemAudioCapture !== "off";
+}
+
 // Echo-free capture, third iteration. The capture sink is a COMBINE sink
 // slaved to the real output: PulseAudio plays whatever lands there straight
 // through to the hardware (no loopback module — the earlier loopback design
@@ -158,19 +191,32 @@ function ourPids() {
 }
 
 // Streams already playing keep their sink when the default changes; move
-// them into the capture sink so a movie started before the call is heard.
-// Our own audio must stay put (it goes to the real device).
-async function moveForeignStreamsTo(sink) {
+// the ones that were on the OLD default into the capture sink so a movie
+// started before the share is heard. Streams the user deliberately routed
+// elsewhere (a game on channel 2 of a mixer interface) are not ours to
+// touch. Our own audio must stay put (it goes to the real device).
+async function moveForeignStreamsTo(sink, fromSink) {
   const mine = ourPids();
+  const sinksShort = await pactlOut(["list", "short", "sinks"]);
+  const fromIndex = sinksShort
+    .split("\n")
+    .map((line) => line.split("\t"))
+    .find((cols) => cols[1] === fromSink)?.[0];
+
+  if (!fromIndex) {
+    return;
+  }
+
   const listing = await pactlOut(["list", "sink-inputs"]);
 
   for (const block of listing.split(/^Sink Input #/m).slice(1)) {
     const index = /^(\d+)/.exec(block)?.[1];
     const pid = /application\.process\.id = "(\d+)"/.exec(block)?.[1];
+    const onSink = /Sink:\s*(\d+)/.exec(block)?.[1];
     const ours = pid !== undefined && mine.has(Number(pid));
     const isCombine = /module-combine-sink/.test(block);
 
-    if (index && !ours && !isCombine) {
+    if (index && !ours && !isCombine && onSink === fromIndex) {
       await run("pactl", ["move-sink-input", index, sink]).catch(() => {});
     }
   }
@@ -181,11 +227,18 @@ async function ensureSystemAudioSource() {
     return;
   }
 
+  if (!systemAudioCaptureEnabled()) {
+    systemAudioStatus = { state: "disabled", detail: "system audio capture is turned off in Settings" };
+    return;
+  }
+
   try {
     const modulesShort = await pactlOut(["list", "short", "modules"]);
     const current = await defaultSinkName();
 
-    if (!originalDefaultSink && current !== APPS_SINK) {
+    // Whatever the user has as default RIGHT NOW is the device to play
+    // through (they may have switched outputs since the last share).
+    if (current !== APPS_SINK) {
       originalDefaultSink = current;
     }
 
@@ -257,7 +310,7 @@ async function ensureSystemAudioSource() {
       "source_properties=device.description=Venpoint-System-Audio",
     ]);
     await run("pactl", ["set-default-sink", APPS_SINK]);
-    await moveForeignStreamsTo(APPS_SINK);
+    await moveForeignStreamsTo(APPS_SINK, real);
 
     systemAudioStatus = { state: "ok", detail: "capture sink active", realSinkDescription: await sinkDescription(real) };
     startSinkEnforcement();
@@ -357,7 +410,27 @@ async function detectCaptureQuirks() {
   }
 }
 
-ipcMain.handle("system-audio:status", () => ({ ...systemAudioStatus, captureHint, appVersion: app.getVersion() }));
+ipcMain.handle("system-audio:status", () => ({
+  ...systemAudioStatus,
+  captureHint,
+  appVersion: app.getVersion(),
+  mode: systemAudioCaptureEnabled() ? "auto" : "off",
+}));
+
+// Settings toggle for the Linux capture sink. Turning it off releases any
+// plumbing immediately (default sink restored, apps rescued back).
+ipcMain.handle("system-audio:set-mode", (_event, mode) => {
+  writeShellSettings({ systemAudioCapture: mode === "off" ? "off" : "auto" });
+
+  if (mode === "off") {
+    removeSystemAudioSource();
+    systemAudioStatus = { state: "disabled", detail: "system audio capture is turned off in Settings" };
+  } else {
+    systemAudioStatus = { state: "pending", detail: "starts with your next share" };
+  }
+
+  return { ok: true, mode: systemAudioCaptureEnabled() ? "auto" : "off" };
+});
 
 // ---------------------------------------------------------------------------
 // Windows process-loopback capture (the Discord approach). The native addon
@@ -416,8 +489,148 @@ ipcMain.handle("system-audio:start-capture", (event) => {
 
 ipcMain.handle("system-audio:stop-capture", () => {
   stopNativeAudioWorker();
+
+  // Linux: the share is over, give the sound server back exactly as found.
+  if (process.platform === "linux" && systemAudioStatus.state === "ok") {
+    removeSystemAudioSource();
+    systemAudioStatus = { state: "pending", detail: "starts with your next share" };
+  }
+
   return { ok: true };
 });
+
+// ---------------------------------------------------------------------------
+// Global push-to-talk. The renderer only sees keys while the window is
+// focused — useless mid-game — so the main process runs a keyboard/mouse
+// hook (uiohook-napi: N-API, ships prebuilt, no Electron rebuild) and
+// relays the configured key's down/up to the page. Started only once a key
+// is configured. Wayland compositors don't expose global input to X11-style
+// hooks; there the page's in-window fallback is all there is.
+// ---------------------------------------------------------------------------
+let uiohookModule;
+let pttKeyCode = null;
+let pttListening = false;
+let pttIsDown = false;
+
+// DOM KeyboardEvent.code -> UiohookKey name. Mouse4/Mouse5 are the side
+// buttons (uiohook button numbers 4 and 5).
+function uiohookNameFor(code) {
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
+  if (/^Numpad[0-9]$/.test(code)) return code;
+  const table = {
+    ShiftLeft: "Shift", ShiftRight: "ShiftRight", ControlLeft: "Ctrl", ControlRight: "CtrlRight",
+    AltLeft: "Alt", AltRight: "AltRight", MetaLeft: "Meta", MetaRight: "MetaRight",
+  };
+  if (table[code]) return table[code];
+  const passthrough = new Set([
+    "Space", "Tab", "Enter", "Backspace", "Escape", "CapsLock", "Backquote", "Minus", "Equal",
+    "BracketLeft", "BracketRight", "Backslash", "Semicolon", "Quote", "Comma", "Period", "Slash",
+    "Insert", "Delete", "Home", "End", "PageUp", "PageDown", "ArrowUp", "ArrowDown", "ArrowLeft",
+    "ArrowRight", "NumpadAdd", "NumpadSubtract", "NumpadMultiply", "NumpadDivide", "NumpadEnter",
+    "NumpadDecimal", "ScrollLock", "Pause", "PrintScreen", "NumLock",
+  ]);
+  return passthrough.has(code) ? code : null;
+}
+
+function loadUiohook() {
+  if (uiohookModule === undefined) {
+    try {
+      uiohookModule = require("uiohook-napi");
+    } catch (error) {
+      uiohookModule = null;
+      console.warn("Global push-to-talk unavailable:", error.message);
+    }
+  }
+
+  return uiohookModule;
+}
+
+function relayPtt(down) {
+  if (pttIsDown === down) {
+    return;
+  }
+
+  pttIsDown = down;
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("ptt", down);
+  }
+}
+
+function startPttHook() {
+  const lib = loadUiohook();
+
+  if (!lib || pttListening) {
+    return Boolean(lib);
+  }
+
+  const { uIOhook } = lib;
+  uIOhook.on("keydown", (event) => {
+    if (pttKeyCode?.kind === "key" && event.keycode === pttKeyCode.value) relayPtt(true);
+  });
+  uIOhook.on("keyup", (event) => {
+    if (pttKeyCode?.kind === "key" && event.keycode === pttKeyCode.value) relayPtt(false);
+  });
+  uIOhook.on("mousedown", (event) => {
+    if (pttKeyCode?.kind === "mouse" && event.button === pttKeyCode.value) relayPtt(true);
+  });
+  uIOhook.on("mouseup", (event) => {
+    if (pttKeyCode?.kind === "mouse" && event.button === pttKeyCode.value) relayPtt(false);
+  });
+
+  try {
+    uIOhook.start();
+    pttListening = true;
+  } catch (error) {
+    console.warn("Global push-to-talk hook failed to start:", error.message);
+  }
+
+  return pttListening;
+}
+
+function stopPttHook() {
+  if (pttListening && uiohookModule) {
+    try {
+      uiohookModule.uIOhook.stop();
+    } catch {
+      // already stopped
+    }
+
+    pttListening = false;
+  }
+
+  relayPtt(false);
+}
+
+ipcMain.handle("ptt:set-key", (_event, code) => {
+  if (!code) {
+    pttKeyCode = null;
+    stopPttHook();
+    return { ok: true, global: false };
+  }
+
+  if (code === "Mouse4" || code === "Mouse5") {
+    pttKeyCode = { kind: "mouse", value: code === "Mouse4" ? 4 : 5 };
+  } else {
+    const lib = loadUiohook();
+    const name = uiohookNameFor(code);
+    const keycode = lib && name ? lib.UiohookKey[name] : undefined;
+
+    if (keycode === undefined) {
+      pttKeyCode = null;
+      stopPttHook();
+      return { ok: false, global: false, reason: "that key has no global mapping — it works while Venpoint is focused" };
+    }
+
+    pttKeyCode = { kind: "key", value: keycode };
+  }
+
+  return { ok: true, global: startPttHook() };
+});
+
+app.on("will-quit", () => stopPttHook());
 
 // Toast notifications can be swallowed by the OS (Windows Focus Assist
 // auto-mutes them during fullscreen games); a flashing taskbar button is
@@ -578,7 +791,9 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
-  void ensureSystemAudioSource();
+  // The capture sink is built when a share starts and torn down when it
+  // ends (setDisplayMediaRequestHandler / system-audio:stop-capture) —
+  // never at launch, so simply running Venpoint leaves audio routing alone.
   void detectCaptureQuirks();
 
   // Media/notification permissions: the app origin gets them, nobody else.

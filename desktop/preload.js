@@ -19,4 +19,10 @@ contextBridge.exposeInMainWorld("venpointDesktop", Object.freeze({
   stopSystemAudioCapture: () => ipcRenderer.invoke("system-audio:stop-capture"),
   requestAttention: () => ipcRenderer.send("shell:attention"),
   setCallActive: (active) => ipcRenderer.invoke("shell:call-active", Boolean(active)),
+  setSystemAudioMode: (mode) => ipcRenderer.invoke("system-audio:set-mode", String(mode)),
+  // Global push-to-talk: configure the key; receive down/up from the hook.
+  setPushToTalkKey: (code) => ipcRenderer.invoke("ptt:set-key", code ? String(code) : null),
+  onPushToTalk: (callback) => {
+    ipcRenderer.on("ptt", (_event, down) => callback(Boolean(down)));
+  },
 }));

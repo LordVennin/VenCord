@@ -19,6 +19,25 @@ npm start                              # loads venpoint.fyi
 VENPOINT_URL=http://127.0.0.1:3000 npm start   # against a local dev stack
 ```
 
+## Push to talk
+
+Settings → Audio → **Push to talk**: pick a key (or a mouse side button)
+and the mic stays closed until you hold it. In the desktop app the key is
+watched **globally** (a keyboard/mouse hook in the shell), so it works from
+inside a game; browsers only see the key while the Venpoint tab is focused.
+Wayland compositors don't expose global input to the hook, so there it is
+in-window only too. The Mute button becomes a hard mute the key can't open.
+
+## Linux: system audio capture and your routing
+
+To let friends hear your game while you stream, the Linux app builds a
+capture sink and makes it the default output **only while a share is
+running**, restoring everything when the share ends. Streams you routed to a
+specific device stay where they are — only what was on the old default
+moves. If you use a mixer interface with per-app channels and want your
+routing left alone entirely, turn off Settings → Audio → **Capture system
+audio for streams**.
+
 ## Screen capture glitches (wallpaper bleed-through)?
 
 X11 screen capture under a compositor glitches on some setups (Discord's

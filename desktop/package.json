@@ -1,6 +1,6 @@
 {
   "name": "venpoint-desktop",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "private": true,
   "description": "Venpoint desktop app",
   "main": "main.js",
@@ -8,6 +8,9 @@
     "start": "electron .",
     "dist:linux": "electron-builder --linux",
     "dist:win": "electron-builder --win"
+  },
+  "dependencies": {
+    "uiohook-napi": "^1.5.5"
   },
   "devDependencies": {
     "electron": "^44.0.0",

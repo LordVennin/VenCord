@@ -239,6 +239,13 @@ export async function toggleCallMute(): Promise<void> {
     return;
   }
 
+  // Under push-to-talk the button is a hard mute the key cannot open.
+  if (pttActive()) {
+    pttHardMuted = !pttHardMuted;
+    await syncPttMic();
+    return;
+  }
+
   try {
     await room.localParticipant.setMicrophoneEnabled(!room.localParticipant.isMicrophoneEnabled);
   } finally {
@@ -258,12 +265,16 @@ export function toggleCallDeafen(): void {
   applyDeafen();
 
   const after = () => {
+    if (pttActive()) {
+      void syncPttMic();
+    }
+
     refreshBar();
     hooks?.onMajorChange();
   };
 
   if (deafened) {
-    micWasOnBeforeDeafen = room.localParticipant.isMicrophoneEnabled;
+    micWasOnBeforeDeafen = pttActive() ? true : room.localParticipant.isMicrophoneEnabled;
     void room.localParticipant.setMicrophoneEnabled(false).then(after, after);
   } else if (micWasOnBeforeDeafen) {
     void room.localParticipant.setMicrophoneEnabled(true).then(after, after);
@@ -394,10 +405,20 @@ let monitorAudioTrack: MediaStreamTrack | null = null;
 
 type DesktopMarker = {
   platform?: string;
-  systemAudioStatus?: () => Promise<{ state: string; detail: string; appVersion: string; realSinkDescription?: string; captureHint?: string }>;
+  systemAudioStatus?: () => Promise<{
+    state: string;
+    detail: string;
+    appVersion: string;
+    realSinkDescription?: string;
+    captureHint?: string;
+    mode?: "auto" | "off";
+  }>;
   startSystemAudioCapture?: () => Promise<{ ok: boolean; reason?: string }>;
   stopSystemAudioCapture?: () => Promise<unknown>;
   setCallActive?: (active: boolean) => Promise<unknown>;
+  setSystemAudioMode?: (mode: "auto" | "off") => Promise<unknown>;
+  setPushToTalkKey?: (code: string | null) => Promise<{ ok: boolean; global: boolean; reason?: string }>;
+  onPushToTalk?: (callback: (down: boolean) => void) => void;
 };
 
 function desktopMarker(): DesktopMarker | null {
@@ -424,6 +445,13 @@ let captureQuirkHint = "";
 let shareAudioError = "";
 
 async function routeCallAudioToRealDevice(room: Room): Promise<void> {
+  // An explicit output choice wins: someone who routed the call to a
+  // specific channel of a mixer interface must not be yanked back to the
+  // default device. This only steers the "follow the default" case.
+  if (savedDevice(OUTPUT_DEVICE_KEY)) {
+    return;
+  }
+
   const status = await desktopMarker()?.systemAudioStatus?.().catch(() => null);
   captureQuirkHint = status?.captureHint ?? "";
   const description = status && status.state === "ok" ? status.realSinkDescription : "";
@@ -524,6 +552,13 @@ function dropMonitorAudio(room: Room | null): void {
     if (room) {
       void room.localParticipant.unpublishTrack(track).catch(() => {});
     }
+  }
+
+  // The share is over: the shell gives the sound server back as it found
+  // it (default sink restored, apps rescued) instead of holding the
+  // capture plumbing until the app quits.
+  if (desktopPlatform() === "linux") {
+    void desktopMarker()?.stopSystemAudioCapture?.();
   }
 }
 
@@ -736,6 +771,228 @@ function stopNativeShareAudio(room: Room | null): void {
 // its level stays under the threshold; attack/hold/release keep word edges
 // intact instead of clipping them.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Push to talk. The mic publication stays up (so opening it is instant) but
+// muted; holding the key unmutes it, releasing re-mutes after a short tail
+// so the last syllable isn't clipped. In-window keys work everywhere; the
+// desktop shell adds a global hook so it works from inside a game.
+// ---------------------------------------------------------------------------
+const PTT_KEY = "venpoint.call.ptt";
+const PTT_RELEASE_MS = 180;
+
+type PttSettings = { enabled: boolean; code: string | null; label: string };
+
+function pttSettings(): PttSettings {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(PTT_KEY) ?? "") as Partial<PttSettings>;
+    return {
+      enabled: parsed.enabled === true,
+      code: typeof parsed.code === "string" && parsed.code ? parsed.code : null,
+      label: typeof parsed.label === "string" ? parsed.label : "",
+    };
+  } catch {
+    return { enabled: false, code: null, label: "" };
+  }
+}
+
+function rememberPtt(next: PttSettings): void {
+  try {
+    localStorage.setItem(PTT_KEY, JSON.stringify(next));
+  } catch {
+    // private mode: the setting just doesn't persist
+  }
+}
+
+function pttActive(): boolean {
+  const settings = pttSettings();
+  return settings.enabled && Boolean(settings.code);
+}
+
+// Human label for a KeyboardEvent.code / mouse pseudo-code.
+function pttLabelFor(code: string): string {
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (code === "Mouse4" || code === "Mouse5") return `Mouse ${code.slice(5)}`;
+  const named: Record<string, string> = {
+    Backquote: "`",
+    ShiftLeft: "Left Shift",
+    ShiftRight: "Right Shift",
+    ControlLeft: "Left Ctrl",
+    ControlRight: "Right Ctrl",
+    AltLeft: "Left Alt",
+    AltRight: "Right Alt",
+    MetaLeft: "Left Meta",
+    MetaRight: "Right Meta",
+    CapsLock: "Caps Lock",
+  };
+  return named[code] ?? code.replace(/([a-z])([A-Z])/g, "$1 $2");
+}
+
+let pttHeld = false;
+// The Mute button while push-to-talk is on: a hard mute the key can't open.
+let pttHardMuted = false;
+let pttReleaseTimer: number | null = null;
+// Whether the desktop shell's global hook accepted the key (else in-window only).
+let pttGlobal = false;
+
+async function syncPttMic(): Promise<void> {
+  const room = active?.room;
+
+  if (!room || !pttActive()) {
+    return;
+  }
+
+  const publication = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+
+  if (!publication?.track) {
+    return;
+  }
+
+  const live = pttHeld && !pttHardMuted && !deafened;
+
+  try {
+    if (live && publication.isMuted) {
+      await publication.unmute();
+    } else if (!live && !publication.isMuted) {
+      await publication.mute();
+    }
+  } catch (error) {
+    console.warn("Push-to-talk mic toggle failed:", error);
+  }
+
+  refreshBar();
+  hooks?.onMajorChange();
+}
+
+function handlePtt(down: boolean): void {
+  if (!pttActive()) {
+    return;
+  }
+
+  if (pttReleaseTimer !== null) {
+    window.clearTimeout(pttReleaseTimer);
+    pttReleaseTimer = null;
+  }
+
+  if (down) {
+    if (!pttHeld) {
+      pttHeld = true;
+      void syncPttMic();
+    }
+
+    return;
+  }
+
+  pttReleaseTimer = window.setTimeout(() => {
+    pttReleaseTimer = null;
+    pttHeld = false;
+    void syncPttMic();
+  }, PTT_RELEASE_MS);
+}
+
+function pttCodeOf(event: KeyboardEvent | MouseEvent): string | null {
+  if (event instanceof KeyboardEvent) {
+    return event.code || null;
+  }
+
+  return event.button === 3 ? "Mouse4" : event.button === 4 ? "Mouse5" : null;
+}
+
+// In-window path (browsers, Wayland, and a focused desktop window).
+window.addEventListener(
+  "keydown",
+  (event) => {
+    if (!event.repeat && pttCodeOf(event) === pttSettings().code) {
+      handlePtt(true);
+    }
+  },
+  true
+);
+window.addEventListener(
+  "keyup",
+  (event) => {
+    if (pttCodeOf(event) === pttSettings().code) {
+      handlePtt(false);
+    }
+  },
+  true
+);
+window.addEventListener(
+  "mousedown",
+  (event) => {
+    if (pttCodeOf(event) === pttSettings().code) {
+      event.preventDefault();
+      handlePtt(true);
+    }
+  },
+  true
+);
+window.addEventListener(
+  "mouseup",
+  (event) => {
+    if (pttCodeOf(event) === pttSettings().code) {
+      handlePtt(false);
+    }
+  },
+  true
+);
+// Losing the window mid-hold must not leave the mic open.
+window.addEventListener("blur", () => {
+  if (!pttGlobal) {
+    handlePtt(false);
+  }
+});
+
+// Tell the desktop shell which key to watch globally (null = stop the hook).
+// Resolves once the shell has answered, so callers can report whether the
+// key is global or in-window only.
+async function syncDesktopPtt(): Promise<void> {
+  const marker = desktopMarker();
+
+  if (!marker?.setPushToTalkKey) {
+    return;
+  }
+
+  const settings = pttSettings();
+
+  try {
+    const result = await marker.setPushToTalkKey(settings.enabled ? settings.code : null);
+    pttGlobal = Boolean(result?.global);
+  } catch {
+    pttGlobal = false;
+  }
+}
+
+desktopMarker()?.onPushToTalk?.((down) => handlePtt(down));
+void syncDesktopPtt();
+
+// Switching the mode mid-call: PTT on starts closed; PTT off reopens the
+// mic unless it was hard-muted.
+async function applyPttModeChange(): Promise<void> {
+  const room = active?.room;
+  await syncDesktopPtt();
+
+  if (!room) {
+    return;
+  }
+
+  const publication = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+
+  if (pttActive()) {
+    pttHeld = false;
+    await syncPttMic();
+    return;
+  }
+
+  if (publication?.track && publication.isMuted && !pttHardMuted && !deafened) {
+    await publication.unmute().catch(() => {});
+  }
+
+  pttHardMuted = false;
+  refreshBar();
+  hooks?.onMajorChange();
+}
+
 const MIC_PROC_KEY = "venpoint.call.micproc";
 // Gate tuning knobs (milliseconds): how fast it opens on speech, how long
 // it stays open after the level drops, how fast it fades closed.
@@ -1221,6 +1478,13 @@ export async function joinCall(conversationKey: string, wsUrl: string, token: st
     // Inside the click gesture: mic permission + autoplay unlock together.
     await room.localParticipant.setMicrophoneEnabled(true);
     await room.startAudio();
+
+    // Push-to-talk joins muted; the key opens the mic.
+    if (pttActive()) {
+      pttHeld = false;
+      pttHardMuted = false;
+      await syncPttMic();
+    }
 
     // Constraints were already applied at capture; the gate is ours to add.
     if (micProcSettings().gate) {
@@ -1893,6 +2157,111 @@ export async function buildAudioSettings(): Promise<HTMLElement> {
   addToggle("Noise gate", "gate");
   procRow.append(el("label", "call-micproc-toggle", el("span", "meta", "Gate threshold"), gateSlider));
   row.append(procRow);
+
+  // Linux desktop: the share-audio capture sink is opt-out for people whose
+  // routing must not be touched (mixer interfaces with per-app channels).
+  const marker = desktopMarker();
+
+  if (desktopPlatform() === "linux" && marker?.setSystemAudioMode) {
+    const captureBox = document.createElement("input");
+    captureBox.type = "checkbox";
+    captureBox.checked = true;
+    void marker
+      .systemAudioStatus?.()
+      .then((status) => {
+        captureBox.checked = status.mode !== "off";
+      })
+      .catch(() => {});
+    captureBox.addEventListener("change", () => {
+      void marker.setSystemAudioMode?.(captureBox.checked ? "auto" : "off");
+    });
+    row.append(
+      el(
+        "div",
+        "call-capture-mode",
+        el("label", "call-micproc-toggle", captureBox, el("span", "meta", "Capture system audio for streams")),
+        el(
+          "div",
+          "meta",
+          "While you stream, Venpoint makes a capture sink your default output so your friends hear your game. " +
+            "Turn this off if you route apps to specific channels of an audio interface — your routing is then never touched (streams go out without system audio)."
+        )
+      )
+    );
+  }
+
+  // Push to talk.
+  const ptt = pttSettings();
+  const pttRow = el("div", "call-ptt");
+  const pttBox = document.createElement("input");
+  pttBox.type = "checkbox";
+  pttBox.checked = ptt.enabled;
+  const keyButton = el("button", "ghost call-ptt-key", ptt.code ? ptt.label : "Set key");
+  const clearButton = el("button", "ghost call-ptt-clear", "Clear");
+  const pttStatus = el("span", "meta call-ptt-status");
+
+  const describe = () => {
+    const current = pttSettings();
+    keyButton.textContent = current.code ? current.label : "Set key";
+    pttStatus.textContent = !current.enabled
+      ? ""
+      : !current.code
+        ? "Pick a key to enable push-to-talk."
+        : desktopMarker()?.setPushToTalkKey
+          ? pttGlobal
+            ? `Hold ${current.label} to talk — works from inside any app.`
+            : `Hold ${current.label} to talk while Venpoint is focused.`
+          : `Hold ${current.label} to talk while this tab is focused.`;
+  };
+
+  pttBox.addEventListener("change", () => {
+    rememberPtt({ ...pttSettings(), enabled: pttBox.checked });
+    void applyPttModeChange().then(describe);
+  });
+
+  keyButton.addEventListener("click", () => {
+    keyButton.textContent = "Press a key…";
+    const finish = (code: string | null) => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("mousedown", onMouse, true);
+
+      if (code) {
+        rememberPtt({ ...pttSettings(), code, label: pttLabelFor(code) });
+      }
+
+      void applyPttModeChange().then(describe);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      finish(event.code === "Escape" ? null : event.code);
+    };
+    const onMouse = (event: MouseEvent) => {
+      const code = pttCodeOf(event);
+
+      if (code) {
+        event.preventDefault();
+        event.stopPropagation();
+        finish(code);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("mousedown", onMouse, true);
+  });
+
+  clearButton.addEventListener("click", () => {
+    rememberPtt({ ...pttSettings(), code: null, label: "" });
+    void applyPttModeChange().then(describe);
+  });
+
+  pttRow.append(
+    el("label", "call-micproc-toggle", pttBox, el("span", "meta", "Push to talk")),
+    keyButton,
+    clearButton,
+    pttStatus
+  );
+  row.append(pttRow);
+  describe();
   return row;
 }
 
@@ -1972,7 +2341,22 @@ function refreshBar(): void {
   const controls: HTMLElement[] = [];
 
   const micOn = room.localParticipant.isMicrophoneEnabled;
-  const muteButton = el("button", "ghost", micOn ? "Mute" : "Unmute");
+  const ptt = pttActive();
+  const muteButton = el(
+    "button",
+    `ghost${ptt && pttHardMuted ? " active" : ""}`,
+    ptt ? (pttHardMuted ? "Unmute (PTT)" : `🎙 PTT · ${pttSettings().label}`) : micOn ? "Mute" : "Unmute"
+  );
+
+  if (ptt) {
+    muteButton.setAttribute(
+      "title",
+      pttHardMuted
+        ? "Push-to-talk is on and the mic is hard-muted — click to let the key open it again"
+        : `Push-to-talk: hold ${pttSettings().label} to talk${pttGlobal ? " (works from any app)" : " (while Venpoint is focused)"}. Click to mute entirely.`
+    );
+  }
+
   muteButton.addEventListener("click", () => {
     (muteButton as HTMLButtonElement).disabled = true;
     void toggleCallMute();
