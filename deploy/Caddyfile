@@ -4,6 +4,23 @@
 __DOMAIN__ {
 	encode zstd gzip
 
+	# Browser-side hardening on every response. HSTS pins HTTPS for a year;
+	# nosniff stops uploaded images being reinterpreted as scripts;
+	# frame-ancestors/XFO block clickjacking; Permissions-Policy denies
+	# device features the app never uses (mic/screen capture stay default,
+	# i.e. same-origin only). The Via header just advertises the proxy.
+	header {
+		# defer: applied when the response is written, so headers coming
+		# back from the proxied Node process can't shadow them.
+		defer
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), geolocation=(), payment=(), usb=(), midi=(), magnetometer=(), gyroscope=(), accelerometer=()"
+		-Via
+	}
+
 	# LiveKit signal websocket: wss://<domain>/livekit -> :7880 (prefix
 	# stripped, so the client's /livekit/rtc lands on LiveKit's /rtc).
 	handle_path /livekit/* {
@@ -19,10 +36,21 @@ __DOMAIN__ {
 	handle_path /games/mtg/* {
 		root * /opt/venpoint/games/mtg
 		header Cache-Control "no-cache"
+		# The game pulls card data and art from third-party APIs and can be
+		# pointed at a custom PeerJS host, so its policy allows https/wss
+		# resources broadly; what it still forbids is remote script (only
+		# its own files and inline blocks run), plugins, and framing.
+		header >Content-Security-Policy "default-src 'self' https: wss: data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 		file_server
 	}
 
 	handle {
+		# The app itself: scripts only from this origin (plus blob: for the
+		# audio worklets it builds in memory, and WebAssembly for libsignal's
+		# crypto); no inline script at all;
+		# network only to this origin (LiveKit rides /livekit here); the
+		# one embed is the no-cookie YouTube player; nothing may frame us.
+		header >Content-Security-Policy "default-src 'self'; script-src 'self' blob: 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' wss://__DOMAIN__ data: blob:; worker-src 'self' blob:; frame-src https://www.youtube-nocookie.com; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 		reverse_proxy 127.0.0.1:3001 {
 			# SSE event stream: forward bytes as they arrive, never buffer.
 			flush_interval -1
