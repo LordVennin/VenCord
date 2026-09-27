@@ -22,6 +22,11 @@ import { guardRender } from "./pointer-guard.ts";
 
 type CallHooks = {
   onMajorChange: () => void;
+  // The room disconnected (leave, drop, or alone-timeout). `remaining` is
+  // who was still in the room at that moment, straight from the SFU
+  // session — authoritative, unlike the room listing, which trails
+  // participant changes by seconds. Empty means the call is over.
+  onLeft: (conversationKey: string, remaining: string[]) => void;
   avatarFor: (username: string) => HTMLElement;
   openConversation: (key: string) => void;
   labelFor: (conversationKey: string) => string;
@@ -1271,7 +1276,17 @@ function ensureAudioSink(): HTMLElement {
   return audioSink;
 }
 
+// Who was in the room when we chose to leave — captured BEFORE disconnect,
+// because livekit-client empties the participant map before it emits
+// Disconnected. Unexpected drops fall back to whatever the map still holds.
+let leaveSnapshot: string[] | null = null;
+
 function cleanup(): void {
+  const leftKey = active?.conversationKey ?? null;
+  const remaining =
+    leaveSnapshot ?? [...(active?.room.remoteParticipants.values() ?? [])].map((participant) => participant.identity);
+  leaveSnapshot = null;
+
   for (const sid of [...pipWindows.keys()]) {
     closePipFor(sid);
   }
@@ -1296,6 +1311,11 @@ function cleanup(): void {
   deafened = false;
   micWasOnBeforeDeafen = false;
   void desktopMarker()?.setCallActive?.(false);
+
+  if (leftKey) {
+    hooks?.onLeft(leftKey, remaining);
+  }
+
   hooks?.onMajorChange();
 }
 
@@ -1508,6 +1528,7 @@ export async function leaveCall(): Promise<void> {
   const room = active?.room;
 
   if (room) {
+    leaveSnapshot = [...room.remoteParticipants.values()].map((participant) => participant.identity);
     await room.disconnect();
   }
 }

@@ -35,9 +35,10 @@ export type MessagePayload =
   | { v: 1; kind: "retract"; target: string; group?: GroupTag }
   // Pin/unpin a message for the whole conversation — anyone in it may pin.
   | { v: 1; kind: "pin"; target: string; remove?: boolean; group?: GroupTag }
-  // Announces that the sender started a voice call in this conversation —
-  // authenticated by the ratchet like any message; the server learns nothing.
-  | { v: 1; kind: "call"; action: "start"; group?: GroupTag }
+  // Announces that the sender started a voice call in this conversation
+  // (or, as the last one out, that it ended) — authenticated by the ratchet
+  // like any message; the server learns nothing.
+  | { v: 1; kind: "call"; action: "start" | "end"; group?: GroupTag }
   // Carries no user content; its prekey envelope makes the receiving client
   // promote a freshly bootstrapped session (automatic session reset).
   | { v: 1; kind: "control"; action: "session-reset" };

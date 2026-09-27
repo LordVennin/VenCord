@@ -325,6 +325,71 @@ function liveCallParticipants(key: string): number | null {
   return null;
 }
 
+// Leaving a call: the SFU keeps listing us for a moment and the poll cadence
+// adds seconds on top, so the local live-call state is reconciled the
+// instant the room disconnects, and polls ignore our own name for a grace
+// period. The last one out also announces the end through the encrypted
+// path, so everyone else's bar drops without waiting for a poll.
+const LEFT_CALL_GRACE_MS = 8_000;
+const recentlyLeft: Record<string, number> = {};
+
+function withoutSelf(count: number, members: string[]): { count: number; members: string[] } {
+  const me = api.currentUser?.username;
+
+  if (members.length > 0) {
+    const rest = me ? members.filter((member) => member !== me) : members;
+    return { count: rest.length, members: rest };
+  }
+
+  return { count: Math.max(0, count - 1), members };
+}
+
+function noteCallLeft(key: string, remaining: string[]): void {
+  recentlyLeft[key] = Date.now();
+  delete announcedCalls[key];
+  delete announcedCallers[key];
+
+  if (remaining.length === 0) {
+    delete activeCalls[key];
+    delete activeCallMembers[key];
+  } else {
+    activeCalls[key] = remaining.length;
+    activeCallMembers[key] = remaining;
+  }
+
+  if (remaining.length === 0) {
+    void sendPayloadTo({ username: key, displayName: key } as ApiUser, { v: 1, kind: "call", action: "end" }, null).catch(
+      () => {}
+    );
+  }
+
+  void renderMain();
+  void pollActiveCalls();
+  window.setTimeout(() => void pollActiveCalls(), 1500);
+  window.setTimeout(() => void pollActiveCalls(), 3000);
+  window.setTimeout(() => void pollActiveCalls(), 6000);
+}
+
+// While a join bar is on screen for the open conversation, poll every few
+// seconds instead of the idle cadence, so the other side hanging up is
+// noticed promptly even without an end announcement.
+let liveBarPollTimer: number | null = null;
+
+function scheduleLiveBarPoll(): void {
+  if (liveBarPollTimer !== null) {
+    return;
+  }
+
+  liveBarPollTimer = window.setTimeout(() => {
+    liveBarPollTimer = null;
+    void pollActiveCalls().then(() => {
+      if (activePeer && liveCallParticipants(activePeer.username) && activeCallKey() !== activePeer.username) {
+        scheduleLiveBarPoll();
+      }
+    });
+  }, 3000);
+}
+
 function liveCallMembers(key: string): string[] {
   if (activeCalls[key]) {
     return activeCallMembers[key] ?? [];
@@ -364,6 +429,36 @@ async function pollActiveCalls(): Promise<void> {
     for (const call of calls) {
       next[call.conversation] = call.participants;
       nextMembers[call.conversation] = call.members ?? [];
+    }
+
+    // Just left: the SFU may still count us — don't let the poll put us
+    // back in a call we hung up on.
+    for (const [key, at] of Object.entries(recentlyLeft)) {
+      if (Date.now() - at > LEFT_CALL_GRACE_MS) {
+        delete recentlyLeft[key];
+        continue;
+      }
+
+      // The listing can trail the SFU by seconds: while it still says
+      // "no room", keep the snapshot we took on the way out.
+      if (!next[key]) {
+        if (activeCalls[key]) {
+          next[key] = activeCalls[key];
+          nextMembers[key] = activeCallMembers[key] ?? [];
+        }
+
+        continue;
+      }
+
+      const stripped = withoutSelf(next[key], nextMembers[key] ?? []);
+
+      if (stripped.count <= 0) {
+        delete next[key];
+        delete nextMembers[key];
+      } else {
+        next[key] = stripped.count;
+        nextMembers[key] = stripped.members;
+      }
     }
 
     // Reconcile announcements: confirmed ones hand over to polled state;
@@ -2117,6 +2212,20 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
         if (payload.kind === "control") {
           // Session bookkeeping only (e.g. session-reset ping) — decrypting
           // it already did the work of promoting the fresh session.
+        } else if (payload.kind === "call" && payload.action === "end") {
+          // The last participant hung up: clear the live-call state now
+          // rather than on the next poll. Stale replays are ignored.
+          const groupTag = payload.group;
+          const conversationKey = groupTag ? groupKeyFor(groupTag.id) : message.senderUsername;
+          const endAge = Date.now() - Date.parse(message.createdAt);
+
+          if (Number.isFinite(endAge) && endAge < CALL_ANNOUNCEMENT_FRESH_MS) {
+            delete activeCalls[conversationKey];
+            delete activeCallMembers[conversationKey];
+            delete announcedCalls[conversationKey];
+            delete announcedCallers[conversationKey];
+            void pollActiveCalls();
+          }
         } else if (payload.kind === "call") {
           const groupTag = payload.group;
           const conversationKey = groupTag ? groupKeyFor(groupTag.id) : message.senderUsername;
@@ -5288,6 +5397,7 @@ async function renderMain(): Promise<void> {
     const liveHere = liveCallParticipants(activePeer.username);
 
     if (callsEnabled && liveHere && activeCallKey() !== activePeer.username) {
+      scheduleLiveBarPoll();
       const joinButton = el("button", {}, "Join");
       joinButton.addEventListener("click", () => {
         joinButton.disabled = true;
@@ -5852,6 +5962,7 @@ async function bootstrapSession(): Promise<void> {
 
   initCalls({
     onMajorChange: () => void renderMain(),
+    onLeft: noteCallLeft,
     avatarFor: (username) => avatarEl(username, username, 22),
     openConversation,
     labelFor: (key) => (isGroupKey(key) ? groupForKey(key)?.name ?? "group" : key),
