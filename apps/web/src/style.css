@@ -130,6 +130,10 @@ body[data-theme="wine"] {
 
 .rail-ava {
   position: relative;
+  /* Size to the avatar itself: as an inline span the wrapper sat on the
+     text baseline and grew to the line box, so the rings hugged a box
+     taller than the picture — a gap under every online/active avatar. */
+  display: inline-flex;
   cursor: pointer;
   border-radius: 50%;
 }
