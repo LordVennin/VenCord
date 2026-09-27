@@ -1842,3 +1842,67 @@ test("presence: online means a live event stream, visible to friends only", asyn
   const after = await xandra.api.request("GET", "/presence");
   assert.deepEqual(after.online, []);
 });
+
+// Cross-account boundaries the other tests don't pin down directly: a
+// forged or altered session token buys nothing, and one account's emotes,
+// game storage and friendships are unreachable from another.
+test("session tokens are tamper-proof and foreign resources stay out of reach", async () => {
+  const ana = await createActor("ana_bound");
+  const bo = await createActor("bo_bound");
+  const auth = (token: string, extra: Record<string, string> = {}) => ({ Authorization: `Bearer ${token}`, ...extra });
+  const status = async (token: string, method: string, path: string, body?: unknown) =>
+    (
+      await fetch(`${API_BASE}${path}`, {
+        method,
+        headers: auth(token, body !== undefined ? { "Content-Type": "application/json" } : {}),
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      })
+    ).status;
+
+  // Token tampering: a rewritten subject, an unsigned "alg: none" token, and
+  // a clipped signature are all refused; the untouched token still works.
+  const [header, payload, signature] = ana.token.split(".");
+  const b64 = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Record<string, unknown>;
+  assert.equal(await status(`${header}.${b64({ ...claims, sub: bo.username, username: bo.username })}.${signature}`, "GET", "/me/profile"), 401);
+  assert.equal(await status(`${b64({ alg: "none", typ: "JWT" })}.${payload}.`, "GET", "/me/profile"), 401);
+  assert.equal(await status(`${header}.${payload}.${signature.slice(0, -4)}`, "GET", "/me/profile"), 401);
+  assert.equal(await status(ana.token, "GET", "/me/profile"), 200);
+
+  // Emotes: another account cannot rename or delete yours, even knowing the id.
+  const created = await fetch(`${API_BASE}/me/emotes?name=mine`, {
+    method: "POST",
+    headers: auth(ana.token, { "Content-Type": "image/png" }),
+    body: new Uint8Array([137, 80, 78, 71, 9, 9, 9, 9]),
+  });
+  const { emoteId } = (await created.json()) as { emoteId: string };
+  assert.equal(await status(bo.token, "PATCH", `/me/emotes/${emoteId}`, { name: "stolen" }), 404);
+  assert.equal(await status(bo.token, "DELETE", `/me/emotes/${emoteId}`), 404);
+  const stillMine = await ana.api.request("GET", "/me/emotes");
+  assert.deepEqual((stillMine.emotes as Array<{ name: string }>).map((e) => e.name), ["mine"]);
+
+  // Game storage: namespaced per account — same key, separate values.
+  await ana.api.request("PUT", "/games/mtg/storage/decks", { value: "ana's decks" });
+  assert.equal(await status(bo.token, "GET", "/games/mtg/storage/decks"), 404);
+  await bo.api.request("PUT", "/games/mtg/storage/decks", { value: "bo's decks" });
+  assert.equal((await ana.api.request("GET", "/games/mtg/storage/decks")).value, "ana's decks");
+
+  // Blobs are end-to-end encrypted ciphertext under an unguessable id: any
+  // signed-in user holding the id can fetch the bytes (only the intended
+  // recipient holds the key), and a made-up id is simply not found.
+  const upload = await fetch(`${API_BASE}/blobs`, {
+    method: "POST",
+    headers: auth(ana.token, { "Content-Type": "application/octet-stream" }),
+    body: new Uint8Array([1, 2, 3, 4]),
+  });
+  const { blobId } = (await upload.json()) as { blobId: string };
+  assert.equal(await status(bo.token, "GET", `/blobs/${blobId}`), 200);
+  assert.equal(await status(bo.token, "GET", "/blobs/not-a-real-blob-id"), 404);
+
+  // Friendship cannot be conjured by "accepting" a request nobody sent.
+  assert.ok((await status(bo.token, "POST", `/friends/requests/${ana.username}/accept`)) >= 400);
+  const friendsOfBo = await bo.api.request("GET", "/friends");
+  assert.equal((friendsOfBo.friends as Array<{ username: string }>).some((f) => f.username === ana.username), false);
+
+  await ana.api.request("DELETE", `/me/emotes/${emoteId}`);
+});
