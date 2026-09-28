@@ -903,11 +903,20 @@ function pttCodeOf(event: KeyboardEvent | MouseEvent): string | null {
   return event.button === 3 ? "Mouse4" : event.button === 4 ? "Mouse5" : null;
 }
 
+// True only when push-to-talk is on AND this event is its configured key.
+// (A plain left click maps to no code; with nothing configured, "no code
+// equals no code" once matched every click and swallowed it — no text
+// selection, no click-to-focus.)
+function isPttInput(event: KeyboardEvent | MouseEvent): boolean {
+  const code = pttSettings().code;
+  return pttActive() && code !== null && pttCodeOf(event) === code;
+}
+
 // In-window path (browsers, Wayland, and a focused desktop window).
 window.addEventListener(
   "keydown",
   (event) => {
-    if (!event.repeat && pttCodeOf(event) === pttSettings().code) {
+    if (!event.repeat && isPttInput(event)) {
       handlePtt(true);
     }
   },
@@ -916,7 +925,7 @@ window.addEventListener(
 window.addEventListener(
   "keyup",
   (event) => {
-    if (pttCodeOf(event) === pttSettings().code) {
+    if (isPttInput(event)) {
       handlePtt(false);
     }
   },
@@ -925,7 +934,7 @@ window.addEventListener(
 window.addEventListener(
   "mousedown",
   (event) => {
-    if (pttCodeOf(event) === pttSettings().code) {
+    if (isPttInput(event)) {
       event.preventDefault();
       handlePtt(true);
     }
@@ -935,7 +944,7 @@ window.addEventListener(
 window.addEventListener(
   "mouseup",
   (event) => {
-    if (pttCodeOf(event) === pttSettings().code) {
+    if (isPttInput(event)) {
       handlePtt(false);
     }
   },
