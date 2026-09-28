@@ -2826,6 +2826,11 @@ function clearStagedAttachments(): void {
 
 const MAX_EMOTE_UPLOAD_BYTES = 2 * 1024 * 1024;
 let emotePickerOpen = false;
+// Upload progress/errors for the picker. Kept OUTSIDE the picker's DOM:
+// any re-render (a message arriving, a presence tick) rebuilds the picker,
+// and a message written only into the old element silently vanished — so
+// a refused upload looked like nothing happened at all.
+let emotePickerNotice = "";
 let emoteLibrary: EmoteSummary[] | null = null;
 const emoteUrlCache = new Map<string, string>();
 
@@ -2871,7 +2876,7 @@ async function prepareEmoteUpload(file: File): Promise<{ bytes: ArrayBuffer; mim
   if (isAnimatedImage(file.type, raw)) {
     if (raw.byteLength > MAX_EMOTE_UPLOAD_BYTES) {
       throw new Error(
-        `Animated emotes can't be shrunk without losing the animation — keep them under ${formatFileSize(MAX_EMOTE_UPLOAD_BYTES)}.`
+        `too large (${formatFileSize(raw.byteLength)}). Animated emotes can't be shrunk without losing the animation — keep them under ${formatFileSize(MAX_EMOTE_UPLOAD_BYTES)}.`
       );
     }
 
@@ -3001,7 +3006,7 @@ function openEmoteMenu(emote: EmoteSummary, x: number, y: number): void {
 }
 
 function buildEmotePicker(peer: ApiUser): HTMLElement {
-  const statusLine = el("div", { class: "meta emote-status" });
+  const statusLine = el("div", { class: "meta emote-status" }, emotePickerNotice);
   const grid = el("div", { class: "emote-grid" });
 
   const addInput = el("input", {
@@ -3023,16 +3028,19 @@ function buildEmotePicker(peer: ApiUser): HTMLElement {
       return;
     }
 
-    statusLine.textContent = "Adding…";
+    emotePickerNotice = `Adding ${file.name}…`;
+    statusLine.textContent = emotePickerNotice;
     void (async () => {
       try {
         const prepared = await prepareEmoteUpload(file);
         await api.uploadEmote(defaultEmoteName(file.name), prepared.mimeType, prepared.bytes);
         emoteLibrary = null;
-        void renderMain();
+        emotePickerNotice = "";
       } catch (error) {
-        statusLine.textContent = error instanceof Error ? error.message : "Could not add that emote.";
+        emotePickerNotice = `${file.name}: ${error instanceof Error ? error.message : "could not be added."}`;
       }
+
+      void renderMain();
     })();
   });
 
@@ -5147,6 +5155,7 @@ async function renderMain(): Promise<void> {
     const emoteButton = el("button", { class: "ghost", title: "Your emotes & stickers" }, "😊");
     emoteButton.addEventListener("click", () => {
       emotePickerOpen = !emotePickerOpen;
+      emotePickerNotice = "";
       void renderMain();
     });
 
