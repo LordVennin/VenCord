@@ -2459,6 +2459,32 @@ body[data-shell="rail"] .msg-author.accented {
   color: #fff;
 }
 
+/* Connecting: the button is dead but visibly busy, not just greyed out. */
+button.call-joining,
+button.call-joining:disabled {
+  opacity: 1;
+  cursor: progress;
+  animation: call-joining-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes call-joining-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button.call-joining,
+  button.call-joining:disabled {
+    animation: none;
+    opacity: 0.75;
+  }
+}
+
 .call-mark {
   color: var(--ok);
   font-size: 13px;

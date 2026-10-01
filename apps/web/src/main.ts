@@ -251,6 +251,12 @@ let isAdminUser = false;
 let callsEnabled = false;
 // One-shot error from the last call attempt, shown once in the chat view.
 let callNotice = "";
+// Conversation whose call we are currently connecting to. Module state, so
+// every re-render during a slow connect (polls, presence, incoming
+// messages all rebuild the header) keeps showing a disabled "Joining…"
+// instead of handing out a fresh clickable button that starts a second,
+// racing connection.
+let joiningCallKey: string | null = null;
 // Usernames currently online (friends + group co-members), refreshed ~30s.
 let onlineUsers = new Set<string>();
 let presenceTimer: number | null = null;
@@ -540,9 +546,20 @@ function playRingChime(): void {
 async function startOrJoinCall(peer: ApiUser): Promise<void> {
   const conversationKey = peer.username;
 
+  if (joiningCallKey !== null) {
+    // A connect is already in flight; a second click must not start another.
+    return;
+  }
+
+  joiningCallKey = conversationKey;
+  const startedAt = performance.now();
+  await renderMain();
+
   try {
     const grant = await api.getCallToken(conversationKey);
     await joinCall(conversationKey, grant.wsUrl, grant.token);
+    console.info(`Joined call in ${Math.round(performance.now() - startedAt)} ms`);
+    joiningCallKey = null;
 
     if (isAloneInCall()) {
       // First one in announces the call through the normal encrypted path;
@@ -555,8 +572,11 @@ async function startOrJoinCall(peer: ApiUser): Promise<void> {
     void pollActiveCalls();
     await renderMain();
   } catch (error) {
-    console.error("Call failed:", error);
-    callNotice = error instanceof Error ? error.message : "Could not join the call.";
+    joiningCallKey = null;
+    const seconds = Math.round((performance.now() - startedAt) / 1000);
+    console.error(`Call failed after ${seconds}s:`, error);
+    const reason = error instanceof Error && error.message ? error.message : "Could not join the call.";
+    callNotice = seconds >= 5 ? `${reason} (gave up after ${seconds}s — check your connection and try again)` : reason;
     await renderMain();
   }
 }
@@ -5294,11 +5314,18 @@ async function renderMain(): Promise<void> {
     if (callsEnabled) {
       const conversationKey = activePeer.username;
       const inThisCall = activeCallKey() === conversationKey;
+      const joiningHere = joiningCallKey === conversationKey;
       const button = el(
         "button",
-        { class: "ghost", title: inThisCall ? "Leave the call" : "Start or join a voice call" },
-        inThisCall ? "Leave call" : "📞 Call"
+        {
+          class: joiningHere ? "ghost call-joining" : "ghost",
+          title: joiningHere ? "Connecting to the call…" : inThisCall ? "Leave the call" : "Start or join a voice call",
+        },
+        joiningHere ? "Joining…" : inThisCall ? "Leave call" : "📞 Call"
       );
+      // While any connect is in flight the button stays dead across
+      // re-renders, so impatient clicks can't start a second connection.
+      button.disabled = joiningCallKey !== null;
       button.addEventListener("click", () => {
         button.disabled = true;
 
@@ -5407,7 +5434,9 @@ async function renderMain(): Promise<void> {
 
     if (callsEnabled && liveHere && activeCallKey() !== activePeer.username) {
       scheduleLiveBarPoll();
-      const joinButton = el("button", {}, "Join");
+      const joiningHere = joiningCallKey === activePeer.username;
+      const joinButton = el("button", { class: joiningHere ? "call-joining" : "" }, joiningHere ? "Joining…" : "Join");
+      joinButton.disabled = joiningCallKey !== null;
       joinButton.addEventListener("click", () => {
         joinButton.disabled = true;
         void startOrJoinCall(activePeer!);
@@ -5416,7 +5445,13 @@ async function renderMain(): Promise<void> {
         el(
           "div",
           { class: "call-live-bar" },
-          el("span", { class: "call-live-who" }, `📞 Call in progress · ${callMembersLabel(activePeer.username)}`),
+          el(
+            "span",
+            { class: "call-live-who" },
+            joiningHere
+              ? `📞 Connecting to the call · ${callMembersLabel(activePeer.username)}`
+              : `📞 Call in progress · ${callMembersLabel(activePeer.username)}`
+          ),
           joinButton
         )
       );
