@@ -566,12 +566,13 @@ body[data-shell="rail"] .msg-time::before {
 
 body[data-shell="rail"] .composer {
   padding: 12px 5% 16px;
-  align-items: center;
+  align-items: flex-end;
 }
 
-body[data-shell="rail"] .composer input:not([type="file"]) {
-  border-radius: 999px;
+body[data-shell="rail"] .composer .composer-text {
+  border-radius: 20px;
   padding: 10px 18px;
+  min-height: 40px;
   background: var(--panel);
 }
 
@@ -650,9 +651,28 @@ input {
   width: 100%;
 }
 
-input:focus {
+input:focus,
+textarea:focus {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
+}
+
+/* Chat composer: one line tall until Shift+Enter adds more, up to ~6 lines. */
+.composer-text {
+  background: var(--bg);
+  border: 1px solid var(--edge);
+  border-radius: 4px;
+  color: var(--text);
+  padding: 9px 10px;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.35;
+  width: 100%;
+  min-height: 38px;
+  max-height: 160px;
+  resize: none;
+  overflow-y: auto;
+  box-sizing: border-box;
 }
 
 .auth-wrap {
@@ -1144,6 +1164,13 @@ body[data-shell="classic"] .chat-actions button:hover {
   display: flex;
   gap: 8px;
   padding: 12px 16px 16px;
+  /* Buttons hug the bottom edge as the composer grows. */
+  align-items: flex-end;
+}
+
+/* Line breaks typed with Shift+Enter show as line breaks. */
+.msg-text {
+  white-space: pre-wrap;
 }
 
 /* Emote/sticker picker: sits between the messages and the composer. */

@@ -3287,7 +3287,7 @@ let lastRenderedPeerUsername: string | null = null;
 
 function captureUiState() {
   const list = document.querySelector<HTMLDivElement>(".messages");
-  const composer = document.querySelector<HTMLInputElement>('.composer input:not([type="file"])');
+  const composer = document.querySelector<HTMLTextAreaElement>(".composer textarea");
   const search = document.querySelector<HTMLInputElement>('input[placeholder="Add friend: exact username"]');
   const passwordInputs = [...document.querySelectorAll<HTMLInputElement>(".settings-panel input[type=\"password\"]")];
 
@@ -5165,9 +5165,18 @@ async function renderMain(): Promise<void> {
 
     const messageList = el("div", { class: "messages" }, ...withDaySeparators);
 
-    const input = el("input", {
+    // A textarea so Shift+Enter can start a new line; Enter still sends.
+    // It grows with its content (capped in CSS) and snaps back on send.
+    const input = el("textarea", {
+      class: "composer-text",
+      rows: "1",
       placeholder: activeGroup ? `Message ${activeGroup.name}` : `Message @${activePeer.username}`,
     });
+    const autosize = () => {
+      input.style.height = "auto";
+      input.style.height = `${input.scrollHeight}px`;
+    };
+    input.addEventListener("input", autosize);
     const sendButton = el("button", {}, "Send");
     const errorLine = el("div", { class: "error" });
     const fileInput = el("input", { type: "file", multiple: "", style: "display: none" });
@@ -5190,6 +5199,7 @@ async function renderMain(): Promise<void> {
       }
 
       input.value = "";
+      autosize();
       errorLine.textContent = "";
       const files = stagedAttachments.map((staged) => ({ file: staged.file, spoiler: staged.spoiler }));
       clearStagedAttachments();
@@ -5210,7 +5220,10 @@ async function renderMain(): Promise<void> {
 
     sendButton.addEventListener("click", () => submit());
     input.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
+      // Enter sends; Shift+Enter inserts a line break (the textarea's
+      // default). An IME still composing owns Enter until it commits.
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
         void submit();
       }
     });
@@ -5758,6 +5771,7 @@ async function renderMain(): Promise<void> {
         input.focus();
       } else if (uiState.composer) {
         input.value = uiState.composer.value;
+        autosize();
 
         if (uiState.composer.focused) {
           input.focus();
