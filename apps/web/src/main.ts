@@ -32,7 +32,6 @@ import {
   initCalls,
   isAloneInCall,
   joinCall,
-  leaveCall,
   renderCallBar,
   renderCallPill,
 } from "./calls.ts";
@@ -5324,29 +5323,25 @@ async function renderMain(): Promise<void> {
     // simply try and surface whatever comes back.
     let callButton: HTMLElement | "" = "";
 
-    if (callsEnabled) {
+    // Once in this conversation's call the call bar below carries the one
+    // Leave button; a second "Leave call" up here only read as a duplicate.
+    if (callsEnabled && activeCallKey() !== activePeer.username) {
       const conversationKey = activePeer.username;
-      const inThisCall = activeCallKey() === conversationKey;
       const joiningHere = joiningCallKey === conversationKey;
       const button = el(
         "button",
         {
           class: joiningHere ? "ghost call-joining" : "ghost",
-          title: joiningHere ? "Connecting to the call…" : inThisCall ? "Leave the call" : "Start or join a voice call",
+          title: joiningHere ? "Connecting to the call…" : "Start or join a voice call",
         },
-        joiningHere ? "Joining…" : inThisCall ? "Leave call" : "📞 Call"
+        joiningHere ? "Joining…" : "📞 Call"
       );
       // While any connect is in flight the button stays dead across
       // re-renders, so impatient clicks can't start a second connection.
       button.disabled = joiningCallKey !== null;
       button.addEventListener("click", () => {
         button.disabled = true;
-
-        if (inThisCall) {
-          void leaveCall();
-        } else {
-          void startOrJoinCall(activePeer!);
-        }
+        void startOrJoinCall(activePeer!);
       });
       callButton = button;
     }

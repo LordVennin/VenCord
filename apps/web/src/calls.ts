@@ -375,6 +375,64 @@ function closePipFor(sid: string): void {
   pipWindows.delete(sid);
 }
 
+// Electron exposes documentPictureInPicture but requestWindow() rejects
+// ("Internal error: no window"). Once that happens, every later pop-out
+// goes straight to classic PiP instead of failing silently again.
+let docPipUnavailable = false;
+
+function classicPopOut(video: HTMLVideoElement): void {
+  if (!document.pictureInPictureEnabled) {
+    return;
+  }
+
+  void (document.pictureInPictureElement === video ? document.exitPictureInPicture() : video.requestPictureInPicture()).catch(
+    (error) => console.warn("Picture-in-picture failed:", error)
+  );
+}
+
+// Per-stream tile sizes for the grid layout, keyed by sharer ("you" for our
+// own preview): width as a percentage of the share area, height in px.
+// Persisted so a friend's stream comes back the size you left it.
+const TILE_SIZE_KEY = "venpoint.call.tilesizes";
+type TileSize = { w: number; h: number };
+let tileSizes: Record<string, TileSize> | null = null;
+
+function loadTileSizes(): Record<string, TileSize> {
+  if (!tileSizes) {
+    try {
+      const parsed: unknown = JSON.parse(localStorage.getItem(TILE_SIZE_KEY) ?? "{}");
+      tileSizes = parsed && typeof parsed === "object" ? (parsed as Record<string, TileSize>) : {};
+    } catch {
+      tileSizes = {};
+    }
+  }
+
+  return tileSizes;
+}
+
+function rememberTileSizes(): void {
+  try {
+    localStorage.setItem(TILE_SIZE_KEY, JSON.stringify(loadTileSizes()));
+  } catch {
+    // storage full/unavailable: the size still applies for this session
+  }
+}
+
+function applyTileSize(panel: HTMLElement, size: TileSize | undefined): void {
+  if (size) {
+    panel.style.setProperty("--tile-w", `${size.w.toFixed(2)}%`);
+    panel.style.setProperty("--tile-h", `${Math.round(size.h)}px`);
+    panel.classList.add("sized");
+  } else {
+    panel.style.removeProperty("--tile-w");
+    panel.style.removeProperty("--tile-h");
+    panel.classList.remove("sized");
+  }
+}
+
+const GRID_GAP_PX = 10;
+const GRID_TILE_MIN_WIDTH = 220;
+
 // Sharer-chosen quality, persisted: capping at 720p halves the bandwidth a
 // share eats, which matters when several people stream at once.
 const SHARE_QUALITY_KEY = "venpoint.call.sharequality";
@@ -1825,14 +1883,12 @@ function syncShareSlot(): void {
         const shareSid = share.sid;
         const shareIdentity = share.identity;
         popOutButton.addEventListener("click", () => {
-          const api = docPipApi();
+          const api = docPipUnavailable ? null : docPipApi();
 
           if (!api) {
-            // Older engines: classic PiP (no controls of ours, but works).
-            void (document.pictureInPictureElement === video
-              ? document.exitPictureInPicture()
-              : video.requestPictureInPicture()
-            ).catch(() => {});
+            // Older engines and the desktop shell: classic PiP (no controls
+            // of ours, but it floats and keeps playing).
+            classicPopOut(video);
             return;
           }
 
@@ -1895,8 +1951,12 @@ function syncShareSlot(): void {
               refreshBar();
             });
           })().catch((error) => {
-            console.warn("Pop-out failed:", error);
+            console.warn("Pop-out window unavailable, using picture-in-picture instead:", error);
             pipWindows.delete(shareSid);
+            docPipUnavailable = true;
+            // Still inside the click's activation window, so the fallback
+            // can open on this same press rather than demanding another.
+            classicPopOut(video);
           });
         });
         viewControls.append(popOutButton);
@@ -1905,24 +1965,6 @@ function syncShareSlot(): void {
       const videoBox = el("div", "share-video-box", video);
       const resizeHandle = el("div", "share-resize-handle");
       resizeHandle.setAttribute("title", "Drag to resize · double-click to reset");
-      let dragStartY = 0;
-      let dragStartHeight = 0;
-      resizeHandle.addEventListener("pointerdown", (event) => {
-        dragStartY = event.clientY;
-        dragStartHeight = videoBox.offsetHeight;
-        resizeHandle.setPointerCapture(event.pointerId);
-      });
-      resizeHandle.addEventListener("pointermove", (event) => {
-        if (resizeHandle.hasPointerCapture(event.pointerId)) {
-          const next = Math.min(Math.max(dragStartHeight + event.clientY - dragStartY, 140), maxShareBoxHeight(videoBox));
-          videoBox.style.height = `${Math.round(next)}px`;
-        }
-      });
-      // Escape hatch: double-click snaps back to the default height.
-      resizeHandle.addEventListener("dblclick", () => {
-        videoBox.style.height = "";
-      });
-
       const panel = el(
         "div",
         "screen-share-panel",
@@ -1931,6 +1973,60 @@ function syncShareSlot(): void {
         videoBox,
         resizeHandle
       );
+      // Focus mode: the handle drags height only (width is the chat's).
+      // Grid mode: it drags a tile's width AND height, so two or three
+      // streams can be watched side by side at a size that is actually
+      // watchable instead of uniform thumbnails. Tiles wrap around a big one.
+      const tileKey = share.local ? "you" : share.identity;
+      applyTileSize(panel, loadTileSizes()[tileKey]);
+      let dragStartX = 0;
+      let dragStartY = 0;
+      let dragStartWidth = 0;
+      let dragStartHeight = 0;
+      let dragSlotWidth = 0;
+      const inGrid = () => shareSlot?.classList.contains("grid") ?? false;
+      resizeHandle.addEventListener("pointerdown", (event) => {
+        dragStartX = event.clientX;
+        dragStartY = event.clientY;
+        dragStartWidth = panel.offsetWidth;
+        dragStartHeight = videoBox.offsetHeight;
+        dragSlotWidth = shareSlot?.clientWidth ?? panel.offsetWidth;
+        resizeHandle.setPointerCapture(event.pointerId);
+      });
+      resizeHandle.addEventListener("pointermove", (event) => {
+        if (!resizeHandle.hasPointerCapture(event.pointerId)) {
+          return;
+        }
+
+        if (inGrid()) {
+          const width = Math.min(Math.max(dragStartWidth + event.clientX - dragStartX, GRID_TILE_MIN_WIDTH), dragSlotWidth);
+          // Percent of the slot including one gap, so N tiles at 100/N fit a row.
+          const w = ((width + GRID_GAP_PX) / (dragSlotWidth + GRID_GAP_PX)) * 100;
+          const h = Math.min(Math.max(dragStartHeight + event.clientY - dragStartY, 140), window.innerHeight * 0.85);
+          applyTileSize(panel, { w, h });
+          loadTileSizes()[tileKey] = { w, h };
+          return;
+        }
+
+        const next = Math.min(Math.max(dragStartHeight + event.clientY - dragStartY, 140), maxShareBoxHeight(videoBox));
+        videoBox.style.height = `${Math.round(next)}px`;
+      });
+      resizeHandle.addEventListener("pointerup", () => {
+        if (inGrid()) {
+          rememberTileSizes();
+        }
+      });
+      // Escape hatch: double-click snaps back to the default size.
+      resizeHandle.addEventListener("dblclick", () => {
+        if (inGrid()) {
+          applyTileSize(panel, undefined);
+          delete loadTileSizes()[tileKey];
+          rememberTileSizes();
+          return;
+        }
+
+        videoBox.style.height = "";
+      });
 
       // Fullscreen wraps the PANEL, so the volume slider and buttons stay
       // available — and the video is no longer the fullscreen element, which
