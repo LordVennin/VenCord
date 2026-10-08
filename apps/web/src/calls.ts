@@ -365,6 +365,14 @@ type DocPipWindow = Window & { close: () => void };
 const pipWindows = new Map<string, DocPipWindow>();
 
 function docPipApi(): { requestWindow: (options: { width: number; height: number }) => Promise<DocPipWindow> } | null {
+  // The desktop shell (Electron) exposes the API but cannot open the
+  // window: the attempt rejects AND leaks an about:blank window request
+  // to the shell, which the OS then tries to open ("cannot open
+  // about:blank"). Never try it there; classic PiP works in the shell.
+  if (desktopMarker()) {
+    return null;
+  }
+
   const api = (window as unknown as { documentPictureInPicture?: { requestWindow: (options: { width: number; height: number }) => Promise<DocPipWindow> } })
     .documentPictureInPicture;
   return api ?? null;

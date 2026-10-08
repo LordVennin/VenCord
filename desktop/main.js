@@ -745,7 +745,14 @@ function createWindow() {
   // Electron's default menu bar.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (!url.startsWith(APP_ORIGIN)) {
-      void shell.openExternal(url);
+      // Only real web links go to the system browser. Chromium also routes
+      // internal window requests here (a Document picture-in-picture
+      // attempt arrives as about:blank), and handing those to the OS
+      // produced a "cannot open about:blank" error dialog.
+      if (/^https?:\/\//i.test(url)) {
+        void shell.openExternal(url);
+      }
+
       return { action: "deny" };
     }
 
@@ -760,7 +767,10 @@ function createWindow() {
   mainWindow.webContents.on("will-navigate", (event, url) => {
     if (!url.startsWith(APP_ORIGIN)) {
       event.preventDefault();
-      void shell.openExternal(url);
+
+      if (/^https?:\/\//i.test(url)) {
+        void shell.openExternal(url);
+      }
     }
   });
 
