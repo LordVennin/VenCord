@@ -2756,6 +2756,7 @@ async function drainOutbound(): Promise<void> {
   }
 
   drainingOutbound = true;
+  let failure: string | null = null;
 
   try {
     while (outboundQueue.length > 0) {
@@ -2770,21 +2771,37 @@ async function drainOutbound(): Promise<void> {
             { id, text: item.text, ...(item.replyTo ? { replyTo: item.replyTo } : {}) }
           );
         } else {
-          await sendFileTo(item.peer, item.file, item.spoiler, item.sticker ?? false);
+          const fileItems = outboundQueue.filter((queued) => queued.kind === "file");
+          const name = item.file.name || (item.sticker ? "sticker" : "image");
+          uploadStatus = { name, stage: "encrypting", loaded: 0, total: item.file.size, position: 1, count: fileItems.length };
+          await renderMain();
+          await sendFileTo(item.peer, item.file, item.spoiler, item.sticker ?? false, (stage, loaded, total) => {
+            if (uploadStatus && uploadStatus.name === name) {
+              uploadStatus = { ...uploadStatus, stage, loaded, total };
+              patchUploadBar();
+            }
+          });
+          uploadStatus = null;
         }
 
         outboundQueue.shift();
         await renderMain();
       } catch (error) {
-        // Leave the failed item queued for the next attempt and surface the
-        // error above the composer (module state, so re-renders keep it).
-        composerNotice = error instanceof Error ? error.message : "Send failed.";
-        await renderMain();
+        // Leave the failed item queued for a Retry and surface the error
+        // above the composer (module state, so re-renders keep it).
+        uploadStatus = null;
+        failure = error instanceof Error ? error.message : "Send failed.";
         break;
       }
     }
   } finally {
     drainingOutbound = false;
+  }
+
+  if (failure !== null) {
+    // Rendered after the drain flag drops, so the notice can offer Retry.
+    composerNotice = failure;
+    await renderMain();
   }
 }
 
@@ -2802,6 +2819,78 @@ let stagedAttachments: StagedAttachment[] = [];
 // constantly during a chat), and a message written only into the old
 // error element vanished before anyone — on a phone, everyone — saw it.
 let composerNotice = "";
+
+// What the outbound queue is doing with a file right now, for the progress
+// bar above the composer. Module state for the same reason as the notice;
+// progress ticks patch the bar in place instead of re-rendering the view.
+type UploadStage = "encrypting" | "uploading" | "sending";
+let uploadStatus: { name: string; stage: UploadStage; loaded: number; total: number; position: number; count: number } | null = null;
+
+function uploadStatusLabel(status: NonNullable<typeof uploadStatus>): string {
+  const which = status.count > 1 ? ` · ${status.position} of ${status.count}` : "";
+
+  switch (status.stage) {
+    case "encrypting":
+      return `Encrypting ${status.name}${which}…`;
+    case "uploading": {
+      const percent = status.total > 0 ? Math.min(100, Math.round((status.loaded / status.total) * 100)) : 0;
+      return `Uploading ${status.name} · ${percent}% (${formatFileSize(status.loaded)} of ${formatFileSize(status.total)})${which}`;
+    }
+    case "sending":
+      return `Sending ${status.name}${which}…`;
+  }
+}
+
+function uploadStatusPercent(status: NonNullable<typeof uploadStatus>): number | null {
+  if (status.stage === "uploading" && status.total > 0) {
+    return Math.min(100, (status.loaded / status.total) * 100);
+  }
+
+  return status.stage === "sending" ? 100 : null;
+}
+
+// Cheap in-place update for progress ticks (several per second): the bar
+// element is rebuilt from state on the next full render anyway.
+function patchUploadBar(): void {
+  const bar = document.querySelector<HTMLElement>(".upload-bar");
+
+  if (!bar || !uploadStatus) {
+    return;
+  }
+
+  const label = bar.querySelector<HTMLElement>(".upload-bar-text");
+  const fill = bar.querySelector<HTMLElement>(".upload-bar-fill");
+  const percent = uploadStatusPercent(uploadStatus);
+
+  if (label) {
+    label.textContent = uploadStatusLabel(uploadStatus);
+  }
+
+  if (fill) {
+    fill.classList.toggle("indeterminate", percent === null);
+    fill.style.width = percent === null ? "" : `${percent.toFixed(1)}%`;
+  }
+}
+
+function buildUploadBar(): HTMLElement | null {
+  if (!uploadStatus) {
+    return null;
+  }
+
+  const percent = uploadStatusPercent(uploadStatus);
+  const fill = el("div", { class: `upload-bar-fill${percent === null ? " indeterminate" : ""}` });
+
+  if (percent !== null) {
+    fill.style.width = `${percent.toFixed(1)}%`;
+  }
+
+  return el(
+    "div",
+    { class: "upload-bar", role: "status", "aria-live": "polite" },
+    el("div", { class: "upload-bar-text" }, uploadStatusLabel(uploadStatus)),
+    el("div", { class: "upload-bar-track" }, fill)
+  );
+}
 
 function stageFiles(files: Iterable<File>): string | null {
   let error: string | null = null;
@@ -3133,7 +3222,13 @@ function buildEmotePicker(peer: ApiUser): HTMLElement {
   );
 }
 
-async function sendFileTo(peer: ApiUser, file: File, spoiler = false, sticker = false): Promise<void> {
+async function sendFileTo(
+  peer: ApiUser,
+  file: File,
+  spoiler = false,
+  sticker = false,
+  onStage?: (stage: UploadStage, loaded: number, total: number) => void
+): Promise<void> {
   if (file.size > MAX_ATTACHMENT_BYTES) {
     throw new Error(`Files are limited to ${formatFileSize(MAX_ATTACHMENT_BYTES)} for now (${file.name} is ${formatFileSize(file.size)}).`);
   }
@@ -3142,8 +3237,11 @@ async function sendFileTo(peer: ApiUser, file: File, spoiler = false, sticker = 
     throw new Error(`${file.name} is empty.`);
   }
 
+  onStage?.("encrypting", 0, file.size);
   const encrypted = await encryptAttachment(await file.arrayBuffer());
-  const uploaded = await api.uploadBlob(encrypted.ciphertext);
+  onStage?.("uploading", 0, encrypted.ciphertext.byteLength);
+  const uploaded = await api.uploadBlob(encrypted.ciphertext, (loaded, total) => onStage?.("uploading", loaded, total));
+  onStage?.("sending", 1, 1);
   const dimensions = file.type.startsWith("image/") ? await readImageDimensions(file) : null;
   const pointer: AttachmentPointer = {
     blobId: uploaded.blobId,
@@ -5743,13 +5841,30 @@ async function renderMain(): Promise<void> {
         composerNotice = "";
         void renderMain();
       });
+      const actions: HTMLElement[] = [];
+
+      // A failed send keeps its item queued; offer the retry right here
+      // instead of making the user guess that pressing Send again resends.
+      if (outboundQueue.length > 0 && !drainingOutbound) {
+        const retry = el("button", { class: "composer-notice-retry" }, "Retry");
+        retry.addEventListener("click", () => {
+          composerNotice = "";
+          void drainOutbound();
+          void renderMain();
+        });
+        actions.push(retry);
+      }
+
       noticeBar = el(
         "div",
         { class: "composer-notice", role: "alert" },
         el("span", { class: "composer-notice-text" }, `⚠ ${composerNotice}`),
+        ...actions,
         dismiss
       );
     }
+
+    const uploadBar = buildUploadBar();
 
     // Reply-in-progress bar above the composer.
     let replyBar: HTMLElement | null = null;
@@ -5778,6 +5893,7 @@ async function renderMain(): Promise<void> {
       ...(emotePickerOpen ? [buildEmotePicker(activePeer)] : []),
       ...(replyBar ? [replyBar] : []),
       ...(noticeBar ? [noticeBar] : []),
+      ...(uploadBar ? [uploadBar] : []),
       el("div", { class: "composer" }, attachButton, emoteButton, fileInput, input, sendButton)
     );
 

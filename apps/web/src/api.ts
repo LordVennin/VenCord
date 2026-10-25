@@ -490,28 +490,64 @@ export class ApiClient {
     return response;
   }
 
-  async uploadBlob(ciphertext: ArrayBuffer): Promise<{ blobId: string; size: number; expiresAt: string }> {
-    const response = await fetch("/api/blobs", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/octet-stream",
-        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
-      },
-      body: ciphertext,
+  // XMLHttpRequest rather than fetch: it is the only way to get upload
+  // progress events, which drive the "Uploading … 43%" bar. A network-level
+  // failure (offline, server unreachable, connection dropped mid-upload)
+  // is reported as a distinct, plain-language error from an HTTP rejection.
+  uploadBlob(
+    ciphertext: ArrayBuffer,
+    onProgress?: (loaded: number, total: number) => void
+  ): Promise<{ blobId: string; size: number; expiresAt: string }> {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/blobs");
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+
+      if (this.token) {
+        xhr.setRequestHeader("Authorization", `Bearer ${this.token}`);
+      }
+
+      xhr.upload.addEventListener("progress", (event) => {
+        if (onProgress) {
+          onProgress(event.loaded, event.lengthComputable ? event.total : ciphertext.byteLength);
+        }
+      });
+      xhr.addEventListener("error", () => reject(new Error("Upload failed: could not reach the server. Check your connection and try again.")));
+      xhr.addEventListener("abort", () => reject(new Error("Upload cancelled.")));
+      xhr.addEventListener("timeout", () => reject(new Error("Upload timed out. Check your connection and try again.")));
+      xhr.addEventListener("load", () => {
+        const refreshed = xhr.getResponseHeader("X-Refreshed-Token");
+
+        if (refreshed && refreshed !== this.token) {
+          this.token = refreshed;
+          localStorage.setItem(TOKEN_STORAGE_KEY, refreshed);
+        }
+
+        let payload: Record<string, unknown> = {};
+
+        try {
+          payload = JSON.parse(xhr.responseText) as Record<string, unknown>;
+        } catch {
+          // non-JSON body (a proxy error page): fall through with status only
+        }
+
+        if (xhr.status < 200 || xhr.status >= 300) {
+          reject(
+            new ApiError(
+              xhr.status,
+              typeof payload.code === "string" ? payload.code : "UNKNOWN",
+              typeof payload.message === "string"
+                ? `Upload rejected by the server: ${payload.message}`
+                : `Upload failed: the server answered ${xhr.status}.`
+            )
+          );
+          return;
+        }
+
+        resolve(payload as { blobId: string; size: number; expiresAt: string });
+      });
+      xhr.send(ciphertext);
     });
-
-    this.absorbRefreshedToken(response);
-    const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-
-    if (!response.ok) {
-      throw new ApiError(
-        response.status,
-        typeof payload.code === "string" ? payload.code : "UNKNOWN",
-        typeof payload.message === "string" ? payload.message : `Upload failed with status ${response.status}`
-      );
-    }
-
-    return payload as { blobId: string; size: number; expiresAt: string };
   }
 
   async downloadBlob(blobId: string): Promise<ArrayBuffer> {
