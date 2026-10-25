@@ -1168,6 +1168,37 @@ body[data-shell="classic"] .chat-actions button:hover {
   align-items: flex-end;
 }
 
+/* "Too large" / send-failure notice directly above the composer. */
+.composer-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 16px 6px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--danger) 16%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.composer-notice-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+body[data-shell="rail"] .composer-notice {
+  margin: 0 5% 6px;
+}
+
+@media (max-width: 720px) {
+  .composer-notice {
+    margin: 0 12px 6px;
+  }
+}
+
 /* Line breaks typed with Shift+Enter show as line breaks. */
 .msg-text {
   white-space: pre-wrap;

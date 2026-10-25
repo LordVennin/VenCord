@@ -2777,13 +2777,9 @@ async function drainOutbound(): Promise<void> {
         await renderMain();
       } catch (error) {
         // Leave the failed item queued for the next attempt and surface the
-        // error on whatever composer is currently rendered.
-        const errorLine = document.querySelector<HTMLDivElement>(".chat .error");
-
-        if (errorLine) {
-          errorLine.textContent = error instanceof Error ? error.message : "Send failed.";
-        }
-
+        // error above the composer (module state, so re-renders keep it).
+        composerNotice = error instanceof Error ? error.message : "Send failed.";
+        await renderMain();
         break;
       }
     }
@@ -2801,8 +2797,15 @@ type StagedAttachment = { id: string; file: File; thumbUrl: string | null; spoil
 
 let stagedAttachments: StagedAttachment[] = [];
 
+// Problems with files the user tried to attach, and send failures. Kept
+// OUTSIDE the composer's DOM: the view re-renders right after staging (and
+// constantly during a chat), and a message written only into the old
+// error element vanished before anyone — on a phone, everyone — saw it.
+let composerNotice = "";
+
 function stageFiles(files: Iterable<File>): string | null {
   let error: string | null = null;
+  const tooLarge: string[] = [];
 
   for (const file of files) {
     if (file.size === 0) {
@@ -2811,7 +2814,7 @@ function stageFiles(files: Iterable<File>): string | null {
     }
 
     if (file.size > MAX_ATTACHMENT_BYTES) {
-      error = `Files are limited to ${formatFileSize(MAX_ATTACHMENT_BYTES)} (${file.name || "pasted image"} is ${formatFileSize(file.size)}).`;
+      tooLarge.push(`${file.name || "pasted image"} (${formatFileSize(file.size)})`);
       continue;
     }
 
@@ -2821,6 +2824,13 @@ function stageFiles(files: Iterable<File>): string | null {
       thumbUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
       spoiler: false,
     });
+  }
+
+  if (tooLarge.length > 0) {
+    error =
+      tooLarge.length === 1
+        ? `${tooLarge[0]} is too large to send — the limit is ${formatFileSize(MAX_ATTACHMENT_BYTES)} per file.`
+        : `${tooLarge.length} files are too large to send — the limit is ${formatFileSize(MAX_ATTACHMENT_BYTES)} per file: ${tooLarge.join(", ")}.`;
   }
 
   return error;
@@ -5177,7 +5187,6 @@ async function renderMain(): Promise<void> {
     };
     input.addEventListener("input", autosize);
     const sendButton = el("button", {}, "Send");
-    const errorLine = el("div", { class: "error" });
     const fileInput = el("input", { type: "file", multiple: "", style: "display: none" });
     const attachButton = el("button", { class: "ghost", title: "Attach encrypted files (10 MB each) — sent when you press Send" }, "📎");
     const emoteButton = el("button", { class: "ghost", title: "Your emotes & stickers" }, "😊");
@@ -5199,7 +5208,7 @@ async function renderMain(): Promise<void> {
 
       input.value = "";
       autosize();
-      errorLine.textContent = "";
+      composerNotice = "";
       const files = stagedAttachments.map((staged) => ({ file: staged.file, spoiler: staged.spoiler }));
       clearStagedAttachments();
 
@@ -5249,7 +5258,7 @@ async function renderMain(): Promise<void> {
 
       if (files.length > 0) {
         event.preventDefault();
-        errorLine.textContent = stageFiles(files) ?? "";
+        composerNotice = stageFiles(files) ?? "";
         void renderMain();
       }
     });
@@ -5263,7 +5272,8 @@ async function renderMain(): Promise<void> {
         return;
       }
 
-      errorLine.textContent = stageFiles(files) ?? "";
+      // Oversized picks are reported right here, before any Send.
+      composerNotice = stageFiles(files) ?? "";
       void renderMain();
     });
 
@@ -5718,10 +5728,28 @@ async function renderMain(): Promise<void> {
       if (files.length > 0) {
         event.preventDefault();
         chat.classList.remove("drop-target");
-        errorLine.textContent = stageFiles(files) ?? "";
+        composerNotice = stageFiles(files) ?? "";
         void renderMain();
       }
     });
+
+    // File/send problems sit directly above the composer where a phone
+    // user looking at the Send button cannot miss them.
+    let noticeBar: HTMLElement | null = null;
+
+    if (composerNotice) {
+      const dismiss = el("button", { class: "ghost reply-cancel", title: "Dismiss" }, "✕");
+      dismiss.addEventListener("click", () => {
+        composerNotice = "";
+        void renderMain();
+      });
+      noticeBar = el(
+        "div",
+        { class: "composer-notice", role: "alert" },
+        el("span", { class: "composer-notice-text" }, `⚠ ${composerNotice}`),
+        dismiss
+      );
+    }
 
     // Reply-in-progress bar above the composer.
     let replyBar: HTMLElement | null = null;
@@ -5749,8 +5777,8 @@ async function renderMain(): Promise<void> {
       ...(trayChips.length > 0 ? [el("div", { class: "attachment-tray" }, ...trayChips)] : []),
       ...(emotePickerOpen ? [buildEmotePicker(activePeer)] : []),
       ...(replyBar ? [replyBar] : []),
-      el("div", { class: "composer" }, attachButton, emoteButton, fileInput, input, sendButton),
-      errorLine
+      ...(noticeBar ? [noticeBar] : []),
+      el("div", { class: "composer" }, attachButton, emoteButton, fileInput, input, sendButton)
     );
 
     const peerChanged = lastRenderedPeerUsername !== activePeer.username;
