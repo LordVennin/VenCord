@@ -20,7 +20,7 @@ jobs:
       - name: Build native audio addon
         working-directory: desktop/native
         run: |
-          npm ci
+          npm install --ignore-scripts --no-audit --no-fund
           npm run build
       - name: Run the diagnostic
         working-directory: desktop
