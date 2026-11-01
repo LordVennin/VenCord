@@ -154,9 +154,11 @@ function venpointModuleLines(modulesShort) {
     .filter((line) => line.includes(APPS_SINK) || line.includes(SYSTEM_AUDIO_SOURCE));
 }
 
-// Chromium plays audio from a child utility process, so "is this stream
-// ours?" must consider the whole process tree, not just the main pid.
-function ourPids() {
+// parent pid → child pids, from /proc. Audio rarely comes from an app's
+// main process (Chromium and Firefox play from sandboxed children, games
+// from a preloader under a launcher), so every "which app is this
+// stream?" question is answered over the whole process tree.
+function processChildren() {
   const fs = require("node:fs");
   const byParent = new Map();
 
@@ -176,19 +178,11 @@ function ourPids() {
     }
   }
 
-  const mine = new Set([process.pid]);
-  const queue = [process.pid];
+  return byParent;
+}
 
-  while (queue.length > 0) {
-    for (const child of byParent.get(queue.shift()) ?? []) {
-      if (!mine.has(child)) {
-        mine.add(child);
-        queue.push(child);
-      }
-    }
-  }
-
-  return mine;
+function ourPids() {
+  return shareAudio.processTree([process.pid], processChildren());
 }
 
 // Streams already playing keep their sink when the default changes; move
@@ -347,7 +341,9 @@ async function routeChosenApps() {
     return;
   }
 
-  const wanted = new Set(shareAudioChoice.pids);
+  // Recomputed every tick: a chosen app may spawn its audio process later.
+  const tree = shareAudio.processTree(shareAudioChoice.pids, processChildren());
+  const binaries = new Set(shareAudioChoice.binaries ?? []);
   const inputs = shareAudio.parseSinkInputs(await pactlOut(["list", "sink-inputs"]));
 
   for (const input of inputs) {
@@ -355,7 +351,7 @@ async function routeChosenApps() {
       continue;
     }
 
-    const shouldCapture = wanted.has(input.pid);
+    const shouldCapture = shareAudio.streamMatchesChoice(input, tree, binaries);
 
     if (shouldCapture && input.sink !== captureIndex) {
       await run("pactl", ["move-sink-input", input.index, APPS_SINK]).catch(() => {});
@@ -395,10 +391,8 @@ async function applyLinuxAudioChoice() {
       // sink, so the real device stays the default and we move by pid.
       await run("pactl", ["set-default-sink", originalDefaultSink]).catch(() => {});
       await routeChosenApps();
-      systemAudioStatus = {
-        ...systemAudioStatus,
-        detail: `capturing ${shareAudioChoice.pids.length === 1 ? "one app" : `${shareAudioChoice.pids.length} apps`}`,
-      };
+      const count = (shareAudioChoice.binaries?.length || 0) + (shareAudioChoice.binaries?.length ? 0 : shareAudioChoice.pids.length);
+      systemAudioStatus = { ...systemAudioStatus, detail: `capturing ${count === 1 ? "one app" : `${count} apps`}` };
     }
 
     startSinkEnforcement();
@@ -498,6 +492,7 @@ async function detectCaptureQuirks() {
 ipcMain.handle("system-audio:status", () => ({
   ...systemAudioStatus,
   shareAudio: shareAudioChoice,
+  shareAudioNote: shareAudioFallbackNote,
   captureHint,
   appVersion: app.getVersion(),
   mode: systemAudioCaptureEnabled() ? "auto" : "off",
@@ -769,7 +764,10 @@ let pickerInfoPromise = null;
 let pickerResolve = null;
 // The audio choice made in the picker for the current share: everything,
 // the picked window's app, a chosen set of apps (pids), or nothing.
-let shareAudioChoice = { mode: "all", pids: [] };
+let shareAudioChoice = { mode: "all", pids: [], binaries: [] };
+// The app list the picker was shown, so its answer (app ids) can be
+// resolved back to pids and executables.
+let pickerAudioApps = [];
 
 ipcMain.handle("share-picker:get-sources", async () => {
   const info = await (pickerInfoPromise ?? Promise.resolve(null));
@@ -810,7 +808,14 @@ async function listAudioApps() {
     return addon
       .listAudioSessions()
       .filter((session) => session.pid !== process.pid && !["electron", ownName].includes(String(session.name).toLowerCase()))
-      .map((session) => ({ pid: session.pid, name: session.name || `pid ${session.pid}`, playing: Boolean(session.active) }));
+      .map((session) => ({
+        id: `pid:${session.pid}`,
+        pid: session.pid,
+        pids: [session.pid],
+        binary: null,
+        name: session.name || `pid ${session.pid}`,
+        playing: Boolean(session.active),
+      }));
   }
 
   return [];
@@ -829,9 +834,10 @@ async function pickerAudioInfo() {
     process.platform === "win32" ||
     (process.platform === "linux" && (process.env.XDG_SESSION_TYPE ?? "").toLowerCase() === "x11" && !USE_PIPEWIRE_CAPTURE);
   const remembered = readShellSettings().shareAudioMode;
+  pickerAudioApps = await listAudioApps().catch(() => []);
   return {
     enabled: true,
-    apps: await listAudioApps().catch(() => []),
+    apps: pickerAudioApps.map((app) => ({ id: app.id, name: app.name, playing: app.playing })),
     multi: process.platform === "linux",
     windowOption,
     defaultMode: ["all", "window", "apps", "none"].includes(remembered) ? remembered : "all",
@@ -865,18 +871,26 @@ async function windowOwnerPid(sourceId) {
 // Turn the picker's answer into pids to capture. "window" resolves to the
 // owning process; if that cannot be determined, everything is captured
 // rather than nothing, and the status says why.
+// Set when the window's app could not be identified and the share fell
+// back to everything; shown in the share label so it is not a mystery.
+let shareAudioFallbackNote = "";
+
 async function resolveAudioChoice(raw, sourceId) {
-  const choice = shareAudio.normalizeAudioChoice(raw, readShellSettings().shareAudioMode ?? "all");
+  const choice = shareAudio.normalizeAudioChoice(raw, readShellSettings().shareAudioMode ?? "all", pickerAudioApps);
+  shareAudioFallbackNote = "";
 
   if (choice.mode === "window") {
     const pid = await windowOwnerPid(sourceId);
 
     if (pid) {
-      return { mode: "apps", pids: [pid] };
+      // The window's process plus everything under it (routeChosenApps
+      // walks the tree each tick), so a browser's audio child is included.
+      return { mode: "apps", pids: [pid], binaries: [] };
     }
 
-    console.warn("Share audio: could not resolve the picked window's process; capturing everything instead.");
-    return { mode: "all", pids: [] };
+    shareAudioFallbackNote = "could not tell which app owns that window (xprop missing or Wayland) — capturing everything";
+    console.warn("Share audio:", shareAudioFallbackNote);
+    return { mode: "all", pids: [], binaries: [] };
   }
 
   return choice;

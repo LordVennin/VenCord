@@ -30,28 +30,100 @@ function parseSinkInputs(listing) {
   return inputs;
 }
 
+// The given pids plus every descendant, from a parent→children map. Audio
+// rarely comes from an app's main process: browsers play from a sandboxed
+// utility child, games from a wine preloader under a launcher — so "this
+// app" always means its whole process tree.
+function processTree(roots, byParent) {
+  const tree = new Set();
+  const queue = [];
+
+  for (const root of roots) {
+    const pid = Number(root);
+
+    if (Number.isInteger(pid) && pid > 0 && !tree.has(pid)) {
+      tree.add(pid);
+      queue.push(pid);
+    }
+  }
+
+  while (queue.length > 0) {
+    for (const child of byParent.get(queue.shift()) ?? []) {
+      if (!tree.has(child)) {
+        tree.add(child);
+        queue.push(child);
+      }
+    }
+  }
+
+  return tree;
+}
+
 // Distinct apps currently holding a playback stream, for the picker's
-// "only these apps" list. Our own process tree and PulseAudio's internal
-// combine streams never appear.
+// "only these apps" list — grouped by executable, since one app's streams
+// come from several processes (and two Firefox-family browsers both call
+// themselves "Firefox": the binary tells LibreWolf and Firefox apart, and
+// the label shows it when names collide). Our own process tree and
+// PulseAudio's internal combine streams never appear.
 function audioApps(inputs, ownPids) {
-  const byPid = new Map();
+  const groups = new Map();
+  // A stream without a binary property still belongs to the executable
+  // its sibling streams (same pid) reported.
+  const binaryByPid = new Map();
+
+  for (const input of inputs) {
+    if (input.pid !== null && input.binary) {
+      binaryByPid.set(input.pid, input.binary);
+    }
+  }
 
   for (const input of inputs) {
     if (input.pid === null || input.isCombine || ownPids.has(input.pid)) {
       continue;
     }
 
-    const label = input.name || input.binary || `pid ${input.pid}`;
-    const existing = byPid.get(input.pid);
+    const binary = input.binary || binaryByPid.get(input.pid) || null;
+    const id = binary ? `bin:${binary}` : `pid:${input.pid}`;
+    const name = input.name || binary || `pid ${input.pid}`;
+    const existing = groups.get(id);
 
     if (!existing) {
-      byPid.set(input.pid, { pid: input.pid, name: label, playing: !input.corked });
-    } else if (!input.corked) {
-      existing.playing = true;
+      groups.set(id, { id, name, binary, pids: [input.pid], playing: !input.corked });
+    } else {
+      if (!existing.pids.includes(input.pid)) {
+        existing.pids.push(input.pid);
+      }
+
+      if (!input.corked) {
+        existing.playing = true;
+      }
     }
   }
 
-  return [...byPid.values()].sort((a, b) => Number(b.playing) - Number(a.playing) || a.name.localeCompare(b.name));
+  const apps = [...groups.values()];
+  const nameCounts = new Map();
+
+  for (const app of apps) {
+    nameCounts.set(app.name, (nameCounts.get(app.name) ?? 0) + 1);
+  }
+
+  for (const app of apps) {
+    if ((nameCounts.get(app.name) ?? 0) > 1 && app.binary) {
+      app.name = `${app.name} (${app.binary})`;
+    }
+  }
+
+  return apps.sort((a, b) => Number(b.playing) - Number(a.playing) || a.name.localeCompare(b.name));
+}
+
+// Does a stream belong to the chosen apps? By process tree (pid or any
+// descendant of a chosen pid) or by executable name.
+function streamMatchesChoice(input, tree, binaries) {
+  if (input.pid !== null && tree.has(input.pid)) {
+    return true;
+  }
+
+  return Boolean(input.binary) && binaries.has(input.binary);
 }
 
 // Electron source ids look like "window:1234567:0" / "screen:0:0"; the
@@ -68,15 +140,46 @@ function parseNetWmPid(output) {
 }
 
 // Normalise whatever the picker sent into a choice the shell can act on.
-function normalizeAudioChoice(raw, fallbackMode = "all") {
+// `apps` are ids from audioApps ("bin:firefox" / "pid:4242"), resolved
+// against the list the picker was shown; legacy `pids` are accepted too.
+function normalizeAudioChoice(raw, fallbackMode = "all", knownApps = []) {
   const mode = ["all", "window", "apps", "none"].includes(raw?.mode) ? raw.mode : fallbackMode;
-  const pids = Array.isArray(raw?.pids) ? raw.pids.map(Number).filter((pid) => Number.isInteger(pid) && pid > 0) : [];
+  const pids = new Set(
+    Array.isArray(raw?.pids) ? raw.pids.map(Number).filter((pid) => Number.isInteger(pid) && pid > 0) : []
+  );
+  const binaries = new Set();
 
-  if (mode === "apps" && pids.length === 0) {
-    return { mode: "none", pids: [] };
+  if (Array.isArray(raw?.apps)) {
+    for (const id of raw.apps) {
+      const app = knownApps.find((candidate) => candidate.id === id);
+
+      if (!app) {
+        continue;
+      }
+
+      for (const pid of app.pids) {
+        pids.add(pid);
+      }
+
+      if (app.binary) {
+        binaries.add(app.binary);
+      }
+    }
   }
 
-  return { mode, pids: mode === "apps" ? pids : [] };
+  if (mode === "apps" && pids.size === 0 && binaries.size === 0) {
+    return { mode: "none", pids: [], binaries: [] };
+  }
+
+  return { mode, pids: mode === "apps" ? [...pids] : [], binaries: mode === "apps" ? [...binaries] : [] };
 }
 
-module.exports = { parseSinkInputs, audioApps, nativeHandleFromSourceId, parseNetWmPid, normalizeAudioChoice };
+module.exports = {
+  parseSinkInputs,
+  audioApps,
+  processTree,
+  streamMatchesChoice,
+  nativeHandleFromSourceId,
+  parseNetWmPid,
+  normalizeAudioChoice,
+};

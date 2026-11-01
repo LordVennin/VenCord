@@ -91,8 +91,8 @@
           const input = document.createElement("input");
           input.type = audio.multi ? "checkbox" : "radio";
           input.name = "app";
-          input.value = String(app.pid);
-          input.dataset.pid = String(app.pid);
+          input.value = String(app.id);
+          input.dataset.id = String(app.id);
           const text = document.createElement("span");
           text.textContent = app.name + (app.playing === false ? " (quiet)" : "");
           if (app.playing === false) text.className = "quiet";
@@ -104,8 +104,8 @@
         updateNote();
       }
 
-      function selectedPids() {
-        return [...appsBox.querySelectorAll("input:checked")].map((input) => Number(input.dataset.pid));
+      function selectedApps() {
+        return [...appsBox.querySelectorAll("input:checked")].map((input) => input.dataset.id);
       }
 
       function updateNote() {
@@ -148,7 +148,7 @@
         button.addEventListener("click", () => {
           window.sharePicker.choose({
             sourceId: source.id,
-            audio: { mode: mode === "window" && source.kind === "screen" ? "all" : mode, pids: selectedPids() },
+            audio: { mode: mode === "window" && source.kind === "screen" ? "all" : mode, apps: selectedApps() },
           });
         });
         grid.append(button);

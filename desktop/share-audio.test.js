@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { parseSinkInputs, audioApps, nativeHandleFromSourceId, parseNetWmPid, normalizeAudioChoice } = require("./share-audio.js");
+const { parseSinkInputs, audioApps, processTree, streamMatchesChoice, nativeHandleFromSourceId, parseNetWmPid, normalizeAudioChoice } = require("./share-audio.js");
 
 const LISTING = `Sink Input #41
 \tDriver: protocol-native.c
@@ -46,13 +46,38 @@ test("parses every stream with pid, sink, names and corked state", () => {
   assert.equal(inputs[4].isCombine, true);
 });
 
-test("app list groups by pid, excludes our tree and combine streams, names by app or binary", () => {
+test("app list groups by executable, excludes our tree and combine streams, names by app or binary", () => {
   const apps = audioApps(parseSinkInputs(LISTING), new Set([77]));
   assert.deepEqual(apps, [
-    { pid: 2001, name: "Firefox", playing: true },
-    { pid: 3002, name: "wine64-preloader", playing: true },
+    { id: "bin:firefox", name: "Firefox", binary: "firefox", pids: [2001], playing: true },
+    { id: "bin:wine64-preloader", name: "wine64-preloader", binary: "wine64-preloader", pids: [3002], playing: true },
   ]);
   assert.deepEqual(audioApps([], new Set()), []);
+});
+
+test("two browsers both named Firefox are told apart by binary, and their several processes merge", () => {
+  const inputs = [
+    { index: "1", pid: 500, sink: "3", name: "Firefox", binary: "librewolf", corked: false, isCombine: false },
+    { index: "2", pid: 501, sink: "3", name: "Firefox", binary: "librewolf", corked: true, isCombine: false },
+    { index: "3", pid: 700, sink: "3", name: "Firefox", binary: "firefox", corked: false, isCombine: false },
+  ];
+  const apps = audioApps(inputs, new Set());
+  assert.deepEqual(apps.map((a) => [a.id, a.name, a.pids]), [
+    ["bin:firefox", "Firefox (firefox)", [700]],
+    ["bin:librewolf", "Firefox (librewolf)", [500, 501]],
+  ]);
+});
+
+test("process tree: chosen pid plus all descendants; streams match by tree or binary", () => {
+  const byParent = new Map([[1, [100, 200]], [100, [110, 120]], [120, [121]], [200, [210]]]);
+  assert.deepEqual([...processTree([100], byParent)].sort((a, b) => a - b), [100, 110, 120, 121]);
+  assert.deepEqual([...processTree(["200", 0, -1, "x"], byParent)], [200, 210]);
+  const tree = processTree([100], byParent);
+  const binaries = new Set(["wine64-preloader"]);
+  assert.equal(streamMatchesChoice({ pid: 121, binary: "librewolf" }, tree, binaries), true); // grandchild of the window's pid
+  assert.equal(streamMatchesChoice({ pid: 210, binary: "firefox" }, tree, binaries), false); // another app
+  assert.equal(streamMatchesChoice({ pid: 999, binary: "wine64-preloader" }, tree, binaries), true); // chosen by executable
+  assert.equal(streamMatchesChoice({ pid: null, binary: null }, tree, binaries), false);
 });
 
 test("source ids and xprop output", () => {
@@ -64,9 +89,11 @@ test("source ids and xprop output", () => {
 });
 
 test("audio choice normalisation", () => {
-  assert.deepEqual(normalizeAudioChoice({ mode: "apps", pids: ["2001", 3002, "x", -1] }), { mode: "apps", pids: [2001, 3002] });
-  assert.deepEqual(normalizeAudioChoice({ mode: "apps", pids: [] }), { mode: "none", pids: [] });
-  assert.deepEqual(normalizeAudioChoice({ mode: "window", pids: [5] }), { mode: "window", pids: [] });
-  assert.deepEqual(normalizeAudioChoice({ mode: "bogus" }), { mode: "all", pids: [] });
-  assert.deepEqual(normalizeAudioChoice(null, "none"), { mode: "none", pids: [] });
+  const known = [{ id: "bin:librewolf", binary: "librewolf", pids: [500, 501] }, { id: "pid:42", binary: null, pids: [42] }];
+  assert.deepEqual(normalizeAudioChoice({ mode: "apps", pids: ["2001", 3002, "x", -1] }), { mode: "apps", pids: [2001, 3002], binaries: [] });
+  assert.deepEqual(normalizeAudioChoice({ mode: "apps", apps: ["bin:librewolf", "pid:42", "bin:unknown"] }, "all", known), { mode: "apps", pids: [500, 501, 42], binaries: ["librewolf"] });
+  assert.deepEqual(normalizeAudioChoice({ mode: "apps", pids: [], apps: [] }), { mode: "none", pids: [], binaries: [] });
+  assert.deepEqual(normalizeAudioChoice({ mode: "window", pids: [5] }), { mode: "window", pids: [], binaries: [] });
+  assert.deepEqual(normalizeAudioChoice({ mode: "bogus" }), { mode: "all", pids: [], binaries: [] });
+  assert.deepEqual(normalizeAudioChoice(null, "none"), { mode: "none", pids: [], binaries: [] });
 });
