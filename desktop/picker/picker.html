@@ -148,7 +148,10 @@
         button.addEventListener("click", () => {
           window.sharePicker.choose({
             sourceId: source.id,
-            audio: { mode: mode === "window" && source.kind === "screen" ? "all" : mode, apps: selectedApps() },
+            // `selected` is what the radio says (remembered for next time);
+            // `mode` is what applies to this share (a whole screen has no
+            // owning app, so "window" degrades to everything just for it).
+            audio: { mode: mode === "window" && source.kind === "screen" ? "all" : mode, selected: mode, apps: selectedApps() },
           });
         });
         grid.append(button);

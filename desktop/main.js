@@ -982,7 +982,45 @@ async function listAudioApps() {
   return [];
 }
 
-async function pickerAudioInfo() {
+// Window titles by owning pid, so the app list can say "Terraria" instead
+// of the process name "dotnet". On Linux the owner's whole process tree
+// counts (a browser's audio child belongs to the window's app).
+async function windowTitlesByPid(sources) {
+  const titles = new Map();
+  const windows = sources.filter((source) => source.id.startsWith("window:")).slice(0, 24);
+
+  for (const source of windows) {
+    const pid = await windowOwnerPid(source.id).catch(() => null);
+
+    if (pid && !titles.has(pid)) {
+      titles.set(pid, source.name.replace(/\s+/g, " ").trim().slice(0, 48));
+    }
+  }
+
+  return titles;
+}
+
+function labelAppsByWindow(apps, titles) {
+  if (titles.size === 0) {
+    return apps;
+  }
+
+  const byParent = process.platform === "linux" ? processChildren() : null;
+
+  return apps.map((app) => {
+    for (const [pid, title] of titles) {
+      const tree = byParent ? shareAudio.processTree([pid], byParent) : new Set([pid]);
+
+      if (app.pids.some((candidate) => tree.has(candidate))) {
+        return { ...app, name: `${title} (${app.name})` };
+      }
+    }
+
+    return app;
+  });
+}
+
+async function pickerAudioInfo(sources = []) {
   const enabled = process.platform === "win32" || (process.platform === "linux" && systemAudioCaptureEnabled());
 
   if (!enabled) {
@@ -995,7 +1033,8 @@ async function pickerAudioInfo() {
     process.platform === "win32" ||
     (process.platform === "linux" && (process.env.XDG_SESSION_TYPE ?? "").toLowerCase() === "x11" && !USE_PIPEWIRE_CAPTURE);
   const remembered = readShellSettings().shareAudioMode;
-  pickerAudioApps = await listAudioApps().catch(() => []);
+  const titles = await windowTitlesByPid(sources).catch(() => new Map());
+  pickerAudioApps = labelAppsByWindow(await listAudioApps().catch(() => []), titles);
   return {
     enabled: true,
     apps: pickerAudioApps.map((app) => ({ id: app.id, name: app.name, playing: app.playing })),
@@ -1250,7 +1289,7 @@ app.whenReady().then(() => {
       }
 
       if (!chosenId && !USE_PIPEWIRE_CAPTURE) {
-        const infoPromise = Promise.all([sourcesPromise, pickerAudioInfo()]).then(([sources, audio]) => ({ sources, audio }));
+        const infoPromise = sourcesPromise.then(async (sources) => ({ sources, audio: await pickerAudioInfo(sources) }));
         const picked = await pickShareSource(infoPromise);
 
         if (picked?.sourceId) {
@@ -1270,8 +1309,13 @@ app.whenReady().then(() => {
       }
 
       if (rawAudio) {
-        if (typeof rawAudio.mode === "string") {
-          writeShellSettings({ shareAudioMode: rawAudio.mode });
+        // Remember the radio the user chose, not what this share degraded
+        // to: picking a whole screen once must not switch later window
+        // shares back to "everything".
+        const remember = typeof rawAudio.selected === "string" ? rawAudio.selected : rawAudio.mode;
+
+        if (typeof remember === "string") {
+          writeShellSettings({ shareAudioMode: remember });
         }
 
         shareAudioChoice = await resolveAudioChoice(rawAudio, source.id);

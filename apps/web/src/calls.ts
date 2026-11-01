@@ -2629,6 +2629,34 @@ function refreshBar(): void {
           }
         );
 
+      // The OS ends the capture track when the shared window closes (or the
+      // user hits the browser's "Stop sharing"); without this the share's
+      // audio, chrome and "Stop sharing" button lived on with a dead video.
+      const watchShareEnd = () => {
+        const track = room.localParticipant.getTrackPublication(Track.Source.ScreenShare)?.track?.mediaStreamTrack;
+
+        if (!track) {
+          return;
+        }
+
+        track.addEventListener(
+          "ended",
+          () => {
+            // A normal Stop calls track.stop(), which never fires "ended" on
+            // this track, so this is always an external end. LiveKit may
+            // already have unpublished the video; the rest is idempotent.
+            void room.localParticipant.setScreenShareEnabled(false).catch(() => {});
+            dropMonitorAudio(room);
+            stopNativeShareAudio(room);
+            shareAudioPath = null;
+            noteShareAudio("renderer:share-ended-by-source", {});
+            showShareError("Your share ended: the window you were sharing was closed.");
+            refreshBar();
+          },
+          { once: true }
+        );
+      };
+
       const afterShareChange = () => {
         if (sharing) {
           dropMonitorAudio(room);
@@ -2636,6 +2664,7 @@ function refreshBar(): void {
           shareAudioPath = null;
           noteShareAudio("renderer:share-stopped", {});
         } else {
+          watchShareEnd();
           if (desktopPlatform() === "linux") {
             void routeCallAudioToRealDevice(room);
           }
