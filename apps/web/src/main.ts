@@ -228,6 +228,82 @@ function rememberHomeHidden(next: Set<string>): void {
   }
 }
 
+// Per-device list preferences from the conversation right-click menu:
+// pinned chats stay at the top (most recently pinned first); deleted chats
+// are hidden until the other side writes again (or you open them on
+// purpose). Both live with the device like message history does.
+const CHAT_PINS_KEY = "venpoint.chat.pins";
+const CHAT_HIDDEN_KEY = "venpoint.chat.hidden";
+
+function readStringList(key: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStringList(key: string, list: Iterable<string>): void {
+  try {
+    localStorage.setItem(key, JSON.stringify([...list]));
+  } catch {
+    // private mode: the preference lasts for this session only
+  }
+}
+
+function chatPins(): string[] {
+  return readStringList(CHAT_PINS_KEY);
+}
+
+function isChatPinned(key: string): boolean {
+  return chatPins().includes(key);
+}
+
+function setChatPinned(key: string, pinned: boolean): void {
+  const rest = chatPins().filter((item) => item !== key);
+  writeStringList(CHAT_PINS_KEY, pinned ? [key, ...rest] : rest);
+}
+
+function chatHiddenSet(): Set<string> {
+  return new Set(readStringList(CHAT_HIDDEN_KEY));
+}
+
+function setChatHidden(key: string, hidden: boolean): void {
+  const next = chatHiddenSet();
+
+  if (hidden) {
+    next.add(key);
+  } else {
+    next.delete(key);
+  }
+
+  writeStringList(CHAT_HIDDEN_KEY, next);
+}
+
+// Pinned first (in pin order), then whatever order the caller established.
+function withPinsFirst<T extends { username: string }>(list: T[]): T[] {
+  const rank = new Map(chatPins().map((key, index) => [key, index]));
+  return [...list].sort((a, b) => {
+    const ra = rank.get(a.username);
+    const rb = rank.get(b.username);
+
+    if (ra === undefined && rb === undefined) {
+      return 0;
+    }
+
+    if (ra === undefined) {
+      return 1;
+    }
+
+    if (rb === undefined) {
+      return -1;
+    }
+
+    return ra - rb;
+  });
+}
+
 applyAppearance();
 
 let store: SignalProtocolStore | null = null;
@@ -862,6 +938,77 @@ function openMessageMenu(
   imageMenu = el("div", { class: "image-menu" }, ...parts, status);
   imageMenu.style.left = `${Math.min(x, window.innerWidth - 240)}px`;
   imageMenu.style.top = `${Math.min(y, window.innerHeight - 220)}px`;
+  document.body.append(imageMenu);
+}
+
+// Right-click menu on a conversation in the list: pin/unpin, mute, and
+// delete (local history gone, chat hidden until they write again).
+async function deleteChatLocally(key: string): Promise<void> {
+  await store?.deleteValue(`history:${key}`);
+  delete conversationMeta[key];
+  await store?.setValue("conversationMeta", conversationMeta);
+  updateUnreadIndicators();
+  setChatPinned(key, false);
+  setChatHidden(key, true);
+
+  if (activePeer?.username === key) {
+    activePeer = null;
+    mobileShowChat = false;
+  }
+}
+
+function openConversationMenu(peer: ApiUser, x: number, y: number): void {
+  closeImageMenu();
+  const key = peer.username;
+  const group = isGroupKey(key);
+  const status = el("div", { class: "meta" });
+  const item = (label: string, action: () => Promise<void> | void, className = "ghost") => {
+    const button = el("button", { class: className }, label);
+    button.addEventListener("click", () => {
+      void (async () => {
+        try {
+          await action();
+          closeImageMenu();
+        } catch (error) {
+          status.textContent = error instanceof Error ? error.message : "That did not work.";
+        }
+      })();
+    });
+    return button;
+  };
+  const pinned = isChatPinned(key);
+  const muted = isConversationMuted(key);
+  const parts: Node[] = [
+    el("div", { class: "meta menu-title" }, peer.displayName),
+    item(pinned ? "📌 Unpin from top" : "📌 Pin to top", () => {
+      setChatPinned(key, !pinned);
+      void renderMain();
+    }),
+    item(muted ? "🔔 Unmute" : "🔕 Mute", async () => {
+      muteState = await (muted ? api.unmuteConversation(key) : api.muteConversation(key));
+      void renderMain();
+    }),
+    item(
+      group ? "🗑 Hide group chat" : "🗑 Delete chat",
+      async () => {
+        const question = group
+          ? `Hide ${peer.displayName}? Its messages stored on this device are deleted and the chat leaves your list until the next group message. You stay a member; other devices keep their copies.`
+          : `Delete your chat with ${peer.displayName}? Messages stored on this device are deleted and the chat leaves your list until they write again. ${peer.displayName} and your other devices keep their copies.`;
+
+        if (!window.confirm(question)) {
+          return;
+        }
+
+        await deleteChatLocally(key);
+        void renderMain();
+      },
+      "ghost danger-text"
+    ),
+  ];
+
+  imageMenu = el("div", { class: "image-menu conversation-menu" }, ...parts, status);
+  imageMenu.style.left = `${Math.min(x, window.innerWidth - 240)}px`;
+  imageMenu.style.top = `${Math.min(y, window.innerHeight - 200)}px`;
   document.body.append(imageMenu);
 }
 
@@ -1910,6 +2057,11 @@ function isViewingConversation(username: string): boolean {
 }
 
 async function noteConversationActivity(username: string, at: string, unread: boolean): Promise<void> {
+  // A deleted (hidden) chat comes back the moment the other side writes.
+  if (unread && chatHiddenSet().has(username)) {
+    setChatHidden(username, false);
+  }
+
   const current = conversationMeta[username] ?? { unread: 0, lastActivityAt: at };
   conversationMeta[username] = {
     unread: unread ? current.unread + 1 : current.unread,
@@ -1968,6 +2120,8 @@ function openConversation(username: string): void {
   if (activePeer?.username !== username) {
     clearStagedAttachments();
   }
+
+  setChatHidden(username, false);
 
   const group = isGroupKey(username) ? groupForKey(username) : null;
   activePeer = group
@@ -3550,17 +3704,22 @@ async function renderMain(): Promise<void> {
 
   // Most recently active conversations first; never-used contacts keep their
   // original order at the bottom.
+  const chatHidden = chatHiddenSet();
   const byRecency = (list: ApiUser[]): ApiUser[] =>
-    [...list].sort((a, b) => {
-      const aAt = conversationMeta[a.username]?.lastActivityAt ?? "";
-      const bAt = conversationMeta[b.username]?.lastActivityAt ?? "";
+    withPinsFirst(
+      [...list]
+        .filter((contact) => !chatHidden.has(contact.username))
+        .sort((a, b) => {
+          const aAt = conversationMeta[a.username]?.lastActivityAt ?? "";
+          const bAt = conversationMeta[b.username]?.lastActivityAt ?? "";
 
-      if (aAt === bAt) {
-        return 0;
-      }
+          if (aAt === bAt) {
+            return 0;
+          }
 
-      return aAt > bAt ? -1 : 1;
-    });
+          return aAt > bAt ? -1 : 1;
+        })
+    );
 
   const renderContacts = (list: ApiUser[]) => {
     contactList.replaceChildren(
@@ -3569,9 +3728,12 @@ async function renderMain(): Promise<void> {
         const contactMuted = isConversationMuted(contact.username);
         const isGroup = isGroupKey(contact.username);
         const status = friendState.friends.find((friend) => friend.username === contact.username)?.statusText;
+        const pinned = isChatPinned(contact.username);
         const item = el(
           "div",
-          { class: `contact${activePeer?.username === contact.username ? " active" : ""}${unread > 0 ? " unread" : ""}` },
+          {
+            class: `contact${activePeer?.username === contact.username ? " active" : ""}${unread > 0 ? " unread" : ""}${pinned ? " pinned" : ""}`,
+          },
           el(
             "span",
             { class: "avatar-wrap" },
@@ -3588,6 +3750,7 @@ async function renderMain(): Promise<void> {
             ),
             ...(status ? [el("span", { class: "contact-status" }, status)] : [])
           ),
+          ...(pinned ? [el("span", { class: "pin-mark", title: "Pinned to top" }, "📌")] : []),
           ...(liveCallParticipants(contact.username)
             ? [el("span", { class: "call-mark", title: `In call: ${callMembersLabel(contact.username)}` }, "📞")]
             : []),
@@ -3604,6 +3767,10 @@ async function renderMain(): Promise<void> {
           // is back on the next render instead of staying filtered forever.
           search.value = "";
           openConversation(contact.username);
+        });
+        item.addEventListener("contextmenu", (event) => {
+          event.preventDefault();
+          openConversationMenu(contact, event.clientX, event.clientY);
         });
         return item;
       })
@@ -6083,6 +6250,10 @@ async function renderMain(): Promise<void> {
             ...(unread > 0 ? [el("span", { class: "rail-unread" }, unread > 9 ? "9+" : String(unread))] : [])
           );
           wrap.addEventListener("click", () => openConversation(contact.username));
+          wrap.addEventListener("contextmenu", (event) => {
+            event.preventDefault();
+            openConversationMenu(contact, event.clientX, event.clientY);
+          });
           return wrap;
         });
 

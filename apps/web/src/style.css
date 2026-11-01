@@ -3067,6 +3067,27 @@ button.ghost.active {
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
 }
 
+.image-menu .menu-title {
+  padding: 4px 10px 6px;
+  font-weight: 600;
+  color: var(--text);
+  border-bottom: 1px solid var(--edge);
+  margin-bottom: 4px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.image-menu button.danger-text {
+  color: var(--danger);
+}
+
+.pin-mark {
+  font-size: 11px;
+  opacity: 0.85;
+}
+
 .image-menu button {
   text-align: left;
 }
