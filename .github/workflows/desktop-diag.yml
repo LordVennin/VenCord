@@ -1,0 +1,33 @@
+name: desktop-diag
+
+# Runs the Windows per-app audio diagnostic (desktop/diag/windows-diag.js)
+# on a Windows runner and prints its findings. Builds nothing for users.
+on:
+  workflow_dispatch:
+
+jobs:
+  windows-diag:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+      - name: Build native audio addon
+        working-directory: desktop/native
+        run: |
+          npm ci
+          npm run build
+      - name: Run the diagnostic
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "node_modules\.bin\electron.cmd" -ArgumentList "diag\windows-diag.js" -NoNewWindow -PassThru -RedirectStandardOutput diag.out -RedirectStandardError diag.err
+          $p | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          Write-Host "=== stdout"; Get-Content diag.out
+          Write-Host "=== stderr"; Get-Content diag.err | Select-Object -First 40
