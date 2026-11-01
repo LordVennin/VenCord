@@ -26,6 +26,7 @@ import {
 } from "./payload.ts";
 import { arrayBufferToBase64 } from "./b64.ts";
 import { guardRender } from "./pointer-guard.ts";
+import { stripImageMetadata } from "./image-metadata.ts";
 import {
   activeCallKey,
   buildAudioSettings,
@@ -2625,11 +2626,16 @@ async function sendPayloadTo(
   peer: ApiUser,
   payload: MessagePayload,
   // null = no history entry of its own (reactions mutate an existing entry).
-  historyEntry: Omit<HistoryEntry, "direction" | "at"> | null
+  historyEntry: Omit<HistoryEntry, "direction" | "at"> | null,
+  // Progress for the pending bubble: fetching recipient devices, encrypting
+  // per device, then the network send.
+  onStage?: (stage: "preparing" | "encrypting" | "sending") => void
 ): Promise<void> {
   if (!signal || !myDevice) {
     return;
   }
+
+  onStage?.("preparing");
 
   // Group sends are a client-side fan-out: the same payload is encrypted
   // separately for every member device through the existing pairwise
@@ -2669,6 +2675,7 @@ async function sendPayloadTo(
     }
   }
 
+  onStage?.("encrypting");
   const plaintext = encodePayload(payload);
   const encrypted = [];
 
@@ -2690,6 +2697,7 @@ async function sendPayloadTo(
     }
   }
 
+  onStage?.("sending");
   await api.sendMessages(myDevice.id, encrypted, group?.id);
 
   if (historyEntry) {
@@ -2738,16 +2746,83 @@ async function attemptSessionRecovery(peerUsername: string, senderDeviceId: stri
 // Outbound queue: submitting captures text/files and clears the composer
 // instantly; this drain loop sends strictly in order. Rapid submissions can
 // neither race each other nor double-read the composer.
-type OutboundItem =
+// Each queued item shows in the chat at once as a greyed "pending" bubble
+// with its stage, so a slow send looks like a slow send rather than a lost
+// message (the cause of people re-sending and producing doubles).
+type PendingStage = "queued" | "preparing" | "encrypting" | "uploading" | "sending" | "failed";
+type OutboundBase = { oid: string; stage: PendingStage; progress?: number };
+type OutboundInput =
   | { peer: ApiUser; kind: "text"; text: string; replyTo?: QuoteRef }
   | { peer: ApiUser; kind: "file"; file: File; spoiler: boolean; sticker?: boolean };
+type OutboundItem = OutboundBase & OutboundInput;
 
 const outboundQueue: OutboundItem[] = [];
 let drainingOutbound = false;
 
-function enqueueSend(item: OutboundItem): void {
-  outboundQueue.push(item);
+function enqueueSend(input: OutboundInput): void {
+  outboundQueue.push({ ...input, oid: crypto.randomUUID(), stage: "queued" } as OutboundItem);
+  void renderMain();
   void drainOutbound();
+}
+
+function pendingStageLabel(item: OutboundItem): string {
+  switch (item.stage) {
+    case "queued":
+      return "Waiting to send…";
+    case "preparing":
+      return "Preparing…";
+    case "encrypting":
+      return "Encrypting…";
+    case "uploading":
+      return `Uploading${item.progress !== undefined ? ` ${Math.round(item.progress)}%` : ""}…`;
+    case "sending":
+      return "Sending…";
+    case "failed":
+      return "Not sent — use Retry above";
+  }
+}
+
+function setPendingStage(item: OutboundItem, stage: PendingStage, progress?: number): void {
+  item.stage = stage;
+  item.progress = progress;
+  // Patch in place: stage changes are frequent and a full render per tick
+  // would be wasteful. The next full render rebuilds the bubble from state.
+  const bubble = document.querySelector<HTMLElement>(`.msg.pending[data-oid="${item.oid}"]`);
+
+  if (bubble) {
+    const status = bubble.querySelector<HTMLElement>(".pending-status");
+
+    if (status) {
+      status.textContent = pendingStageLabel(item);
+    }
+
+    bubble.classList.toggle("failed", stage === "failed");
+  }
+}
+
+// The greyed bubble for a queued/in-flight send, styled like our own
+// messages so it sits where the real one will land.
+function renderPendingBubble(item: OutboundItem): HTMLElement {
+  const bubble = el(
+    "div",
+    { class: `msg mine pending${item.stage === "failed" ? " failed" : ""}`, "data-oid": item.oid },
+    el(
+      "div",
+      { class: "meta msg-head" },
+      el("span", { class: "msg-author" }, "you"),
+      el("span", { class: "pending-status" }, pendingStageLabel(item))
+    )
+  );
+
+  if (item.kind === "text") {
+    const textWrap = el("span", { class: "msg-text" });
+    textWrap.append(linkifyText(item.text));
+    bubble.append(textWrap);
+  } else {
+    bubble.append(el("span", { class: "msg-text" }, `📎 ${item.file.name || (item.sticker ? "sticker" : "image")}`));
+  }
+
+  return bubble;
 }
 
 async function drainOutbound(): Promise<void> {
@@ -2768,18 +2843,22 @@ async function drainOutbound(): Promise<void> {
           await sendPayloadTo(
             item.peer,
             { v: 1, kind: "text", id, text: item.text, ...(item.replyTo ? { replyTo: item.replyTo } : {}) },
-            { id, text: item.text, ...(item.replyTo ? { replyTo: item.replyTo } : {}) }
+            { id, text: item.text, ...(item.replyTo ? { replyTo: item.replyTo } : {}) },
+            (stage) => setPendingStage(item, stage)
           );
         } else {
           const fileItems = outboundQueue.filter((queued) => queued.kind === "file");
           const name = item.file.name || (item.sticker ? "sticker" : "image");
           uploadStatus = { name, stage: "encrypting", loaded: 0, total: item.file.size, position: 1, count: fileItems.length };
+          setPendingStage(item, "encrypting");
           await renderMain();
           await sendFileTo(item.peer, item.file, item.spoiler, item.sticker ?? false, (stage, loaded, total) => {
             if (uploadStatus && uploadStatus.name === name) {
               uploadStatus = { ...uploadStatus, stage, loaded, total };
               patchUploadBar();
             }
+
+            setPendingStage(item, stage, stage === "uploading" && total > 0 ? (loaded / total) * 100 : undefined);
           });
           uploadStatus = null;
         }
@@ -2790,6 +2869,7 @@ async function drainOutbound(): Promise<void> {
         // Leave the failed item queued for a Retry and surface the error
         // above the composer (module state, so re-renders keep it).
         uploadStatus = null;
+        setPendingStage(item, "failed");
         failure = error instanceof Error ? error.message : "Send failed.";
         break;
       }
@@ -3238,7 +3318,13 @@ async function sendFileTo(
   }
 
   onStage?.("encrypting", 0, file.size);
-  const encrypted = await encryptAttachment(await file.arrayBuffer());
+  // Photos shed EXIF/XMP/IPTC (GPS, camera serial, …) before encryption;
+  // the pixels and the orientation tag are untouched. Recipients get the
+  // picture, not where it was taken.
+  const original = new Uint8Array(await file.arrayBuffer());
+  const cleaned = stripImageMetadata(original, file.type);
+  const plainBytes = cleaned.buffer.slice(cleaned.byteOffset, cleaned.byteOffset + cleaned.byteLength) as ArrayBuffer;
+  const encrypted = await encryptAttachment(plainBytes);
   onStage?.("uploading", 0, encrypted.ciphertext.byteLength);
   const uploaded = await api.uploadBlob(encrypted.ciphertext, (loaded, total) => onStage?.("uploading", loaded, total));
   onStage?.("sending", 1, 1);
@@ -3250,7 +3336,7 @@ async function sendFileTo(
     hash: encrypted.hash,
     name: file.name,
     mimeType: file.type || "application/octet-stream",
-    size: file.size,
+    size: plainBytes.byteLength,
     expiresAt: uploaded.expiresAt,
     ...(dimensions ?? {}),
     ...(spoiler ? { spoiler: true } : {}),
@@ -3258,7 +3344,7 @@ async function sendFileTo(
   };
 
   // Cache our own plaintext locally so the preview works without a refetch.
-  await cacheAttachmentBytes(pointer.blobId, await file.arrayBuffer());
+  await cacheAttachmentBytes(pointer.blobId, plainBytes);
   const id = crypto.randomUUID();
   await sendPayloadTo(
     peer,
@@ -5267,6 +5353,31 @@ async function renderMain(): Promise<void> {
         );
       } else {
         withDaySeparators.push(renderEntry(entry));
+      }
+    }
+
+    // Queued and in-flight sends for this conversation, greyed, after the
+    // delivered history. They disappear as each real entry lands.
+    const pendingMe = api.currentUser;
+
+    for (const item of outboundQueue) {
+      if (item.peer.username !== activePeer.username) {
+        continue;
+      }
+
+      if (pendingMe) {
+        const avatar = avatarEl(pendingMe.username, pendingMe.displayName, 30);
+        avatar.classList.add("msg-ava", "ring-on");
+        withDaySeparators.push(
+          el(
+            "div",
+            { class: "msg-row mine-row" },
+            renderPendingBubble(item),
+            profileClickable(avatar, pendingMe.username, pendingMe.displayName)
+          )
+        );
+      } else {
+        withDaySeparators.push(renderPendingBubble(item));
       }
     }
 

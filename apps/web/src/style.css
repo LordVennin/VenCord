@@ -1160,6 +1160,44 @@ body[data-shell="classic"] .chat-actions button:hover {
   font-style: italic;
 }
 
+/* A send that has not landed yet: visibly provisional, in its final spot. */
+.msg.pending {
+  opacity: 0.6;
+}
+
+.msg.pending .pending-status {
+  font-size: 11px;
+  color: var(--accent-soft);
+  animation: pending-pulse 1.4s ease-in-out infinite;
+}
+
+.msg.pending.failed {
+  opacity: 1;
+  font-style: normal;
+  color: inherit;
+}
+
+.msg.pending.failed .pending-status {
+  color: var(--danger);
+  animation: none;
+}
+
+@keyframes pending-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .msg.pending .pending-status {
+    animation: none;
+  }
+}
+
 .composer {
   display: flex;
   gap: 8px;

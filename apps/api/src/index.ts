@@ -28,6 +28,7 @@ import {
   validateSignalBundleInput,
 } from "./models/prekeys.ts";
 import { BlobQuotaError, BlobRepository, MAX_BLOB_BYTES, PER_USER_BLOB_QUOTA_BYTES } from "./models/blobs.ts";
+import { imageBytesMatch } from "./image-signature.ts";
 import { GAME_ID_PATTERN, GAME_KEY_PATTERN, GameDataQuotaError, GameDataRepository } from "./models/gamedata.ts";
 import {
   EMOTE_MIME_TYPES,
@@ -194,6 +195,15 @@ async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buff
   }
 
   return Buffer.concat(chunks);
+}
+
+// An uploaded image must really be the format its Content-Type claims; the
+// declared type decides how it is served back, so a mislabelled file (HTML
+// pretending to be a PNG, say) is refused rather than stored.
+function requireImageBytes(bytes: Uint8Array, mimeType: string, what: string): void {
+  if (!imageBytesMatch(bytes, mimeType)) {
+    throw new HttpError(400, "IMAGE_MISMATCH", `That ${what} is not a valid ${mimeType.split("/")[1]?.toUpperCase() ?? "image"} file.`);
+  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -875,6 +885,8 @@ route("POST", "/me/emotes", async ({ req, res }) => {
     throw new HttpError(400, "EMPTY_EMOTE", "Emote body is empty.");
   }
 
+  requireImageBytes(bytes, mimeType, "emote");
+
   try {
     sendJson(res, 201, emotes.create(session.userId, name, mimeType, bytes));
   } catch (error) {
@@ -1161,6 +1173,8 @@ route("PUT", "/users/me/banner", async ({ req, res }) => {
     throw new HttpError(400, "EMPTY_BANNER", "Banner body is empty.");
   }
 
+  requireImageBytes(bytes, mimeType, "banner");
+
   users.setBanner(session.userId, bytes, mimeType);
   notifyFriendsOfProfileChange(session.userId, session.username);
   sendJson(res, 200, { ok: true });
@@ -1227,6 +1241,8 @@ route("PUT", "/users/me/avatar", async ({ req, res }) => {
   if (bytes.length === 0) {
     throw new HttpError(400, "EMPTY_AVATAR", "Avatar body is empty.");
   }
+
+  requireImageBytes(bytes, mimeType, "avatar");
 
   users.setAvatar(session.userId, bytes, mimeType);
   notifyFriendsOfProfileChange(session.userId, session.username);
@@ -1543,6 +1559,8 @@ route("PUT", "/groups/:groupId/avatar", async ({ req, res, params }) => {
   if (bytes.length === 0) {
     throw new HttpError(400, "EMPTY_AVATAR", "Avatar body is empty.");
   }
+
+  requireImageBytes(bytes, mimeType, "avatar");
 
   groups.setAvatar(groupId, bytes, mimeType);
   notifyGroupMembers(groupId);
@@ -2244,6 +2262,12 @@ function toHttpError(error: unknown): HttpError {
 
   if (error instanceof DuplicateUsernameError) {
     return new HttpError(409, "USERNAME_TAKEN", error.message);
+  }
+
+  // decodeURIComponent on a malformed path segment (e.g. a stray "%E0"):
+  // the client's fault, not ours.
+  if (error instanceof URIError) {
+    return new HttpError(400, "BAD_REQUEST", "Malformed URL encoding in the request path.");
   }
 
   if (error instanceof BlobQuotaError) {
