@@ -1,10 +1,11 @@
 {
   "name": "venpoint-desktop",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "private": true,
   "description": "Venpoint desktop app",
   "main": "main.js",
   "scripts": {
+    "test": "node --test share-audio.test.js packaging.test.js",
     "start": "electron .",
     "dist:linux": "electron-builder --linux",
     "dist:win": "electron-builder --win"
@@ -24,6 +25,7 @@
       "main.js",
       "preload.js",
       "audio-worker.js",
+      "share-audio.js",
       "picker/**",
       "native/build/Release/*.node"
     ],

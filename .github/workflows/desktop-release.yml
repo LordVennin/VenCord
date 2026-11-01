@@ -41,6 +41,9 @@ jobs:
       # The process-loopback capture addon is Windows-only C++ and needs
       # MSVC, so only the Windows runner can compile it. Installers without
       # it still work — the app falls back to device-loopback audio.
+      - name: Desktop shell tests (packaging whitelist, share-audio helpers)
+        working-directory: desktop
+        run: npm test
       - name: Build native audio addon (Windows)
         if: runner.os == 'Windows'
         working-directory: desktop/native

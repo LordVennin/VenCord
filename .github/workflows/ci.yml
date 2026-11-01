@@ -25,6 +25,8 @@ jobs:
 
       - name: Unit tests
         run: npm test
+      - name: Desktop shell unit tests (packaging whitelist, share-audio helpers)
+        run: npm test --prefix desktop
 
       - name: End-to-end roundtrip (real API + two Signal clients)
         run: npm run test:e2e
