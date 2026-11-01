@@ -22,7 +22,7 @@ jobs:
         run: |
           npm install --ignore-scripts --no-audit --no-fund
           npm run build
-      - name: Run the diagnostic
+      - name: Run the diagnostic (dev layout)
         working-directory: desktop
         shell: pwsh
         run: |
@@ -31,3 +31,22 @@ jobs:
           if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
           Write-Host "=== stdout"; Get-Content diag.out
           Write-Host "=== stderr"; Get-Content diag.err | Select-Object -First 40
+      # The packaged layout differs (asar, app.asar.unpacked addon path), so
+      # run the real app in VENPOINT_DIAG mode from an unpacked build.
+      - name: Build unpacked app (no installer)
+        working-directory: desktop
+        run: npx electron-builder --win --dir --publish never
+      - name: Run the diagnostic (packaged layout)
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path dist -Recurse -Filter "*.exe" | Where-Object { $_.FullName -like "*win-unpacked*" } | Select-Object -First 1
+          Write-Host "exe: $($exe.FullName)"
+          $env:VENPOINT_DIAG = "1"
+          $p = Start-Process -FilePath $exe.FullName -NoNewWindow -PassThru -RedirectStandardOutput pdiag.out -RedirectStandardError pdiag.err
+          $p | Wait-Process -Timeout 120 -ErrorAction SilentlyContinue
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          Write-Host "=== packaged stdout"; Get-Content pdiag.out -ErrorAction SilentlyContinue
+          $file = Get-ChildItem -Path "$env:APPDATA" -Recurse -Filter "venpoint-diag.txt" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($file) { Write-Host "=== diag file $($file.FullName)"; Get-Content $file.FullName }
+          Write-Host "=== packaged stderr"; Get-Content pdiag.err -ErrorAction SilentlyContinue | Select-Object -First 40

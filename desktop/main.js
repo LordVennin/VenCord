@@ -569,15 +569,94 @@ ipcMain.handle("system-audio:start-capture", (event) => {
       ? { mode: "include", pid: shareAudioChoice.pids[0] }
       : { mode: "exclude", pid: process.pid };
 
+  const port = startNativeAudioWorker(target);
+  event.sender.postMessage("system-audio:port", null, [port]);
+  return { ok: true, mode: shareAudioChoice.mode, pid: target.mode === "include" ? target.pid : null };
+});
+
+// Spawns the capture worker for `target` and returns the port its PCM
+// (and live/error messages) arrive on. Shared by the IPC handler above and
+// the diagnostic mode below so both exercise the same code.
+function startNativeAudioWorker(target) {
   stopNativeAudioWorker();
   const { port1, port2 } = new MessageChannelMain();
   audioWorker = utilityProcess.fork(path.join(__dirname, "audio-worker.js"), [], {
     serviceName: "venpoint-audio-capture",
   });
   audioWorker.postMessage({ type: "start", target, addonPath: NATIVE_AUDIO_ADDON }, [port1]);
-  event.sender.postMessage("system-audio:port", null, [port2]);
-  return { ok: true, mode: shareAudioChoice.mode, pid: target.mode === "include" ? target.pid : null };
-});
+  return port2;
+}
+
+// VENPOINT_DIAG=1: instead of the app, run the per-app-audio diagnostic
+// through the real packaged code paths (addon path under app.asar.unpacked,
+// main-process addon load, window→pid, session list, worker capture in
+// exclude and include mode), print the findings, write them next to the
+// user data, and exit. Run on CI against an unpacked build; also usable on
+// a friend's machine: VENPOINT_DIAG=1 Venpoint.exe > diag.txt.
+async function runAppDiagnostic() {
+  const lines = [];
+  const out = (label, value) => {
+    const line = `DIAG ${label}: ${typeof value === "string" ? value : JSON.stringify(value)}`;
+    lines.push(line);
+    console.log(line);
+  };
+
+  out("platform", { platform: process.platform, version: app.getVersion(), electron: process.versions.electron, packaged: app.isPackaged });
+  out("addonPath", { path: NATIVE_AUDIO_ADDON, exists: fs.existsSync(NATIVE_AUDIO_ADDON) });
+  const addon = nativeAudioAddon();
+  out("addonInMain", addon ? { loaded: true, exports: Object.keys(addon) } : { loaded: false });
+
+  const win = new BrowserWindow({ width: 400, height: 300, title: "VENPOINT-DIAG-WINDOW", show: true });
+  await win.loadURL("data:text/html,<title>VENPOINT-DIAG-WINDOW</title><h1>diag</h1>");
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const sources = await desktopCapturer.getSources({ types: ["screen", "window"], thumbnailSize: { width: 1, height: 1 } });
+  out("sources", sources.map((source) => ({ id: source.id, name: source.name.slice(0, 40) })));
+  const ours = sources.find((source) => source.name.includes("VENPOINT-DIAG-WINDOW"));
+  out("ourPid", process.pid);
+  out("windowOwnerPidForOurWindow", ours ? { sourceId: ours.id, pid: await windowOwnerPid(ours.id), matches: (await windowOwnerPid(ours.id)) === process.pid } : { found: false });
+
+  for (const source of sources.filter((candidate) => candidate.id.startsWith("window:")).slice(0, 8)) {
+    out("windowOwnerPid", { name: source.name.slice(0, 30), pid: await windowOwnerPid(source.id) });
+  }
+
+  out("audioApps", await listAudioApps().catch((error) => ({ error: error.message })));
+
+  if (process.platform === "win32") {
+    for (const target of [
+      { mode: "exclude", pid: process.pid },
+      { mode: "include", pid: process.pid },
+    ]) {
+      const result = await new Promise((resolve) => {
+        const port = startNativeAudioWorker(target);
+        const timer = setTimeout(() => resolve({ ok: false, reason: "no live/error within 6s" }), 6000);
+        port.on("message", (event) => {
+          const message = event.data ?? {};
+
+          if (message.type === "live") {
+            clearTimeout(timer);
+            resolve({ ok: true });
+          } else if (message.type === "error") {
+            clearTimeout(timer);
+            resolve({ ok: false, reason: message.message });
+          }
+        });
+        port.start();
+      });
+      stopNativeAudioWorker();
+      out(`capture:${target.mode}`, result);
+    }
+  }
+
+  try {
+    const file = path.join(app.getPath("userData"), "venpoint-diag.txt");
+    fs.writeFileSync(file, lines.join("\n") + "\n");
+    out("written", file);
+  } catch (error) {
+    out("written", { error: error.message });
+  }
+
+  app.exit(0);
+}
 
 ipcMain.handle("system-audio:stop-capture", () => {
   stopNativeAudioWorker();
@@ -1026,6 +1105,11 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  if (process.env.VENPOINT_DIAG === "1") {
+    void runAppDiagnostic();
+    return;
+  }
+
   // The capture sink is built when a share starts and torn down when it
   // ends (setDisplayMediaRequestHandler / system-audio:stop-capture) —
   // never at launch, so simply running Venpoint leaves audio routing alone.
