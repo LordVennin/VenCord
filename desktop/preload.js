@@ -17,6 +17,10 @@ contextBridge.exposeInMainWorld("venpointDesktop", Object.freeze({
   systemAudioStatus: () => ipcRenderer.invoke("system-audio:status"),
   startSystemAudioCapture: () => ipcRenderer.invoke("system-audio:start-capture"),
   stopSystemAudioCapture: () => ipcRenderer.invoke("system-audio:stop-capture"),
+  // Share-audio diagnostics: the renderer notes what it saw (native live /
+  // error, fallback taken), and Settings can collect a full report.
+  noteShareAudio: (event, detail) => ipcRenderer.invoke("system-audio:note", String(event), detail ?? {}),
+  shareAudioDiagnostics: () => ipcRenderer.invoke("system-audio:diagnose"),
   requestAttention: () => ipcRenderer.send("shell:attention"),
   setCallActive: (active) => ipcRenderer.invoke("shell:call-active", Boolean(active)),
   setSystemAudioMode: (mode) => ipcRenderer.invoke("system-audio:set-mode", String(mode)),

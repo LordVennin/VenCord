@@ -1,6 +1,6 @@
 {
   "name": "venpoint-desktop",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "private": true,
   "description": "Venpoint desktop app",
   "main": "main.js",

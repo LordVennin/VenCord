@@ -486,7 +486,16 @@ type DesktopMarker = {
   }>;
   // mode: the picker's audio choice ("all" | "apps" | "none"); noAudio: the
   // user chose picture only, so no fallback capture should be attempted.
-  startSystemAudioCapture?: () => Promise<{ ok: boolean; reason?: string; mode?: string; noAudio?: boolean; pid?: number | null }>;
+  startSystemAudioCapture?: () => Promise<{
+    ok: boolean;
+    reason?: string;
+    mode?: string;
+    noAudio?: boolean;
+    pid?: number | null;
+    targetName?: string | null;
+  }>;
+  noteShareAudio?: (event: string, detail?: Record<string, unknown>) => Promise<unknown>;
+  shareAudioDiagnostics?: () => Promise<Record<string, unknown>>;
   stopSystemAudioCapture?: () => Promise<unknown>;
   setCallActive?: (active: boolean) => Promise<unknown>;
   setSystemAudioMode?: (mode: "auto" | "off") => Promise<unknown>;
@@ -708,6 +717,15 @@ type NativeAudioMessage = { type?: string; samples?: Int16Array; message?: strin
 // the renderer must not fall back to device loopback).
 let nativeAudioMode = "all";
 let nativeAudioDeclined = false;
+// How this share's audio is actually being produced, for the share label:
+// which path (native process loopback / device loopback / Linux sink) and
+// what it targets. Null until a share with audio is up.
+let shareAudioPath: { path: "native" | "loopback" | "sink"; target: string } | null = null;
+let nativeTargetLabel = "everything except Venpoint";
+
+function noteShareAudio(event: string, detail: Record<string, unknown> = {}): void {
+  void desktopMarker()?.noteShareAudio?.(event, detail).catch(() => {});
+}
 // True from the Share click until the picker has answered (or failed): the
 // button reads "Opening picker…" so a slow source scan is visibly working
 // instead of looking like a swallowed click.
@@ -746,6 +764,8 @@ async function startNativeShareAudio(): Promise<MediaStreamTrack | null> {
     const started = await marker.startSystemAudioCapture();
     nativeAudioMode = started?.mode ?? "all";
     nativeAudioDeclined = Boolean(started?.noAudio);
+    nativeTargetLabel = started?.mode === "apps" ? `only ${started.targetName ?? `app pid ${started.pid ?? "?"}`}` : "everything except Venpoint";
+    noteShareAudio("renderer:start-capture-result", { ...(started ?? {}) });
 
     if (!started?.ok) {
       nativeAudioReason = started?.reason ?? "shell refused to start capture";
@@ -786,6 +806,8 @@ async function startNativeShareAudio(): Promise<MediaStreamTrack | null> {
         }
       };
     });
+
+    noteShareAudio("renderer:native-live", { ok: live.ok, reason: live.reason ?? null, mode: nativeAudioMode });
 
     if (!live.ok) {
       nativeAudioReason = live.reason ?? "unknown native capture failure";
@@ -1670,6 +1692,24 @@ function findShareTracks(): Array<{ track: Track; sid: string; identity: string;
   return shares;
 }
 
+// "audio: only Terraria · native process loopback" — states what is being
+// captured and how, so a fallback or a wrong target is visible at a glance.
+function shareAudioPathLabel(): string {
+  if (!shareAudioPath) {
+    return "with audio";
+  }
+
+  if (shareAudioPath.path === "native") {
+    return `audio: ${shareAudioPath.target} · native process loopback`;
+  }
+
+  if (shareAudioPath.path === "loopback") {
+    return `audio: ${shareAudioPath.target} · device loopback fallback${nativeAudioReason ? ` [native capture: ${nativeAudioReason}]` : ""}`;
+  }
+
+  return `audio: ${systemAudioDetail || "system audio via capture sink"}`;
+}
+
 function localShareHasAudio(): boolean {
   return Boolean(active?.room.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio)?.track);
 }
@@ -2099,7 +2139,7 @@ function syncShareSlot(): void {
     // a window share never has audio; entire-screen needs the checkbox.
     entry.meta.textContent = share.local
       ? localShareHasAudio()
-        ? "You are sharing your screen (with audio)"
+        ? `You are sharing your screen (${shareAudioPathLabel()})`
         : noAudioHint()
       : `Watching ${share.identity}'s screen`;
 
@@ -2347,6 +2387,32 @@ export async function buildAudioSettings(): Promise<HTMLElement> {
     );
   }
 
+  // Desktop: one-click diagnostics for share audio (what the picker chose,
+  // what the shell targeted, what the audio engine answered).
+  if (marker?.shareAudioDiagnostics) {
+    const diagButton = el("button", "ghost call-diag-btn", "Copy audio diagnostics");
+    const diagStatus = el("span", "meta call-diag-status");
+    diagButton.addEventListener("click", () => {
+      diagButton.setAttribute("disabled", "");
+      diagStatus.textContent = "Collecting…";
+      void (async () => {
+        try {
+          const report = await marker.shareAudioDiagnostics!();
+          const text = JSON.stringify(report, null, 2);
+          await navigator.clipboard.writeText(text);
+          diagStatus.textContent = (report as { busy?: boolean }).busy
+            ? "Copied the log (stop sharing to include the capture probe)."
+            : `Copied ${text.split("\n").length} lines — paste them to whoever is debugging.`;
+        } catch (error) {
+          diagStatus.textContent = `Could not collect: ${error instanceof Error ? error.message : String(error)}`;
+        } finally {
+          diagButton.removeAttribute("disabled");
+        }
+      })();
+    });
+    row.append(el("div", "call-diag", diagButton, diagStatus));
+  }
+
   // Push to talk.
   const ptt = pttSettings();
   const pttRow = el("div", "call-ptt");
@@ -2567,6 +2633,8 @@ function refreshBar(): void {
         if (sharing) {
           dropMonitorAudio(room);
           stopNativeShareAudio(room);
+          shareAudioPath = null;
+          noteShareAudio("renderer:share-stopped", {});
         } else {
           if (desktopPlatform() === "linux") {
             void routeCallAudioToRealDevice(room);
@@ -2621,6 +2689,8 @@ function refreshBar(): void {
             if (nativeTrack) {
               try {
                 await room.localParticipant.publishTrack(nativeTrack, { source: Track.Source.ScreenShareAudio });
+                shareAudioPath = { path: "native", target: nativeTargetLabel };
+                noteShareAudio("renderer:published", { path: "native", target: nativeTargetLabel });
               } catch (error) {
                 console.warn("Publishing native share audio failed:", error);
                 nativeAudioReason = error instanceof Error ? error.message : String(error);
@@ -2630,6 +2700,8 @@ function refreshBar(): void {
               try {
                 await room.localParticipant.setScreenShareEnabled(false);
                 await startShare(true);
+                shareAudioPath = { path: "loopback", target: "everything, Venpoint included" };
+                noteShareAudio("renderer:fallback-loopback", { reason: nativeAudioReason });
               } catch (error) {
                 if (isShareCancel(error)) {
                   throw error;
@@ -2647,6 +2719,11 @@ function refreshBar(): void {
 
           await startShare(true);
           sharePending = false;
+
+          if (desktopPlatform() === "linux") {
+            shareAudioPath = { path: "sink", target: "" }; // target text comes from the shell status
+          }
+
           afterShareChange();
         } finally {
           sharePending = false;

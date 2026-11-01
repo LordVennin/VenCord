@@ -559,6 +559,7 @@ ipcMain.handle("system-audio:start-capture", (event) => {
   }
 
   if (shareAudioChoice.mode === "none") {
+    shareAudioLog("start-capture", { choice: shareAudioChoice, declined: true });
     return { ok: false, noAudio: true, mode: "none", reason: "picture only (your choice in the picker)" };
   }
 
@@ -571,7 +572,10 @@ ipcMain.handle("system-audio:start-capture", (event) => {
 
   const port = startNativeAudioWorker(target);
   event.sender.postMessage("system-audio:port", null, [port]);
-  return { ok: true, mode: shareAudioChoice.mode, pid: target.mode === "include" ? target.pid : null };
+  const targetName =
+    target.mode === "include" ? (pickerAudioApps.find((app) => app.pids.includes(target.pid))?.name ?? `app pid ${target.pid}`) : null;
+  shareAudioLog("start-capture", { choice: shareAudioChoice, target, targetName });
+  return { ok: true, mode: shareAudioChoice.mode, pid: target.mode === "include" ? target.pid : null, targetName };
 });
 
 // Spawns the capture worker for `target` and returns the port its PCM
@@ -587,46 +591,95 @@ function startNativeAudioWorker(target) {
   return port2;
 }
 
-// VENPOINT_DIAG=1: instead of the app, run the per-app-audio diagnostic
-// through the real packaged code paths (addon path under app.asar.unpacked,
-// main-process addon load, window→pid, session list, worker capture in
-// exclude and include mode), print the findings, write them next to the
-// user data, and exit. Run on CI against an unpacked build; also usable on
-// a friend's machine: VENPOINT_DIAG=1 Venpoint.exe > diag.txt.
-async function runAppDiagnostic() {
-  const lines = [];
-  const out = (label, value) => {
-    const line = `DIAG ${label}: ${typeof value === "string" ? value : JSON.stringify(value)}`;
-    lines.push(line);
-    console.log(line);
-  };
+// Every share-audio decision is appended to share-audio.log in the user
+// data folder (bounded), and kept in memory for the diagnostics copy —
+// the picker's raw answer, the resolved target, window→pid results, the
+// capture target handed to the worker, and what the renderer saw happen.
+const shareAudioLogLines = [];
 
-  out("platform", { platform: process.platform, version: app.getVersion(), electron: process.versions.electron, packaged: app.isPackaged });
-  out("addonPath", { path: NATIVE_AUDIO_ADDON, exists: fs.existsSync(NATIVE_AUDIO_ADDON) });
-  const addon = nativeAudioAddon();
-  out("addonInMain", addon ? { loaded: true, exports: Object.keys(addon) } : { loaded: false });
+function shareAudioLog(event, detail) {
+  const line = JSON.stringify({ at: new Date().toISOString(), event, ...detail });
+  shareAudioLogLines.push(line);
 
-  const win = new BrowserWindow({ width: 400, height: 300, title: "VENPOINT-DIAG-WINDOW", show: true });
-  await win.loadURL("data:text/html,<title>VENPOINT-DIAG-WINDOW</title><h1>diag</h1>");
-  await new Promise((resolve) => setTimeout(resolve, 1500));
-  const sources = await desktopCapturer.getSources({ types: ["screen", "window"], thumbnailSize: { width: 1, height: 1 } });
-  out("sources", sources.map((source) => ({ id: source.id, name: source.name.slice(0, 40) })));
-  const ours = sources.find((source) => source.name.includes("VENPOINT-DIAG-WINDOW"));
-  out("ourPid", process.pid);
-  out("windowOwnerPidForOurWindow", ours ? { sourceId: ours.id, pid: await windowOwnerPid(ours.id), matches: (await windowOwnerPid(ours.id)) === process.pid } : { found: false });
-
-  for (const source of sources.filter((candidate) => candidate.id.startsWith("window:")).slice(0, 8)) {
-    out("windowOwnerPid", { name: source.name.slice(0, 30), pid: await windowOwnerPid(source.id) });
+  if (shareAudioLogLines.length > 200) {
+    shareAudioLogLines.shift();
   }
 
-  out("audioApps", await listAudioApps().catch((error) => ({ error: error.message })));
+  try {
+    const file = path.join(app.getPath("userData"), "share-audio.log");
+
+    try {
+      if (fs.statSync(file).size > 512 * 1024) {
+        fs.unlinkSync(file);
+      }
+    } catch {
+      // no file yet
+    }
+
+    fs.appendFileSync(file, line + "\n");
+  } catch {
+    // logging must never break a share
+  }
+}
+
+ipcMain.handle("system-audio:note", (_event, event, detail) => {
+  shareAudioLog(String(event), detail && typeof detail === "object" ? detail : { detail: String(detail ?? "") });
+  return { ok: true };
+});
+
+// Probe the per-app audio machinery through the real code paths and return
+// the findings (addon load in main, window→pid for `probeWindow`, audio app
+// list, worker capture in exclude and include mode) plus the recent log.
+async function collectDiagnostics(probeWindow) {
+  const report = {
+    platform: process.platform,
+    version: app.getVersion(),
+    electron: process.versions.electron,
+    packaged: app.isPackaged,
+    sessionType: process.env.XDG_SESSION_TYPE ?? null,
+    addonPath: NATIVE_AUDIO_ADDON,
+    addonExists: fs.existsSync(NATIVE_AUDIO_ADDON),
+    addonInMain: null,
+    ourPid: process.pid,
+    windowOwnerPid: null,
+    windowOwnerPidsSample: [],
+    audioApps: null,
+    capture: {},
+    lastChoice: shareAudioChoice,
+    lastNote: shareAudioFallbackNote,
+    status: systemAudioStatus,
+    log: shareAudioLogLines.slice(-60),
+  };
+  const addon = nativeAudioAddon();
+  report.addonInMain = addon ? { loaded: true, exports: Object.keys(addon) } : { loaded: false };
+
+  try {
+    const sources = await desktopCapturer.getSources({ types: ["screen", "window"], thumbnailSize: { width: 1, height: 1 } });
+    const title = probeWindow?.getTitle?.() ?? "";
+    const ours = sources.find((source) => title && source.name.includes(title));
+
+    if (ours) {
+      const pid = await windowOwnerPid(ours.id);
+      report.windowOwnerPid = { sourceId: ours.id, pid, matchesOurPid: pid === process.pid };
+    } else {
+      report.windowOwnerPid = { found: false, lookedFor: title };
+    }
+
+    for (const source of sources.filter((candidate) => candidate.id.startsWith("window:")).slice(0, 10)) {
+      report.windowOwnerPidsSample.push({ name: source.name.slice(0, 40), pid: await windowOwnerPid(source.id) });
+    }
+  } catch (error) {
+    report.windowOwnerPid = { error: error.message };
+  }
+
+  report.audioApps = await listAudioApps().catch((error) => ({ error: error.message }));
 
   if (process.platform === "win32") {
     for (const target of [
       { mode: "exclude", pid: process.pid },
       { mode: "include", pid: process.pid },
     ]) {
-      const result = await new Promise((resolve) => {
+      report.capture[target.mode] = await new Promise((resolve) => {
         const port = startNativeAudioWorker(target);
         const timer = setTimeout(() => resolve({ ok: false, reason: "no live/error within 6s" }), 6000);
         port.on("message", (event) => {
@@ -643,16 +696,45 @@ async function runAppDiagnostic() {
         port.start();
       });
       stopNativeAudioWorker();
-      out(`capture:${target.mode}`, result);
     }
+  }
+
+  return report;
+}
+
+// Settings → Audio → "Copy audio diagnostics" lands here. Never while a
+// share is up: the probe would restart the live capture worker.
+ipcMain.handle("system-audio:diagnose", async () => {
+  if (audioWorker) {
+    return { busy: true, log: shareAudioLogLines.slice(-60), lastChoice: shareAudioChoice, status: systemAudioStatus };
+  }
+
+  return collectDiagnostics(mainWindow);
+});
+
+// VENPOINT_DIAG=1: instead of the app, run the per-app-audio diagnostic
+// through the real packaged code paths (addon path under app.asar.unpacked,
+// main-process addon load, window→pid, session list, worker capture in
+// exclude and include mode), print the findings, write them next to the
+// user data, and exit. Run on CI against an unpacked build; also usable on
+// a friend's machine: VENPOINT_DIAG=1 Venpoint.exe > diag.txt.
+async function runAppDiagnostic() {
+  const win = new BrowserWindow({ width: 400, height: 300, title: "VENPOINT-DIAG-WINDOW", show: true });
+  await win.loadURL("data:text/html,<title>VENPOINT-DIAG-WINDOW</title><h1>diag</h1>");
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const report = await collectDiagnostics(win);
+  const lines = Object.entries(report).map(([key, value]) => `DIAG ${key}: ${JSON.stringify(value)}`);
+
+  for (const line of lines) {
+    console.log(line);
   }
 
   try {
     const file = path.join(app.getPath("userData"), "venpoint-diag.txt");
     fs.writeFileSync(file, lines.join("\n") + "\n");
-    out("written", file);
+    console.log(`DIAG written: ${file}`);
   } catch (error) {
-    out("written", { error: error.message });
+    console.log(`DIAG written: ${JSON.stringify({ error: error.message })}`);
   }
 
   app.exit(0);
@@ -960,6 +1042,7 @@ async function resolveAudioChoice(raw, sourceId) {
 
   if (choice.mode === "window") {
     const pid = await windowOwnerPid(sourceId);
+    shareAudioLog("window-owner", { sourceId, pid });
 
     if (pid) {
       // The window's process plus everything under it (routeChosenApps
@@ -1192,6 +1275,15 @@ app.whenReady().then(() => {
         }
 
         shareAudioChoice = await resolveAudioChoice(rawAudio, source.id);
+        shareAudioLog("picker", {
+          source: { id: source.id, name: source.name.slice(0, 60) },
+          raw: rawAudio,
+          resolved: shareAudioChoice,
+          note: shareAudioFallbackNote,
+          apps: pickerAudioApps.map((app) => ({ id: app.id, name: app.name, pids: app.pids })),
+        });
+      } else {
+        shareAudioLog("picker-reused", { source: { id: source.id, name: source.name.slice(0, 60) }, choice: shareAudioChoice });
       }
 
       await audioSetup;

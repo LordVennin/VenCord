@@ -63,3 +63,24 @@ test("every local require of a packaged file is itself packaged", () => {
 
   assert.ok(seen.has("share-audio.js"), "expected to have walked into share-audio.js");
 });
+
+// A bad edit once removed createWindow and the display-media handler from
+// main.js while leaving it syntactically valid; the app then started with
+// no window. Pin the shell's load-bearing definitions.
+test("main.js keeps its load-bearing definitions", () => {
+  const main = fs.readFileSync(path.join(root, "main.js"), "utf8");
+
+  for (const needle of [
+    "function createWindow(",
+    "setDisplayMediaRequestHandler(",
+    "function pickShareSource(",
+    'ipcMain.handle("system-audio:start-capture"',
+    'ipcMain.handle("system-audio:stop-capture"',
+    'ipcMain.handle("system-audio:status"',
+    'ipcMain.handle("system-audio:diagnose"',
+    'ipcMain.handle("ptt:set-key"',
+    "app.whenReady().then(",
+  ]) {
+    assert.ok(main.includes(needle), `main.js lost ${needle}`);
+  }
+});

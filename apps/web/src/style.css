@@ -2702,6 +2702,18 @@ button.call-joining:disabled {
   cursor: pointer;
 }
 
+.call-diag {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.call-diag-status {
+  font-size: 12px;
+}
+
 .call-micproc-toggle input[type="range"] {
   width: 130px;
 }
