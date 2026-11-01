@@ -439,7 +439,8 @@ test("profile bio and banner: friend-visible, limits enforced, ETag reads", asyn
   assert.equal((controlChars as { status: number }).status, 400);
 
   // Banner uploads like an avatar and reads back with ETag revalidation.
-  const bannerBytes = new Uint8Array([82, 73, 70, 70, 9, 9, 9, 9]);
+  // Real container signatures: the server now checks bytes against the declared type.
+  const bannerBytes = new Uint8Array([82, 73, 70, 70, 12, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32, 0, 0, 0, 0]); // RIFF….WEBPVP8
   const put = await fetch(`${API_BASE}/users/me/banner`, {
     method: "PUT",
     headers: { "Content-Type": "image/webp", Authorization: `Bearer ${zola.token}` },
@@ -514,8 +515,8 @@ test("emote library: per-account CRUD with quotas and byte-exact reads", async (
   const ursa = await createActor("ursa");
   const vern = await createActor("vern");
 
-  // Upload a tiny image (the server checks the declared mime; bytes are opaque).
-  const pixels = new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4]);
+  // Upload a tiny image (the server checks the declared mime AND that the bytes carry its signature).
+  const pixels = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]); // full PNG signature + filler
   const created = await fetch(`${API_BASE}/me/emotes?name=blob`, {
     method: "POST",
     headers: { "Content-Type": "image/png", Authorization: `Bearer ${ursa.token}` },
@@ -1758,7 +1759,7 @@ test("group identity: any member renames and re-pictures; outsiders get 404", as
   );
 
   // ...and set the picture.
-  const pictureBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+  const pictureBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
   const upload = await fetch(`${API_BASE}/groups/${groupId}/avatar`, {
     method: "PUT",
     headers: { Authorization: `Bearer ${vic.token}`, "Content-Type": "image/png" },
@@ -1873,7 +1874,7 @@ test("session tokens are tamper-proof and foreign resources stay out of reach", 
   const created = await fetch(`${API_BASE}/me/emotes?name=mine`, {
     method: "POST",
     headers: auth(ana.token, { "Content-Type": "image/png" }),
-    body: new Uint8Array([137, 80, 78, 71, 9, 9, 9, 9]),
+    body: new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 9, 9, 9, 9]),
   });
   const { emoteId } = (await created.json()) as { emoteId: string };
   assert.equal(await status(bo.token, "PATCH", `/me/emotes/${emoteId}`, { name: "stolen" }), 404);
