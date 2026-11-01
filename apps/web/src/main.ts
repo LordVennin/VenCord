@@ -3772,15 +3772,6 @@ async function renderMain(): Promise<void> {
           event.preventDefault();
           openConversationMenu(contact, event.clientX, event.clientY);
         });
-        // Same menu from a visible button: right-click is unavailable on
-        // touch and can be hijacked by the OS/shell on some desktops.
-        const more = el("button", { class: "ghost contact-more", title: "Chat options" }, "⋯");
-        more.addEventListener("click", (event) => {
-          event.stopPropagation();
-          const rect = more.getBoundingClientRect();
-          openConversationMenu(contact, rect.left, rect.bottom + 4);
-        });
-        item.append(more);
         return item;
       })
     );

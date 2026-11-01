@@ -3095,31 +3095,6 @@ button.ghost.active {
   color: var(--danger);
 }
 
-.contact-more {
-  margin-left: auto;
-  padding: 2px 8px;
-  font-size: 16px;
-  line-height: 1;
-  opacity: 0;
-  flex-shrink: 0;
-}
-
-.contact:hover .contact-more,
-.contact:focus-within .contact-more,
-.contact.active .contact-more {
-  opacity: 0.75;
-}
-
-.contact-more:hover {
-  opacity: 1;
-}
-
-@media (hover: none) {
-  .contact-more {
-    opacity: 0.75;
-  }
-}
-
 .pin-mark {
   font-size: 11px;
   opacity: 0.85;
