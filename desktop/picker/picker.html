@@ -2,27 +2,128 @@
 <html>
 <head>
   <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
   <title>Share your screen</title>
   <style>
     :root { color-scheme: dark; }
-    body { margin: 0; background: #1e1f22; color: #dbdee1; font: 14px system-ui, sans-serif; }
+    body { margin: 0; background: #1e1f22; color: #dbdee1; font: 14px system-ui, sans-serif; display: flex; flex-direction: column; height: 100vh; }
     h1 { font-size: 15px; margin: 14px 16px 6px; }
     .hint { color: #949ba4; font-size: 12px; margin: 0 16px 10px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; padding: 0 16px 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; padding: 0 16px 16px; overflow: auto; flex: 1; align-content: start; }
     button.source { background: #2b2d31; border: 2px solid transparent; border-radius: 8px; padding: 8px; cursor: pointer; color: inherit; text-align: left; }
     button.source:hover, button.source:focus { border-color: #5865f2; outline: none; }
     .source img { width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #000; border-radius: 4px; }
     .source .name { display: block; margin-top: 6px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .empty { padding: 24px 16px; color: #949ba4; }
+    .loading { display: flex; align-items: center; gap: 10px; padding: 24px 16px; color: #949ba4; grid-column: 1 / -1; }
+    .spinner { width: 16px; height: 16px; border: 2px solid #3f4147; border-top-color: #5865f2; border-radius: 50%; animation: spin 0.8s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .audio { border-top: 1px solid #111214; background: #232428; padding: 10px 16px 12px; }
+    .audio h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: #949ba4; margin: 0 0 8px; }
+    .modes { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+    .modes label, .apps label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+    .apps { margin: 8px 0 0 22px; display: none; flex-wrap: wrap; gap: 6px 14px; max-height: 84px; overflow: auto; }
+    .apps.open { display: flex; }
+    .apps .quiet { color: #949ba4; }
+    .apps .none { color: #949ba4; font-style: italic; }
+    .audio .note { color: #949ba4; font-size: 12px; margin: 8px 0 0; }
+    .modes label.off { color: #6d7178; cursor: default; }
   </style>
 </head>
 <body>
   <h1>Share your screen</h1>
   <p class="hint">Pick a screen or a window. Close this window to cancel.</p>
-  <div class="grid" id="grid"><div class="empty">Loading…</div></div>
+  <div class="grid" id="grid"><div class="loading"><span class="spinner"></span> Finding your screens and windows…</div></div>
+  <section class="audio" id="audio" hidden>
+    <h2>Share audio</h2>
+    <div class="modes" id="modes"></div>
+    <div class="apps" id="apps"></div>
+    <p class="note" id="note"></p>
+  </section>
   <script>
-    window.sharePicker.getSources().then((sources) => {
+    (async () => {
       const grid = document.getElementById("grid");
+      const audioSection = document.getElementById("audio");
+      const modesBox = document.getElementById("modes");
+      const appsBox = document.getElementById("apps");
+      const note = document.getElementById("note");
+      const { sources, audio } = await window.sharePicker.getSources();
+      let mode = audio?.defaultMode ?? "all";
+      let chosenSourceKind = null;
+
+      // Audio choice: which sound goes out with the picture. Windows can
+      // capture one process tree; Linux can route any set of apps.
+      if (audio?.enabled) {
+        audioSection.hidden = false;
+        const options = [
+          ["all", "Everything on this computer"],
+          ...(audio.windowOption ? [["window", "Only the window I pick"]] : []),
+          ["apps", audio.multi ? "Only these apps" : "Only this app"],
+          ["none", "No audio"],
+        ];
+
+        for (const [value, label] of options) {
+          const wrap = document.createElement("label");
+          const input = document.createElement("input");
+          input.type = "radio";
+          input.name = "mode";
+          input.value = value;
+          input.checked = value === mode;
+          input.addEventListener("change", () => {
+            mode = value;
+            appsBox.classList.toggle("open", mode === "apps");
+            updateNote();
+          });
+          wrap.append(input, document.createTextNode(label));
+          wrap.dataset.mode = value;
+          modesBox.append(wrap);
+        }
+
+        if (audio.apps.length === 0) {
+          const none = document.createElement("span");
+          none.className = "none";
+          none.textContent = "Nothing is playing sound right now — start the app first, then share.";
+          appsBox.append(none);
+        }
+
+        for (const app of audio.apps) {
+          const wrap = document.createElement("label");
+          const input = document.createElement("input");
+          input.type = audio.multi ? "checkbox" : "radio";
+          input.name = "app";
+          input.value = String(app.pid);
+          input.dataset.pid = String(app.pid);
+          const text = document.createElement("span");
+          text.textContent = app.name + (app.playing === false ? " (quiet)" : "");
+          if (app.playing === false) text.className = "quiet";
+          wrap.append(input, text);
+          appsBox.append(wrap);
+        }
+
+        appsBox.classList.toggle("open", mode === "apps");
+        updateNote();
+      }
+
+      function selectedPids() {
+        return [...appsBox.querySelectorAll("input:checked")].map((input) => Number(input.dataset.pid));
+      }
+
+      function updateNote() {
+        if (mode === "window") {
+          note.textContent = chosenSourceKind === "screen"
+            ? "Sharing a whole screen: pick the app's sound under \"Only this app\" instead, or everything."
+            : "Sound from the app that owns the window you pick (its launcher and helpers included).";
+        } else if (mode === "apps") {
+          note.textContent = audio.multi
+            ? "Only the ticked apps are heard. Apps you start later are not added automatically."
+            : "One app at a time: Windows captures a single app's audio per share.";
+        } else if (mode === "none") {
+          note.textContent = "Picture only.";
+        } else {
+          note.textContent = "Everything your computer plays, except Venpoint itself (no call echo).";
+        }
+      }
+
       grid.replaceChildren();
 
       if (sources.length === 0) {
@@ -43,10 +144,16 @@
         name.className = "name";
         name.textContent = (source.kind === "screen" ? "🖥️ " : "🪟 ") + source.name;
         button.append(img, name);
-        button.addEventListener("click", () => window.sharePicker.choose(source.id));
+        button.addEventListener("mouseenter", () => { chosenSourceKind = source.kind; if (mode === "window") updateNote(); });
+        button.addEventListener("click", () => {
+          window.sharePicker.choose({
+            sourceId: source.id,
+            audio: { mode: mode === "window" && source.kind === "screen" ? "all" : mode, pids: selectedPids() },
+          });
+        });
         grid.append(button);
       }
-    });
+    })();
   </script>
 </body>
 </html>

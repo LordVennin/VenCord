@@ -5,7 +5,9 @@
 // (structured-clone copy, ~192 KB/s at 48 kHz stereo 16-bit).
 //
 // Protocol (parentPort):
-//   {type:"start", excludePid, addonPath} + [rendererPort]
+//   {type:"start", target, addonPath} + [rendererPort]
+//     target: { mode: "exclude", pid: <our pid> } for all system audio, or
+//             { mode: "include", pid } for one app's process tree only
 //   {type:"stop"}  -> native stop + exit (main also kills us as a backstop)
 // To the renderer port:
 //   {type:"live"}                 capture engine is running (may be silent)
@@ -42,7 +44,7 @@ process.parentPort.on("message", (event) => {
     }
 
     native.start(
-      message.excludePid,
+      message.target ?? { mode: "exclude", pid: message.excludePid },
       (samples) => {
         if (samples.length === 0) {
           send({ type: "live" });

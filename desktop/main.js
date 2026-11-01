@@ -14,6 +14,7 @@ const path = require("node:path");
 const { promisify } = require("node:util");
 
 const run = promisify(execFile);
+const shareAudio = require("./share-audio.js");
 
 // A separate profile directory (tests use a throwaway one; a dev shell can
 // run beside the real one without sharing sessions).
@@ -281,9 +282,8 @@ async function ensureSystemAudioSource() {
         line.includes(`master=${APPS_SINK}.monitor`)
     );
 
-    if (combineOk && remapOk && existing.length === 2 && current === APPS_SINK) {
+    if (combineOk && remapOk && existing.length === 2) {
       systemAudioStatus = { state: "ok", detail: "capture sink active", realSinkDescription: await sinkDescription(real) };
-      startSinkEnforcement();
       return;
     }
 
@@ -309,11 +309,9 @@ async function ensureSystemAudioSource() {
       `source_name=${SYSTEM_AUDIO_SOURCE}`,
       "source_properties=device.description=Venpoint-System-Audio",
     ]);
-    await run("pactl", ["set-default-sink", APPS_SINK]);
-    await moveForeignStreamsTo(APPS_SINK, real);
-
+    // Routing (which streams land on the capture sink) is applied per
+    // share by applyLinuxAudioChoice once the picker has answered.
     systemAudioStatus = { state: "ok", detail: "capture sink active", realSinkDescription: await sinkDescription(real) };
-    startSinkEnforcement();
   } catch (error) {
     const raw = (error.stderr || error.message || String(error)).trim();
     systemAudioStatus = { state: "failed", detail: raw.replace(/\s+/g, " ").slice(0, 200) };
@@ -327,8 +325,95 @@ async function ensureSystemAudioSource() {
 // PulseAudio level, independent of renderer-side output selection.
 let enforceTimer = null;
 
+async function sinkIndexOf(name) {
+  const sinksShort = await pactlOut(["list", "short", "sinks"]);
+  return (
+    sinksShort
+      .split("\n")
+      .map((line) => line.split("\t"))
+      .find((cols) => cols[1] === name)?.[0] ?? null
+  );
+}
+
+// "Only these apps": exactly the chosen processes' streams sit on the
+// capture sink; everything else (ours included) plays on the real device.
+// Re-run by the enforcement tick so a chosen game that opens a new stream
+// mid-share is picked up within a couple of seconds.
+async function routeChosenApps() {
+  const real = originalDefaultSink;
+  const captureIndex = await sinkIndexOf(APPS_SINK);
+
+  if (!real || !captureIndex) {
+    return;
+  }
+
+  const wanted = new Set(shareAudioChoice.pids);
+  const inputs = shareAudio.parseSinkInputs(await pactlOut(["list", "sink-inputs"]));
+
+  for (const input of inputs) {
+    if (input.isCombine || input.pid === null) {
+      continue;
+    }
+
+    const shouldCapture = wanted.has(input.pid);
+
+    if (shouldCapture && input.sink !== captureIndex) {
+      await run("pactl", ["move-sink-input", input.index, APPS_SINK]).catch(() => {});
+    } else if (!shouldCapture && input.sink === captureIndex) {
+      await run("pactl", ["move-sink-input", input.index, real]).catch(() => {});
+    }
+  }
+}
+
+// Apply the picker's audio choice to the (already built) capture sink.
+async function applyLinuxAudioChoice() {
+  if (process.platform !== "linux") {
+    return;
+  }
+
+  // "No audio" wins whatever state the capture sink is in: tear down any
+  // plumbing the parallel setup built and say so in the share label.
+  if (shareAudioChoice.mode === "none") {
+    if (systemAudioStatus.state === "ok") {
+      removeSystemAudioSource();
+    }
+
+    systemAudioStatus = { state: "disabled", detail: "picture only — you chose no audio in the picker" };
+    return;
+  }
+
+  if (systemAudioStatus.state !== "ok" || !originalDefaultSink) {
+    return;
+  }
+
+  try {
+    if (shareAudioChoice.mode === "all") {
+      await run("pactl", ["set-default-sink", APPS_SINK]);
+      await moveForeignStreamsTo(APPS_SINK, originalDefaultSink);
+    } else {
+      // Chosen apps only: new streams must NOT default onto the capture
+      // sink, so the real device stays the default and we move by pid.
+      await run("pactl", ["set-default-sink", originalDefaultSink]).catch(() => {});
+      await routeChosenApps();
+      systemAudioStatus = {
+        ...systemAudioStatus,
+        detail: `capturing ${shareAudioChoice.pids.length === 1 ? "one app" : `${shareAudioChoice.pids.length} apps`}`,
+      };
+    }
+
+    startSinkEnforcement();
+  } catch (error) {
+    console.warn("Applying the share-audio choice failed:", error.message ?? error);
+  }
+}
+
 async function enforceCallAudioOffCaptureSink() {
   if (!originalDefaultSink || systemAudioStatus.state !== "ok") {
+    return;
+  }
+
+  if (shareAudioChoice.mode === "apps") {
+    await routeChosenApps().catch(() => {});
     return;
   }
 
@@ -363,7 +448,7 @@ async function enforceCallAudioOffCaptureSink() {
 
 function startSinkEnforcement() {
   if (enforceTimer === null) {
-    enforceTimer = setInterval(() => void enforceCallAudioOffCaptureSink(), 3000);
+    enforceTimer = setInterval(() => void enforceCallAudioOffCaptureSink(), 2000);
   }
 }
 
@@ -412,6 +497,7 @@ async function detectCaptureQuirks() {
 
 ipcMain.handle("system-audio:status", () => ({
   ...systemAudioStatus,
+  shareAudio: shareAudioChoice,
   captureHint,
   appVersion: app.getVersion(),
   mode: systemAudioCaptureEnabled() ? "auto" : "off",
@@ -470,21 +556,32 @@ function stopNativeAudioWorker() {
 
 ipcMain.handle("system-audio:start-capture", (event) => {
   if (process.platform !== "win32") {
-    return { ok: false, reason: "native capture is Windows-only" };
+    return { ok: false, mode: shareAudioChoice.mode, reason: "native capture is Windows-only" };
   }
 
   if (!fs.existsSync(NATIVE_AUDIO_ADDON)) {
-    return { ok: false, reason: "native capture module missing from this build" };
+    return { ok: false, mode: shareAudioChoice.mode, reason: "native capture module missing from this build" };
   }
+
+  if (shareAudioChoice.mode === "none") {
+    return { ok: false, noAudio: true, mode: "none", reason: "picture only (your choice in the picker)" };
+  }
+
+  // "Only this app" = include that process tree; otherwise capture every
+  // process except our own tree (no call echo).
+  const target =
+    shareAudioChoice.mode === "apps" && shareAudioChoice.pids[0]
+      ? { mode: "include", pid: shareAudioChoice.pids[0] }
+      : { mode: "exclude", pid: process.pid };
 
   stopNativeAudioWorker();
   const { port1, port2 } = new MessageChannelMain();
   audioWorker = utilityProcess.fork(path.join(__dirname, "audio-worker.js"), [], {
     serviceName: "venpoint-audio-capture",
   });
-  audioWorker.postMessage({ type: "start", excludePid: process.pid, addonPath: NATIVE_AUDIO_ADDON }, [port1]);
+  audioWorker.postMessage({ type: "start", target, addonPath: NATIVE_AUDIO_ADDON }, [port1]);
   event.sender.postMessage("system-audio:port", null, [port2]);
-  return { ok: true };
+  return { ok: true, mode: shareAudioChoice.mode, pid: target.mode === "include" ? target.pid : null };
 });
 
 ipcMain.handle("system-audio:stop-capture", () => {
@@ -666,26 +763,140 @@ ipcMain.handle("shell:call-active", (_event, activeFlag) => {
 // ready (ipc invoke), so there is no send-vs-load ordering to get wrong.
 let lastPickedSourceId = null;
 let lastPickedAt = 0;
-let pickerSources = [];
+// Resolves to { sources, audio } once enumeration finishes; the picker
+// window is already open and showing a spinner by then.
+let pickerInfoPromise = null;
 let pickerResolve = null;
+// The audio choice made in the picker for the current share: everything,
+// the picked window's app, a chosen set of apps (pids), or nothing.
+let shareAudioChoice = { mode: "all", pids: [] };
 
-ipcMain.handle("share-picker:get-sources", () => pickerSources);
-ipcMain.on("share-picker:choose", (_event, sourceId) => {
-  pickerResolve?.(sourceId ?? null);
+ipcMain.handle("share-picker:get-sources", async () => {
+  const info = await (pickerInfoPromise ?? Promise.resolve(null));
+  return info ?? { sources: [], audio: { enabled: false, apps: [], multi: false, windowOption: false, defaultMode: "all" } };
+});
+ipcMain.on("share-picker:choose", (_event, choice) => {
+  pickerResolve?.(choice && typeof choice === "object" ? choice : null);
 });
 
-function pickShareSource(sources) {
+function nativeAudioAddon() {
+  if (process.platform !== "win32" || !fs.existsSync(NATIVE_AUDIO_ADDON)) {
+    return null;
+  }
+
+  try {
+    return require(NATIVE_AUDIO_ADDON);
+  } catch (error) {
+    console.warn("Native audio addon unavailable in the main process:", error.message);
+    return null;
+  }
+}
+
+// Apps currently holding a playback stream, for the picker's app list.
+async function listAudioApps() {
+  if (process.platform === "linux") {
+    const listing = await pactlOut(["list", "sink-inputs"]).catch(() => "");
+    return shareAudio.audioApps(shareAudio.parseSinkInputs(listing), ourPids());
+  }
+
+  if (process.platform === "win32") {
+    const addon = nativeAudioAddon();
+
+    if (!addon?.listAudioSessions) {
+      return [];
+    }
+
+    const ownName = path.basename(process.execPath, ".exe").toLowerCase();
+    return addon
+      .listAudioSessions()
+      .filter((session) => session.pid !== process.pid && !["electron", ownName].includes(String(session.name).toLowerCase()))
+      .map((session) => ({ pid: session.pid, name: session.name || `pid ${session.pid}`, playing: Boolean(session.active) }));
+  }
+
+  return [];
+}
+
+async function pickerAudioInfo() {
+  const enabled = process.platform === "win32" || (process.platform === "linux" && systemAudioCaptureEnabled());
+
+  if (!enabled) {
+    return { enabled: false, apps: [], multi: false, windowOption: false, defaultMode: "none" };
+  }
+
+  // "Only the window I pick" needs the window → process mapping: HWND on
+  // Windows, _NET_WM_PID on X11. Wayland hides it, so the option is absent.
+  const windowOption =
+    process.platform === "win32" ||
+    (process.platform === "linux" && (process.env.XDG_SESSION_TYPE ?? "").toLowerCase() === "x11" && !USE_PIPEWIRE_CAPTURE);
+  const remembered = readShellSettings().shareAudioMode;
+  return {
+    enabled: true,
+    apps: await listAudioApps().catch(() => []),
+    multi: process.platform === "linux",
+    windowOption,
+    defaultMode: ["all", "window", "apps", "none"].includes(remembered) ? remembered : "all",
+  };
+}
+
+async function windowOwnerPid(sourceId) {
+  const handle = shareAudio.nativeHandleFromSourceId(sourceId);
+
+  if (handle === null) {
+    return null;
+  }
+
+  if (process.platform === "win32") {
+    const pid = nativeAudioAddon()?.windowPid?.(handle) ?? 0;
+    return pid > 0 ? pid : null;
+  }
+
+  if (process.platform === "linux") {
+    try {
+      const { stdout } = await run("xprop", ["-id", String(handle), "_NET_WM_PID"]);
+      return shareAudio.parseNetWmPid(stdout);
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+// Turn the picker's answer into pids to capture. "window" resolves to the
+// owning process; if that cannot be determined, everything is captured
+// rather than nothing, and the status says why.
+async function resolveAudioChoice(raw, sourceId) {
+  const choice = shareAudio.normalizeAudioChoice(raw, readShellSettings().shareAudioMode ?? "all");
+
+  if (choice.mode === "window") {
+    const pid = await windowOwnerPid(sourceId);
+
+    if (pid) {
+      return { mode: "apps", pids: [pid] };
+    }
+
+    console.warn("Share audio: could not resolve the picked window's process; capturing everything instead.");
+    return { mode: "all", pids: [] };
+  }
+
+  return choice;
+}
+
+function pickShareSource(infoPromise) {
   return new Promise((resolve) => {
-    pickerSources = sources.map((source) => ({
-      id: source.id,
-      name: source.name,
-      kind: source.id.startsWith("screen:") ? "screen" : "window",
-      thumbnail: source.thumbnail.toDataURL(),
+    pickerInfoPromise = infoPromise.then(({ sources, audio }) => ({
+      sources: sources.map((source) => ({
+        id: source.id,
+        name: source.name,
+        kind: source.id.startsWith("screen:") ? "screen" : "window",
+        thumbnail: source.thumbnail.toDataURL(),
+      })),
+      audio,
     }));
 
     const picker = new BrowserWindow({
-      width: 640,
-      height: 480,
+      width: 680,
+      height: 560,
       parent: mainWindow ?? undefined,
       modal: true,
       autoHideMenuBar: true,
@@ -837,30 +1048,39 @@ app.whenReady().then(() => {
 
   session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
     try {
-      // Re-check the system-audio source per share: the sound server may not
-      // have been ready at app launch, and a leaked-but-valid source is
-      // simply reused. Cheap (two pactl calls) and fixes itself over time.
-      await ensureSystemAudioSource();
-      const sources = await getShareSources();
+      // The picker window opens at once with a spinner; enumerating sources
+      // (thumbnails are slow with many windows) and, on Linux, building the
+      // capture sink run meanwhile. Clicking Share used to sit silent for
+      // the whole of that, which read as "the click didn't take".
+      const audioSetup = ensureSystemAudioSource().catch(() => {});
+      const sourcesPromise = getShareSources();
       // Under the PipeWire portal the OS dialog already made the choice;
       // showing our picker again would be a second, redundant prompt. The
       // same applies to the renderer's failure retry moments after a pick:
       // reuse the source the user just chose instead of asking twice.
       let chosenId;
+      let rawAudio = null;
 
-      if (USE_PIPEWIRE_CAPTURE && sources.length > 0) {
-        chosenId = sources[0].id;
-      } else if (lastPickedSourceId && Date.now() - lastPickedAt < 8000 && sources.some((c) => c.id === lastPickedSourceId)) {
-        chosenId = lastPickedSourceId;
-      } else {
-        chosenId = await pickShareSource(sources);
+      if (USE_PIPEWIRE_CAPTURE) {
+        chosenId = (await sourcesPromise)[0]?.id;
+      } else if (lastPickedSourceId && Date.now() - lastPickedAt < 8000) {
+        const sources = await sourcesPromise;
+        chosenId = sources.some((c) => c.id === lastPickedSourceId) ? lastPickedSourceId : undefined;
+      }
 
-        if (chosenId) {
+      if (!chosenId && !USE_PIPEWIRE_CAPTURE) {
+        const infoPromise = Promise.all([sourcesPromise, pickerAudioInfo()]).then(([sources, audio]) => ({ sources, audio }));
+        const picked = await pickShareSource(infoPromise);
+
+        if (picked?.sourceId) {
+          chosenId = picked.sourceId;
+          rawAudio = picked.audio ?? null;
           lastPickedSourceId = chosenId;
           lastPickedAt = Date.now();
         }
       }
 
+      const sources = await sourcesPromise;
       const source = sources.find((candidate) => candidate.id === chosenId);
 
       if (!source) {
@@ -868,14 +1088,23 @@ app.whenReady().then(() => {
         return;
       }
 
+      if (rawAudio) {
+        if (typeof rawAudio.mode === "string") {
+          writeShellSettings({ shareAudioMode: rawAudio.mode });
+        }
+
+        shareAudioChoice = await resolveAudioChoice(rawAudio, source.id);
+      }
+
+      await audioSetup;
+      await applyLinuxAudioChoice();
+
       const streams = { video: source };
 
-      // Attach loopback unless audio was EXPLICITLY declined. Gating on a
-      // truthy audioRequested regressed Windows audio entirely when the
-      // property did not behave as typed at runtime — fail toward the
-      // behavior that shipped working. The renderer's audio-less retry
-      // passes audio:false, the only case that must skip loopback.
-      if (process.platform === "win32" && request.audioRequested !== false) {
+      // Windows device loopback (everything) only when that is the choice
+      // and audio was not explicitly declined; app-scoped audio arrives via
+      // the native capture the renderer starts after the pick.
+      if (process.platform === "win32" && request.audioRequested !== false && shareAudioChoice.mode === "all") {
         streams.audio = "loopback";
       }
 

@@ -484,7 +484,9 @@ type DesktopMarker = {
     captureHint?: string;
     mode?: "auto" | "off";
   }>;
-  startSystemAudioCapture?: () => Promise<{ ok: boolean; reason?: string }>;
+  // mode: the picker's audio choice ("all" | "apps" | "none"); noAudio: the
+  // user chose picture only, so no fallback capture should be attempted.
+  startSystemAudioCapture?: () => Promise<{ ok: boolean; reason?: string; mode?: string; noAudio?: boolean; pid?: number | null }>;
   stopSystemAudioCapture?: () => Promise<unknown>;
   setCallActive?: (active: boolean) => Promise<unknown>;
   setSystemAudioMode?: (mode: "auto" | "off") => Promise<unknown>;
@@ -701,6 +703,16 @@ registerProcessor("venpoint-feeder", VenpointFeeder);
 
 type NativeAudioMessage = { type?: string; samples?: Int16Array; message?: string };
 
+// What the shell said about the last native capture attempt: the picker's
+// audio mode, and whether the user declined audio outright (in which case
+// the renderer must not fall back to device loopback).
+let nativeAudioMode = "all";
+let nativeAudioDeclined = false;
+// True from the Share click until the picker has answered (or failed): the
+// button reads "Opening picker…" so a slow source scan is visibly working
+// instead of looking like a swallowed click.
+let sharePending = false;
+
 async function startNativeShareAudio(): Promise<MediaStreamTrack | null> {
   const marker = desktopMarker();
 
@@ -710,6 +722,7 @@ async function startNativeShareAudio(): Promise<MediaStreamTrack | null> {
 
   stopNativeShareAudio(null);
   nativeAudioReason = "";
+  nativeAudioDeclined = false;
 
   // The port arrives via window.postMessage from the preload; listen BEFORE
   // asking the shell to start, or the handoff can race past us.
@@ -731,6 +744,8 @@ async function startNativeShareAudio(): Promise<MediaStreamTrack | null> {
 
   try {
     const started = await marker.startSystemAudioCapture();
+    nativeAudioMode = started?.mode ?? "all";
+    nativeAudioDeclined = Boolean(started?.noAudio);
 
     if (!started?.ok) {
       nativeAudioReason = started?.reason ?? "shell refused to start capture";
@@ -1663,12 +1678,20 @@ function noAudioHint(): string {
   const desktop = desktopPlatform();
 
   if (desktop === "linux") {
+    if (/^picture only/i.test(systemAudioDetail)) {
+      return "You are sharing picture only (no audio, as chosen in the picker)";
+    }
+
     return systemAudioDetail
       ? "You are sharing without audio — system audio failed: " + systemAudioDetail
       : "You are sharing without audio — no system audio source was found (is PipeWire or PulseAudio running?)";
   }
 
   if (desktop) {
+    if (nativeAudioDeclined) {
+      return "You are sharing picture only (no audio, as chosen in the picker)";
+    }
+
     const nativeNote = nativeAudioReason ? ` [native capture: ${nativeAudioReason}]` : "";
 
     if (!shareAudioError) {
@@ -2507,9 +2530,16 @@ function refreshBar(): void {
 
   if (typeof navigator.mediaDevices?.getDisplayMedia === "function") {
     const sharing = room.localParticipant.isScreenShareEnabled;
-    const shareButton = el("button", "ghost", sharing ? "Stop sharing" : "Share screen");
+    const shareButton = el("button", "ghost", sharePending ? "Opening picker…" : sharing ? "Stop sharing" : "Share screen");
+    (shareButton as HTMLButtonElement).disabled = sharePending;
     shareButton.addEventListener("click", () => {
       (shareButton as HTMLButtonElement).disabled = true;
+
+      if (!sharing) {
+        sharePending = true;
+        shareButton.textContent = "Opening picker…";
+      }
+
       // audio:true asks the browser to include tab/system audio where the
       // OS supports it (tab shares everywhere; whole-screen on Windows).
       // Motion profile: the default share encoding favors static detail and
@@ -2574,37 +2604,53 @@ function refreshBar(): void {
       };
 
       void (async () => {
-        // Windows desktop: the native process-loopback path first (works on
-        // machines whose output device refuses loopback opens). The share is
-        // then started audio-less — audio:false is the one case the shell's
-        // device-loopback attach skips — and the native track is published
-        // as the share's audio. Any native failure falls through to the
-        // device-loopback path below, reason preserved for the hint.
-        if (!sharing && desktopPlatform() === "win32") {
-          const nativeTrack = await startNativeShareAudio();
+        try {
+          // Windows desktop: the picker comes FIRST — its audio choice
+          // (everything / only this app / none) decides what the native
+          // process-loopback capture targets. The share starts audio-less
+          // (audio:false is the one case the shell's device-loopback attach
+          // skips), then the native track is published as the share's audio.
+          // If native capture fails and "everything" was chosen, the share is
+          // restarted with device loopback — the shell reuses the pick, so
+          // no second picker — reason preserved for the hint.
+          if (!sharing && desktopPlatform() === "win32") {
+            await startShare(false);
+            sharePending = false;
+            const nativeTrack = await startNativeShareAudio();
 
-          if (nativeTrack) {
-            try {
-              await startShare(false);
-            } catch (error) {
-              stopNativeShareAudio(room);
-              throw error;
-            }
+            if (nativeTrack) {
+              try {
+                await room.localParticipant.publishTrack(nativeTrack, { source: Track.Source.ScreenShareAudio });
+              } catch (error) {
+                console.warn("Publishing native share audio failed:", error);
+                nativeAudioReason = error instanceof Error ? error.message : String(error);
+                stopNativeShareAudio(room);
+              }
+            } else if (!nativeAudioDeclined && nativeAudioMode === "all") {
+              try {
+                await room.localParticipant.setScreenShareEnabled(false);
+                await startShare(true);
+              } catch (error) {
+                if (isShareCancel(error)) {
+                  throw error;
+                }
 
-            try {
-              await room.localParticipant.publishTrack(nativeTrack, { source: Track.Source.ScreenShareAudio });
-            } catch (error) {
-              console.warn("Publishing native share audio failed:", error);
-              nativeAudioReason = error instanceof Error ? error.message : String(error);
-              stopNativeShareAudio(room);
+                console.warn("Device-loopback fallback failed; sharing video only:", error);
+                shareAudioError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+                await startShare(false);
+              }
             }
 
             afterShareChange();
             return;
           }
-        }
 
-        await startShare(true).then(afterShareChange);
+          await startShare(true);
+          sharePending = false;
+          afterShareChange();
+        } finally {
+          sharePending = false;
+        }
       })()
         .catch((error) => {
           if (isShareCancel(error)) {
