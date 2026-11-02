@@ -2774,44 +2774,47 @@ button.ghost.active {
 
 /* Grid layout: every stream tiled at once (Discord-style). Streams stay
    subscribed in both layouts — this only changes what is painted. */
+/* Grid layout: locked to two columns — two streams sit left and right,
+   more stack two per row — every tile the same size. The shared tile
+   height (--grid-tile-h, set by dragging any tile's handle) sizes them all
+   together. */
 .share-slot.grid {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
-  align-items: flex-start;
+  align-items: start;
 }
 
 .share-slot.grid .share-nav,
 .share-slot.grid .hidden-shares {
-  flex: 0 0 100%;
+  grid-column: 1 / -1;
   margin-top: 0;
 }
 
-/* Two per row by default; tiles the viewer has dragged keep their own
-   width (a percentage of the share area, --tile-w) and the rest wrap
-   around them, so one stream can be big while the others stay visible. */
 .share-slot.grid .screen-share-panel {
-  min-width: min(340px, 100%);
-  max-width: 100%;
+  min-width: 0;
   margin-top: 0;
-  flex: 1 1 calc(50% - 10px);
 }
 
-.share-slot.grid .screen-share-panel.sized {
-  flex: 0 0 calc(var(--tile-w) - 10px);
-}
-
-/* Tile height: the dragged value when set, else a uniform default. The
-   !important keeps a height dragged in focus mode from leaking into the grid. */
+/* Tile height: the shared dragged value when set, else a uniform default.
+   The !important keeps a height dragged in focus mode from leaking into
+   the grid. */
 .share-slot.grid .screen-share-panel:not(:fullscreen) .share-video-box {
-  height: var(--tile-h, 26vh) !important;
+  height: var(--grid-tile-h, 26vh) !important;
   min-height: 140px;
   max-height: none;
 }
 
-/* In the grid the handle resizes width and height together. */
+/* In the grid the handle resizes every tile's height together. */
 .share-slot.grid .share-resize-handle {
-  cursor: nwse-resize;
+  cursor: ns-resize;
+}
+
+/* Phones: one column. */
+@media (max-width: 520px) {
+  .share-slot.grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* The per-tile "show only this one" escape hatch exists only in the grid. */

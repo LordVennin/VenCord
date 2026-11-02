@@ -398,48 +398,43 @@ function classicPopOut(video: HTMLVideoElement): void {
   );
 }
 
-// Per-stream tile sizes for the grid layout, keyed by sharer ("you" for our
-// own preview): width as a percentage of the share area, height in px.
-// Persisted so a friend's stream comes back the size you left it.
-const TILE_SIZE_KEY = "venpoint.call.tilesizes";
-type TileSize = { w: number; h: number };
-let tileSizes: Record<string, TileSize> | null = null;
+// Grid layout: a fixed two-column grid where every tile is the same size.
+// One shared tile height (persisted) — dragging any tile's handle resizes
+// them all together, so two or three streams grow as a set instead of one
+// tile ballooning and the rest wrapping underneath it.
+const GRID_TILE_HEIGHT_KEY = "venpoint.call.gridtileheight";
+let gridTileHeight: number | null = null;
 
-function loadTileSizes(): Record<string, TileSize> {
-  if (!tileSizes) {
-    try {
-      const parsed: unknown = JSON.parse(localStorage.getItem(TILE_SIZE_KEY) ?? "{}");
-      tileSizes = parsed && typeof parsed === "object" ? (parsed as Record<string, TileSize>) : {};
-    } catch {
-      tileSizes = {};
+function loadGridTileHeight(): number | null {
+  if (gridTileHeight === null) {
+    const stored = Number(localStorage.getItem(GRID_TILE_HEIGHT_KEY));
+    gridTileHeight = Number.isFinite(stored) && stored >= 140 ? stored : null;
+  }
+
+  return gridTileHeight;
+}
+
+function applyGridTileHeight(height: number | null): void {
+  gridTileHeight = height;
+
+  if (shareSlot) {
+    if (height === null) {
+      shareSlot.style.removeProperty("--grid-tile-h");
+    } else {
+      shareSlot.style.setProperty("--grid-tile-h", `${Math.round(height)}px`);
     }
   }
 
-  return tileSizes;
-}
-
-function rememberTileSizes(): void {
   try {
-    localStorage.setItem(TILE_SIZE_KEY, JSON.stringify(loadTileSizes()));
+    if (height === null) {
+      localStorage.removeItem(GRID_TILE_HEIGHT_KEY);
+    } else {
+      localStorage.setItem(GRID_TILE_HEIGHT_KEY, String(Math.round(height)));
+    }
   } catch {
-    // storage full/unavailable: the size still applies for this session
+    // storage unavailable: the size still applies for this session
   }
 }
-
-function applyTileSize(panel: HTMLElement, size: TileSize | undefined): void {
-  if (size) {
-    panel.style.setProperty("--tile-w", `${size.w.toFixed(2)}%`);
-    panel.style.setProperty("--tile-h", `${Math.round(size.h)}px`);
-    panel.classList.add("sized");
-  } else {
-    panel.style.removeProperty("--tile-w");
-    panel.style.removeProperty("--tile-h");
-    panel.classList.remove("sized");
-  }
-}
-
-const GRID_GAP_PX = 10;
-const GRID_TILE_MIN_WIDTH = 220;
 
 // Sharer-chosen quality, persisted: capping at 720p halves the bandwidth a
 // share eats, which matters when several people stream at once.
@@ -2044,24 +2039,15 @@ function syncShareSlot(): void {
         videoBox,
         resizeHandle
       );
-      // Focus mode: the handle drags height only (width is the chat's).
-      // Grid mode: it drags a tile's width AND height, so two or three
-      // streams can be watched side by side at a size that is actually
-      // watchable instead of uniform thumbnails. Tiles wrap around a big one.
-      const tileKey = share.local ? "you" : share.identity;
-      applyTileSize(panel, loadTileSizes()[tileKey]);
-      let dragStartX = 0;
+      // Focus mode: the handle drags this box's height (width is the chat's).
+      // Grid mode: the handle drags the shared tile height — every tile in
+      // the two-column grid follows, so the set grows together.
       let dragStartY = 0;
-      let dragStartWidth = 0;
       let dragStartHeight = 0;
-      let dragSlotWidth = 0;
       const inGrid = () => shareSlot?.classList.contains("grid") ?? false;
       resizeHandle.addEventListener("pointerdown", (event) => {
-        dragStartX = event.clientX;
         dragStartY = event.clientY;
-        dragStartWidth = panel.offsetWidth;
         dragStartHeight = videoBox.offsetHeight;
-        dragSlotWidth = shareSlot?.clientWidth ?? panel.offsetWidth;
         resizeHandle.setPointerCapture(event.pointerId);
       });
       resizeHandle.addEventListener("pointermove", (event) => {
@@ -2070,29 +2056,17 @@ function syncShareSlot(): void {
         }
 
         if (inGrid()) {
-          const width = Math.min(Math.max(dragStartWidth + event.clientX - dragStartX, GRID_TILE_MIN_WIDTH), dragSlotWidth);
-          // Percent of the slot including one gap, so N tiles at 100/N fit a row.
-          const w = ((width + GRID_GAP_PX) / (dragSlotWidth + GRID_GAP_PX)) * 100;
-          const h = Math.min(Math.max(dragStartHeight + event.clientY - dragStartY, 140), window.innerHeight * 0.85);
-          applyTileSize(panel, { w, h });
-          loadTileSizes()[tileKey] = { w, h };
+          applyGridTileHeight(Math.min(Math.max(dragStartHeight + event.clientY - dragStartY, 140), window.innerHeight * 0.85));
           return;
         }
 
         const next = Math.min(Math.max(dragStartHeight + event.clientY - dragStartY, 140), maxShareBoxHeight(videoBox));
         videoBox.style.height = `${Math.round(next)}px`;
       });
-      resizeHandle.addEventListener("pointerup", () => {
-        if (inGrid()) {
-          rememberTileSizes();
-        }
-      });
       // Escape hatch: double-click snaps back to the default size.
       resizeHandle.addEventListener("dblclick", () => {
         if (inGrid()) {
-          applyTileSize(panel, undefined);
-          delete loadTileSizes()[tileKey];
-          rememberTileSizes();
+          applyGridTileHeight(null);
           return;
         }
 
@@ -2159,6 +2133,11 @@ function syncShareSlot(): void {
   nav?.remove();
   shareSlot.classList.toggle("multi", shares.length > 1);
   shareSlot.classList.toggle("grid", shares.length > 1 && shareLayout === "grid");
+  const sharedHeight = loadGridTileHeight();
+
+  if (sharedHeight !== null) {
+    shareSlot.style.setProperty("--grid-tile-h", `${sharedHeight}px`);
+  }
 
   if (shares.length <= 1) {
     shareIndex = 0;
