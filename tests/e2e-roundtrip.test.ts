@@ -1344,6 +1344,23 @@ test("push subscriptions are stored, scoped to the device, and cleaned up", asyn
     /DEVICE_NOT_FOUND/
   );
 
+  // Rotation from the service worker (no session): the old endpoint is the
+  // credential. A wrong one is refused; the right one swaps the row.
+  const rotated = {
+    endpoint: "https://push.example.com/endpoint/percy-rotated",
+    keys: { p256dh: "BExampleP256dhKeyMaterialRotated", auth: "ExampleAuthRotated" },
+  };
+  const rotate = (oldEndpoint: string, sub: unknown) =>
+    fetch(`${API_BASE}/push/rotate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ oldEndpoint, subscription: sub }),
+    });
+  assert.equal((await rotate("https://push.example.com/endpoint/unknown", rotated)).status, 404);
+  assert.equal((await rotate(subscription.endpoint, { endpoint: "http://insecure" })).status, 400);
+  assert.equal((await rotate(subscription.endpoint, rotated)).status, 200);
+  assert.equal((await rotate(subscription.endpoint, rotated)).status, 404, "the old endpoint is spent once rotated");
+
   await percy.api.request("DELETE", `/devices/${percy.deviceId}/push-subscription`);
 
   // Removing a device takes its subscription with it.

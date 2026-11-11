@@ -1668,14 +1668,42 @@ function handleAppBack(): void {
   // OS home gesture is the way to leave the app.
 }
 
+// The sentinel must be pushed only AFTER the user has touched the page.
+// Browsers skip, on Back, any history entry the user never interacted with
+// — and pushing at load meant the root entry was exactly that: every tap
+// landed on the sentinel, so Back skipped the untouched root and fell
+// through to the blank launcher page underneath (a dead black screen in a
+// Firefox home-screen app). Arming on the first interaction gives the root
+// entry its interaction, so Back stops there and popstate reaches us.
+let backTrapArmed = false;
+
+function armBackTrap(): void {
+  if (backTrapArmed) {
+    return;
+  }
+
+  try {
+    history.pushState({ venpoint: "app" }, "");
+    backTrapArmed = true;
+  } catch {
+    // Some embedders restrict history manipulation; the app works without it.
+  }
+}
+
 try {
   history.replaceState({ venpoint: "root" }, "");
-  history.pushState({ venpoint: "app" }, "");
+
+  for (const type of ["pointerdown", "keydown", "touchstart"]) {
+    window.addEventListener(type, armBackTrap, { capture: true, passive: true });
+  }
+
   window.addEventListener("popstate", () => {
+    backTrapArmed = false;
     handleAppBack();
-    // Re-arm the sentinel so the NEXT back press lands here again instead
-    // of leaving the document.
-    history.pushState({ venpoint: "app" }, "");
+    // Re-arm at once so a second Back press in a row is caught too (the
+    // root entry we are on now has been interacted with). Should a browser
+    // refuse, the next tap re-arms through the listeners above.
+    armBackTrap();
   });
 } catch {
   // Some embedders restrict history manipulation; the app works without it.
@@ -2187,6 +2215,11 @@ async function registerServiceWorker(): Promise<void> {
       if (data?.type === "sync-now") {
         void syncInbound();
       }
+
+      // The browser rotated the push subscription: re-save the new one.
+      if (data?.type === "push-resubscribed") {
+        void ensurePushSubscription();
+      }
     });
   } catch (error) {
     console.warn("Service worker registration failed; notifications fall back to the page API.", error);
@@ -2196,6 +2229,10 @@ async function registerServiceWorker(): Promise<void> {
 // Web Push lets the server wake this device when the app is closed. Requires
 // notification permission and a VAPID key from the server; silently does
 // nothing when either is missing.
+// True once this device has a push subscription saved on the server —
+// the precondition for handing delivery over to push while backgrounded.
+let pushReady = false;
+
 async function ensurePushSubscription(): Promise<void> {
   if (!swRegistration || !myDevice || Notification.permission !== "granted") {
     return;
@@ -2219,6 +2256,7 @@ async function ensurePushSubscription(): Promise<void> {
     // Re-sent on every bootstrap: subscriptions can be rotated by the browser,
     // and the server row is keyed by device so re-saving is idempotent.
     await api.savePushSubscription(myDevice.id, subscription.toJSON());
+    pushReady = true;
   } catch (error) {
     console.warn("Push subscription failed; falling back to in-app notifications only.", error);
   }
@@ -6497,6 +6535,53 @@ document.addEventListener("visibilitychange", () => {
     void markConversationRead(activePeer.username).then(() => renderMain());
   }
 });
+
+// Phones: hand delivery over to push while the app is in the background.
+// The server pushes only to devices with no live connection, and a
+// backgrounded phone app keeps its event stream open long after the OS has
+// frozen the page — so the server kept "delivering" to a connection nobody
+// was reading and never sent the push. Closing the stream shortly after
+// the app is hidden makes the server push instead; returning reopens it
+// and syncs. Only when a push subscription is saved (otherwise the stream
+// is the sole channel), never during a call, and not on desktop, where a
+// background tab keeps running and shows richer notifications itself.
+const BACKGROUND_HANDOVER_MS = 5000;
+let backgroundTimer: number | null = null;
+let syncPausedForBackground = false;
+
+function isPhoneLike(): boolean {
+  return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+}
+
+function pauseSyncForBackground(): void {
+  if (!document.hidden || syncPausedForBackground || !pushReady || !myDevice || !isPhoneLike() || activeCallKey() !== null) {
+    return;
+  }
+
+  syncPausedForBackground = true;
+  stopSync();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (backgroundTimer !== null) {
+    window.clearTimeout(backgroundTimer);
+    backgroundTimer = null;
+  }
+
+  if (document.hidden) {
+    backgroundTimer = window.setTimeout(pauseSyncForBackground, BACKGROUND_HANDOVER_MS);
+  } else if (syncPausedForBackground) {
+    syncPausedForBackground = false;
+
+    if (myDevice) {
+      startSync();
+    }
+  }
+});
+
+// The OS is freezing the page right now: no timer will run, so hand over
+// immediately.
+document.addEventListener("freeze", pauseSyncForBackground);
 
 void (async () => {
   await registerServiceWorker();

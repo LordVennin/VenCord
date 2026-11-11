@@ -1713,6 +1713,26 @@ route("GET", "/push/public-key", ({ res }) => {
   sendJson(res, 200, { publicKey: push.publicKey });
 });
 
+// Subscription rotation from the service worker (no session available
+// there). The old endpoint is the credential; an unknown one is a plain 404.
+route("POST", "/push/rotate", async ({ req, res }) => {
+  takeRateLimit(`push-rotate:${clientIp(req)}`, 30, 60 * 60 * 1000);
+  const body = asRecord(await readJsonBody(req));
+  const oldEndpoint = typeof body.oldEndpoint === "string" ? body.oldEndpoint.trim() : "";
+
+  if (!oldEndpoint || oldEndpoint.length > 2048) {
+    throw new HttpError(400, "VALIDATION_ERROR", "oldEndpoint is required.");
+  }
+
+  const subscription = validatePushSubscription(body.subscription);
+
+  if (!push.rotate(oldEndpoint, subscription)) {
+    throw new HttpError(404, "SUBSCRIPTION_NOT_FOUND", "No subscription with that endpoint.");
+  }
+
+  sendJson(res, 200, { ok: true });
+});
+
 // ---------------------------------------------------------------------------
 // Voice calls (LiveKit): the server's only job is minting a room-scoped token
 // for conversations the caller is allowed into — media never touches this

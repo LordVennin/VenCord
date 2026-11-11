@@ -79,6 +79,17 @@ export class PushService {
       .run(deviceId, userId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth, now.toISOString());
   }
 
+  // The browser replaced a subscription while the app was closed. The
+  // service worker has no session, so it proves ownership with the one
+  // secret it does hold: the old endpoint URL (unguessable, issued by the
+  // push service to this browser alone). Returns whether a row matched.
+  rotate(oldEndpoint: string, subscription: PushSubscriptionInput, now = new Date()): boolean {
+    const result = this.db
+      .prepare("UPDATE push_subscriptions SET endpoint = ?, p256dh = ?, auth = ?, created_at = ? WHERE endpoint = ?")
+      .run(subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth, now.toISOString(), oldEndpoint);
+    return Number(result.changes) > 0;
+  }
+
   delete(deviceId: string): void {
     this.db.prepare("DELETE FROM push_subscriptions WHERE device_id = ?").run(deviceId);
   }
@@ -101,7 +112,12 @@ export class PushService {
     try {
       await webpush.sendNotification(
         { endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } },
-        JSON.stringify({ sender: senderUsername, ...(group ? { group: group.name, gid: group.id } : {}) })
+        JSON.stringify({ sender: senderUsername, ...(group ? { group: group.name, gid: group.id } : {}) }),
+        // A chat message is time-sensitive: "high" asks the push service to
+        // wake a dozing phone now instead of batching it for the next wake.
+        // Undelivered pushes are dropped after a day — the mailbox still
+        // holds the message, so a stale buzz would only be noise.
+        { urgency: "high", TTL: 24 * 60 * 60 }
       );
     } catch (error) {
       const statusCode = (error as { statusCode?: number }).statusCode;

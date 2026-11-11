@@ -48,9 +48,12 @@ self.addEventListener("push", (event) => {
         client.postMessage({ type: "sync-now" });
       }
 
-      const visible = windows.some((client) => client.visibilityState === "visible");
+      // Only a window that is visible AND focused is really in front of the
+      // user. A backgrounded phone app that the OS froze keeps reporting
+      // "visible", and trusting that swallowed the notification entirely.
+      const inFront = windows.some((client) => client.visibilityState === "visible" && client.focused);
 
-      if (visible) {
+      if (inFront) {
         // The page is on screen and will render the message itself; a
         // notification here would duplicate it.
         return;
@@ -89,6 +92,41 @@ self.addEventListener("notificationclick", (event) => {
 
       // No tab open: launch one deep-linked at the conversation.
       await self.clients.openWindow(username ? `/?chat=${encodeURIComponent(username)}` : "/");
+    })()
+  );
+});
+
+// The browser replaced the push subscription (Firefox does this from time to
+// time). Without telling the server, every later push goes to a dead
+// endpoint until the app is next opened. The worker has no login session,
+// so it hands the server the old endpoint as proof and the new one to use;
+// any open page also re-saves through its normal authenticated path.
+self.addEventListener("pushsubscriptionchange", (event) => {
+  event.waitUntil(
+    (async () => {
+      const old = event.oldSubscription;
+      let fresh = event.newSubscription;
+
+      if (!fresh && old && old.options && old.options.applicationServerKey) {
+        fresh = await self.registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: old.options.applicationServerKey,
+        });
+      }
+
+      if (old && fresh) {
+        await fetch("/api/push/rotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ oldEndpoint: old.endpoint, subscription: fresh.toJSON() }),
+        }).catch(() => {});
+      }
+
+      const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+
+      for (const client of windows) {
+        client.postMessage({ type: "push-resubscribed" });
+      }
     })()
   );
 });
