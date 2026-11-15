@@ -1668,16 +1668,43 @@ function handleAppBack(): void {
   // OS home gesture is the way to leave the app.
 }
 
-// The sentinel must be pushed only AFTER the user has touched the page.
-// Browsers skip, on Back, any history entry the user never interacted with
-// — and pushing at load meant the root entry was exactly that: every tap
-// landed on the sentinel, so Back skipped the untouched root and fell
-// through to the blank launcher page underneath (a dead black screen in a
-// Firefox home-screen app). Arming on the first interaction gives the root
-// entry its interaction, so Back stops there and popstate reaches us.
+// The sentinel must be pushed only AFTER the user has interacted with the
+// page. Browsers skip, on Back, any history entry the user never
+// interacted with; pushing at load made the root entry exactly that, so
+// Back fell through to the blank launcher page underneath (a dead black
+// screen in a Firefox home-screen app).
+//
+// "Interacted" means a COMPLETED gesture: a touch counts when the finger
+// lifts (touchend / pointerup / click), not when it lands. Arming on
+// touchstart pushed the sentinel a moment before the root entry earned its
+// interaction, which left the trap skipped exactly as before. So: arm only
+// from gesture-completing events, and one task later, so the browser has
+// recorded the interaction against the root entry first. After a Back the
+// trap is re-armed the same way, by the next completed gesture.
 let backTrapArmed = false;
 
-function armBackTrap(): void {
+// Small persistent trail of history events, so a phone that still dead-ends
+// can show what actually happened (Settings → Copy navigation log).
+const NAV_LOG_KEY = "venpoint.navlog";
+
+function navLog(event: string, extra: Record<string, unknown> = {}): void {
+  try {
+    const log = JSON.parse(localStorage.getItem(NAV_LOG_KEY) ?? "[]") as unknown[];
+    log.push({
+      t: new Date().toISOString().slice(11, 23),
+      event,
+      len: history.length,
+      state: (history.state as { venpoint?: string } | null)?.venpoint ?? null,
+      active: (navigator as { userActivation?: { hasBeenActive: boolean } }).userActivation?.hasBeenActive ?? null,
+      ...extra,
+    });
+    localStorage.setItem(NAV_LOG_KEY, JSON.stringify(log.slice(-60)));
+  } catch {
+    // diagnostics only
+  }
+}
+
+function armBackTrap(via: string): void {
   if (backTrapArmed) {
     return;
   }
@@ -1685,6 +1712,7 @@ function armBackTrap(): void {
   try {
     history.pushState({ venpoint: "app" }, "");
     backTrapArmed = true;
+    navLog("armed", { via });
   } catch {
     // Some embedders restrict history manipulation; the app works without it.
   }
@@ -1692,19 +1720,23 @@ function armBackTrap(): void {
 
 try {
   history.replaceState({ venpoint: "root" }, "");
+  navLog("load", {
+    nav: (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type ?? null,
+    standalone: window.matchMedia("(display-mode: standalone)").matches,
+    ua: navigator.userAgent.slice(0, 90),
+  });
 
-  for (const type of ["pointerdown", "keydown", "touchstart"]) {
-    window.addEventListener(type, armBackTrap, { capture: true, passive: true });
+  for (const type of ["pointerup", "touchend", "click", "keyup"]) {
+    window.addEventListener(type, () => window.setTimeout(() => armBackTrap(type), 0), { capture: true, passive: true });
   }
 
   window.addEventListener("popstate", () => {
     backTrapArmed = false;
+    navLog("popstate");
     handleAppBack();
-    // Re-arm at once so a second Back press in a row is caught too (the
-    // root entry we are on now has been interacted with). Should a browser
-    // refuse, the next tap re-arms through the listeners above.
-    armBackTrap();
   });
+  window.addEventListener("pagehide", (event) => navLog("pagehide", { persisted: event.persisted }));
+  window.addEventListener("pageshow", (event) => navLog("pageshow", { persisted: event.persisted }));
 } catch {
   // Some embedders restrict history manipulation; the app works without it.
 }
@@ -4650,6 +4682,14 @@ async function renderMain(): Promise<void> {
       })();
     });
 
+    const navLogButton = el("button", { class: "ghost" }, "Copy navigation log");
+    navLogButton.addEventListener("click", () => {
+      const text = localStorage.getItem(NAV_LOG_KEY) ?? "[]";
+      void navigator.clipboard.writeText(text).then(
+        () => (navLogButton.textContent = "Copied navigation log"),
+        () => window.prompt("Copy this:", text)
+      );
+    });
     const deleteAllHistoryButton = el("button", { class: "ghost" }, "Delete all message history on this device");
     deleteAllHistoryButton.addEventListener("click", () => {
       if (!window.confirm("Delete ALL message history stored on this device? Other devices keep their copies. This cannot be undone.")) {
@@ -4758,7 +4798,7 @@ async function renderMain(): Promise<void> {
           storageLine,
           el("div", { class: "settings-section-title" }, "On this device"),
           localUsageLine,
-          el("div", { class: "profile-row" }, clearCacheButton, deleteAllHistoryButton),
+          el("div", { class: "profile-row" }, clearCacheButton, deleteAllHistoryButton, navLogButton),
           localStatus,
           el(
             "div",
