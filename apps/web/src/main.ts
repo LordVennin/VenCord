@@ -1178,9 +1178,92 @@ function extractYouTubeId(url: string): string | null {
   return match ? match[1] : null;
 }
 
-function linkifyText(text: string): DocumentFragment {
+// Players the user has opened (a decrypted video, a YouTube embed) must
+// outlive re-renders. The view is rebuilt wholesale on every message,
+// presence tick, focus change and poll; a player created inside the old
+// tree was thrown away with it — "closes as soon as you click out", and on
+// a phone "closes at random". Opened players are kept here by a stable key;
+// a rebuild leaves a slot where the player belongs and the same element is
+// moved back into it, still playing.
+const liveMedia = new Map<string, HTMLElement>();
+let mediaParking: HTMLElement | null = null;
+
+// moveBefore keeps an iframe loaded and a video playing across the move;
+// where it is missing the element is re-inserted (a video keeps its
+// position and is resumed; an iframe reloads).
+function moveKeepingState(parent: Node, node: Node, before: Node | null): void {
+  const mover = parent as Node & { moveBefore?: (node: Node, before: Node | null) => void };
+
+  if (typeof mover.moveBefore === "function" && node.isConnected && parent.isConnected) {
+    try {
+      mover.moveBefore(node, before);
+      return;
+    } catch {
+      // fall through to a plain insert
+    }
+  }
+
+  parent.insertBefore(node, before);
+}
+
+function liveMediaSlot(key: string): HTMLElement | null {
+  return liveMedia.has(key) ? el("span", { class: "live-media-slot", "data-live-key": key }) : null;
+}
+
+// Before the tree swap: park every open player in a connected holder, and
+// remember which videos were playing.
+function parkLiveMedia(): Set<HTMLElement> {
+  const playing = new Set<HTMLElement>();
+
+  if (liveMedia.size === 0) {
+    return playing;
+  }
+
+  if (!mediaParking) {
+    mediaParking = el("div", { class: "media-parking", "aria-hidden": "true" });
+    document.body.append(mediaParking);
+  }
+
+  for (const node of liveMedia.values()) {
+    if (node instanceof HTMLVideoElement && !node.paused && !node.ended) {
+      playing.add(node);
+    }
+
+    if (node.parentNode !== mediaParking) {
+      moveKeepingState(mediaParking, node, null);
+    }
+  }
+
+  return playing;
+}
+
+// After the swap: each player goes back into its slot; one whose message is
+// no longer on screen (another chat was opened) is closed for real.
+function restoreLiveMedia(playing: Set<HTMLElement>): void {
+  for (const [key, node] of [...liveMedia]) {
+    const slot = [...document.querySelectorAll<HTMLElement>(".live-media-slot")].find((candidate) => candidate.dataset.liveKey === key);
+
+    if (!slot?.parentNode) {
+      liveMedia.delete(key);
+      node.remove();
+      continue;
+    }
+
+    moveKeepingState(slot.parentNode, node, slot);
+    slot.remove();
+
+    if (node instanceof HTMLVideoElement && playing.has(node) && node.paused) {
+      void node.play().catch(() => {});
+    }
+  }
+}
+
+// mediaKey: a stable id for the message, so embeds opened in it survive
+// re-renders. Without one (previews, pending bubbles) embeds are ephemeral.
+function linkifyText(text: string, mediaKey?: string): DocumentFragment {
   const fragment = document.createDocumentFragment();
   let last = 0;
+  let embedIndex = 0;
 
   for (const match of text.matchAll(URL_PATTERN)) {
     const start = match.index ?? 0;
@@ -1203,17 +1286,30 @@ function linkifyText(text: string): DocumentFragment {
     const videoId = extractYouTubeId(url);
 
     if (videoId) {
-      const embedButton = el("button", { class: "ghost yt-embed-btn" }, "\u25b6 Load embed");
-      embedButton.addEventListener("click", () => {
-        const frame = el("iframe", {
-          class: "yt-embed",
-          src: `https://www.youtube-nocookie.com/embed/${videoId}`,
-          allow: "fullscreen; picture-in-picture; encrypted-media",
-          allowfullscreen: "",
+      const key = mediaKey ? `${mediaKey}:yt:${embedIndex}:${videoId}` : null;
+      embedIndex += 1;
+      const slot = key ? liveMediaSlot(key) : null;
+
+      if (slot) {
+        fragment.append(slot);
+      } else {
+        const embedButton = el("button", { class: "ghost yt-embed-btn" }, "\u25b6 Load embed");
+        embedButton.addEventListener("click", () => {
+          const frame = el("iframe", {
+            class: "yt-embed",
+            src: `https://www.youtube-nocookie.com/embed/${videoId}`,
+            allow: "fullscreen; picture-in-picture; encrypted-media",
+            allowfullscreen: "",
+          });
+
+          if (key) {
+            liveMedia.set(key, frame);
+          }
+
+          embedButton.replaceWith(frame);
         });
-        embedButton.replaceWith(frame);
-      });
-      fragment.append(embedButton);
+        fragment.append(embedButton);
+      }
     }
 
     last = start + match[0].length;
@@ -5328,7 +5424,7 @@ async function renderMain(): Promise<void> {
 
       if (!entry.attachment) {
         const textWrap = el("span", { class: "msg-text" });
-        textWrap.append(linkifyText(entry.text));
+        textWrap.append(linkifyText(entry.text, entry.id ?? `at:${entry.at}`));
         bubble.append(textWrap);
         const chips = reactionChips();
 
@@ -5480,6 +5576,7 @@ async function renderMain(): Promise<void> {
         // Click-to-load, like YouTube embeds: scrolling past history must
         // not decrypt-and-download megabytes per video. The placeholder
         // reserves a stable box; the player swaps in at the same spot.
+        const videoKey = `video:${pointer.blobId}`;
         const placeholder = el(
           "button",
           { class: "attachment-video-placeholder", type: "button" },
@@ -5499,7 +5596,9 @@ async function renderMain(): Promise<void> {
                 src: url,
               }) as HTMLVideoElement;
 
+              liveMedia.set(videoKey, video);
               video.addEventListener("error", () => {
+                liveMedia.delete(videoKey);
                 video.remove();
                 status.textContent = `This video format (${pointer.mimeType}) can't play in the app — use Download instead.`;
               });
@@ -5522,7 +5621,7 @@ async function renderMain(): Promise<void> {
             });
         });
 
-        bubble.append(placeholder);
+        bubble.append(liveMediaSlot(videoKey) ?? placeholder);
       }
 
       if (asSticker) {
@@ -6358,9 +6457,13 @@ async function renderMain(): Promise<void> {
     });
 
     const content = el("div", { class: "shell-content" }, ...(railStrip ? [railStrip] : []), sidebar, railTab, chat);
+    const playing = parkLiveMedia();
     app.replaceChildren(content, ...(callPill ? [callPill] : []), ...(showSettings ? [settingsOverlay] : []));
+    restoreLiveMedia(playing);
   } else {
+    const playing = parkLiveMedia();
     app.replaceChildren(sidebar, chat, ...(callPill ? [callPill] : []), ...(showSettings ? [settingsOverlay] : []));
+    restoreLiveMedia(playing);
   }
   // Which pane the phone shows. Wide screens ignore these classes entirely.
   const showingChat = Boolean(activePeer) && mobileShowChat;

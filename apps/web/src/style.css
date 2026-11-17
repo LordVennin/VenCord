@@ -3195,3 +3195,13 @@ button.ghost.active {
 .call-ptt-status {
   flex-basis: 100%;
 }
+
+/* Holds opened players for the instant a re-render swaps the tree. */
+.media-parking {
+  position: fixed;
+  left: -10000px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
