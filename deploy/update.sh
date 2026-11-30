@@ -3,6 +3,12 @@
 set -euo pipefail
 cd /opt/venpoint/app
 git pull --ff-only
+# Bash keeps running the copy it started with, so a pull that changed this
+# script would run the OLD steps (with the NEW repo files). Restart once on
+# the freshly pulled version.
+if [ -z "${VENPOINT_UPDATE_REEXEC:-}" ]; then
+  VENPOINT_UPDATE_REEXEC=1 exec bash deploy/update.sh "$@"
+fi
 npm ci --no-audit --no-fund
 npm run build --workspace web
 
