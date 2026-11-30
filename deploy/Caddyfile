@@ -33,6 +33,15 @@ __DOMAIN__ {
 	# every load revalidate against the ETag (a cheap 304 when unchanged),
 	# so game fixes reach clients on the next window open instead of
 	# whenever Chromium's heuristic cache feels like expiring.
+	# The MTG game's room relay (deploy/mtg-relay.service): players connect
+	# over this WebSocket instead of peer-to-peer WebRTC, which can't cross
+	# many home/mobile NATs now that PeerJS's public TURN servers are gone.
+	# More specific than /games/mtg/*, so Caddy routes it first.
+	handle_path /games/mtg/ws {
+		rewrite * /ws
+		reverse_proxy 127.0.0.1:3011
+	}
+
 	handle_path /games/mtg/* {
 		root * /opt/venpoint/games/mtg
 		header Cache-Control "no-cache"
@@ -41,7 +50,10 @@ __DOMAIN__ {
 		# resources broadly; what it still forbids is remote script (only
 		# its own files and inline blocks run), plugins, and framing.
 		header >Content-Security-Policy "default-src 'self' https: wss: data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
-		file_server
+		# The checkout also holds the relay's server code and npm deps.
+		file_server {
+			hide node_modules data
+		}
 	}
 
 	handle {

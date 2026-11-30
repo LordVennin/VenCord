@@ -101,6 +101,20 @@ systemctl daemon-reload
 systemctl enable --now venpoint
 systemctl restart venpoint
 
+say "MTG Draft Companion (static game + room relay)"
+MTG_DIR=/opt/venpoint/games/mtg
+if [ -d "$MTG_DIR/.git" ]; then
+  git -C "$MTG_DIR" pull --ff-only
+else
+  mkdir -p /opt/venpoint/games
+  git clone https://github.com/LordVennin/mtg-plugin-venpoint "$MTG_DIR"
+fi
+(cd "$MTG_DIR" && npm ci --omit=dev --no-audit --no-fund)
+install -m 644 deploy/mtg-relay.service /etc/systemd/system/mtg-relay.service
+systemctl daemon-reload
+systemctl enable --now mtg-relay
+systemctl restart mtg-relay
+
 say "Caddy (HTTPS for $DOMAIN)"
 sed "s|__DOMAIN__|$DOMAIN|g" deploy/Caddyfile > /etc/caddy/Caddyfile
 systemctl enable --now caddy

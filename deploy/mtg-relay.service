@@ -1,0 +1,28 @@
+[Unit]
+Description=Venpoint MTG Draft Companion relay (WebSocket rooms)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=venpoint
+Group=venpoint
+WorkingDirectory=/opt/venpoint/games/mtg
+# Rooms only: Caddy routes just /games/mtg/ws here (the game's static files
+# are served by Caddy itself), and Venpoint stores decks per account, so the
+# relay's Scryfall mirror and deck store stay off.
+ExecStart=/usr/bin/node relay-server.mjs --host 127.0.0.1 --port 3011 --no-mirror
+Restart=always
+RestartSec=2
+
+# Sandboxing: read-only view of the game checkout, nothing writable.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
