@@ -3,6 +3,12 @@
 set -euo pipefail
 cd /opt/venpoint/app
 git pull --ff-only
+# Bash keeps running the copy it started with, so a pull that changed this
+# script would run the OLD steps (with the NEW repo files). Restart once on
+# the freshly pulled version.
+if [ -z "${VENPOINT_UPDATE_REEXEC:-}" ]; then
+  VENPOINT_UPDATE_REEXEC=1 exec bash deploy/update.sh "$@"
+fi
 npm ci --no-audit --no-fund
 npm run build --workspace web
 
@@ -14,6 +20,14 @@ else
   mkdir -p /opt/venpoint/games
   git clone https://github.com/LordVennin/mtg-plugin-venpoint "$MTG_DIR"
 fi
+# The game's room relay (WebSocket, behind Caddy at /games/mtg/ws).
+(cd "$MTG_DIR" && npm ci --omit=dev --no-audit --no-fund)
+if ! cmp -s deploy/mtg-relay.service /etc/systemd/system/mtg-relay.service; then
+  install -m 644 deploy/mtg-relay.service /etc/systemd/system/mtg-relay.service
+  systemctl daemon-reload
+  systemctl enable mtg-relay
+fi
+systemctl restart mtg-relay
 
 # Keep the edge config in sync with the repo template, so Caddy changes
 # ship with normal deploys. The domain comes from the env file's
@@ -52,3 +66,4 @@ fi
 systemctl restart venpoint
 sleep 1
 curl -fsS http://127.0.0.1:3001/health && echo " — healthy"
+systemctl is-active --quiet mtg-relay && echo "mtg relay — running" || echo "WARNING: mtg-relay is not running (journalctl -u mtg-relay)" >&2
