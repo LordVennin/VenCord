@@ -27,6 +27,10 @@ export type AttachmentPointer = {
   // Sent from the emote library: render as a compact sticker, without the
   // filename/download chrome of a regular file.
   sticker?: boolean;
+  // Several images sent together: each is still its own message (older
+  // clients show them one by one), but clients that know this field box
+  // the run into one album bubble with a gallery viewer.
+  album?: { id: string; index: number; count: number };
 };
 
 export async function readImageDimensions(file: Blob): Promise<{ width: number; height: number } | null> {

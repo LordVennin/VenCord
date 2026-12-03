@@ -796,7 +796,7 @@ function openMessageMenu(
   textNode: HTMLElement | null,
   x: number,
   y: number,
-  context?: { entry: HistoryEntry; peer: ApiUser; author: string }
+  context?: { entry: HistoryEntry; peer: ApiUser; author: string; album?: HistoryEntry[] }
 ): void {
   closeImageMenu();
   const status = el("div", { class: "meta" });
@@ -912,7 +912,10 @@ function openMessageMenu(
       parts.push(
         item("🗑 Delete for everyone", async () => {
           if (window.confirm("Delete this message for everyone? Devices that are offline right now apply it when they reconnect.")) {
-            await sendRetract(peer, entry);
+            // An album is several messages: delete every image in it.
+            for (const member of context.album ?? [entry]) {
+              await sendRetract(peer, member);
+            }
           }
         })
       );
@@ -1150,22 +1153,156 @@ function buildChatSearchBar(): HTMLElement {
 }
 
 function openLightbox(src: string, alt: string): void {
-  const overlay = el("div", { class: "lightbox" });
-  overlay.append(el("img", { src, alt }));
+  openGallery([{ src, alt }], 0);
+}
 
+// Full-size viewer. With several images (an album) it cycles: ‹ › buttons,
+// arrow keys, or a swipe on touch screens. Escape, or a click on the
+// backdrop, closes. Lives on document.body, so chat re-renders leave it be.
+type GalleryItem = { alt: string; src?: string; pointer?: AttachmentPointer };
+
+function openGallery(items: GalleryItem[], start: number): void {
+  if (items.length === 0) {
+    return;
+  }
+
+  let index = Math.min(Math.max(start, 0), items.length - 1);
+  const image = el("img", { class: "lightbox-image", alt: "" }) as HTMLImageElement;
+  const counter = el("div", { class: "lightbox-counter" });
+  const prev = el("button", { class: "lightbox-nav prev", title: "Previous (←)", "aria-label": "Previous image" }, "‹");
+  const next = el("button", { class: "lightbox-nav next", title: "Next (→)", "aria-label": "Next image" }, "›");
+  const overlay = el("div", { class: "lightbox" }, image);
+
+  if (items.length > 1) {
+    overlay.append(prev, next, counter);
+  }
+
+  const show = () => {
+    const item = items[index];
+    image.alt = item.alt;
+    counter.textContent = `${index + 1} / ${items.length}`;
+    const cached = item.src ?? (item.pointer ? previewUrlCache.get(item.pointer.blobId) : undefined);
+
+    if (cached) {
+      image.src = cached;
+    } else if (item.pointer) {
+      image.removeAttribute("src");
+      const wanted = index;
+      void getPreviewUrl(item.pointer)
+        .then((url) => {
+          if (index === wanted) {
+            image.src = url;
+          }
+        })
+        .catch(() => {
+          if (index === wanted) {
+            image.alt = "Image unavailable (expired on the server)";
+          }
+        });
+    }
+  };
+  const step = (delta: number) => {
+    index = (index + delta + items.length) % items.length;
+    show();
+  };
   const close = () => {
     overlay.remove();
-    document.removeEventListener("keydown", onKey);
+    document.removeEventListener("keydown", onKey, true);
   };
   const onKey = (event: KeyboardEvent) => {
     if (event.key === "Escape") {
+      event.preventDefault();
       close();
+    } else if (items.length > 1 && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
+      // Captured before the composer sees it, so arrows cycle the album
+      // instead of moving the text cursor behind the overlay.
+      event.preventDefault();
+      event.stopPropagation();
+      step(event.key === "ArrowRight" ? 1 : -1);
     }
   };
 
+  prev.addEventListener("click", (event) => {
+    event.stopPropagation();
+    step(-1);
+  });
+  next.addEventListener("click", (event) => {
+    event.stopPropagation();
+    step(1);
+  });
+  image.addEventListener("click", (event) => event.stopPropagation());
   overlay.addEventListener("click", close);
-  document.addEventListener("keydown", onKey);
+
+  let touchX: number | null = null;
+  overlay.addEventListener("touchstart", (event) => {
+    touchX = event.touches[0]?.clientX ?? null;
+  }, { passive: true });
+  overlay.addEventListener("touchend", (event) => {
+    const endX = event.changedTouches[0]?.clientX;
+
+    if (touchX !== null && endX !== undefined && items.length > 1 && Math.abs(endX - touchX) > 50) {
+      step(endX < touchX ? 1 : -1);
+    }
+
+    touchX = null;
+  });
+
+  document.addEventListener("keydown", onKey, true);
   document.body.append(overlay);
+  show();
+}
+
+// The tiles of an album bubble: a Discord-style grid where each image is
+// big enough to tap on its own; any tile opens the gallery at that image.
+function renderAlbumGrid(pointers: AttachmentPointer[]): HTMLElement {
+  const count = pointers.length;
+  const grid = el("div", { class: `album-grid album-${Math.min(count, 5)}${count > 4 ? " album-many" : ""}` });
+
+  pointers.forEach((pointer, position) => {
+    const tile = el("img", {
+      class: "album-tile",
+      alt: pointer.name,
+      title: "Click to view (← → to browse)",
+    }) as HTMLImageElement;
+
+    if (pointer.spoiler) {
+      tile.classList.add("spoiler-hidden");
+    }
+
+    const cached = previewUrlCache.get(pointer.blobId);
+
+    if (cached) {
+      tile.src = cached;
+    } else {
+      void getPreviewUrl(pointer)
+        .then((url) => {
+          tile.src = url;
+        })
+        .catch(() => {
+          tile.alt = "Expired";
+          tile.classList.add("album-tile-missing");
+        });
+    }
+
+    tile.addEventListener("click", () => {
+      if (tile.classList.contains("spoiler-hidden")) {
+        tile.classList.remove("spoiler-hidden");
+        return;
+      }
+
+      openGallery(pointers.map((item) => ({ alt: item.name, pointer: item })), position);
+    });
+    tile.addEventListener("contextmenu", (event) => {
+      if (!tile.classList.contains("spoiler-hidden")) {
+        event.preventDefault();
+        event.stopPropagation();
+        openImageMenu(pointer, tile, event.clientX, event.clientY);
+      }
+    });
+    grid.append(tile);
+  });
+
+  return grid;
 }
 
 const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/g;
@@ -1187,6 +1324,7 @@ function extractYouTubeId(url: string): string | null {
 // moved back into it, still playing.
 const liveMedia = new Map<string, HTMLElement>();
 let mediaParking: HTMLElement | null = null;
+let composerListeners: AbortController | null = null;
 
 // moveBefore keeps an iframe loaded and a video playing across the move;
 // where it is missing the element is re-inserted (a video keeps its
@@ -1225,13 +1363,18 @@ function parkLiveMedia(): Set<HTMLElement> {
   }
 
   for (const node of liveMedia.values()) {
+    // Only elements still in the live page need rescuing. One that is not
+    // connected was just placed directly into the new (not yet attached)
+    // tree by this render — e.g. a chat's first composer — and must stay.
+    if (!node.isConnected || node.parentNode === mediaParking) {
+      continue;
+    }
+
     if (node instanceof HTMLVideoElement && !node.paused && !node.ended) {
       playing.add(node);
     }
 
-    if (node.parentNode !== mediaParking) {
-      moveKeepingState(mediaParking, node, null);
-    }
+    moveKeepingState(mediaParking, node, null);
   }
 
   return playing;
@@ -1244,6 +1387,11 @@ function restoreLiveMedia(playing: Set<HTMLElement>): void {
     const slot = [...document.querySelectorAll<HTMLElement>(".live-media-slot")].find((candidate) => candidate.dataset.liveKey === key);
 
     if (!slot?.parentNode) {
+      // Placed directly in the new view (and now live): keep it.
+      if (node.isConnected && node.parentNode !== mediaParking) {
+        continue;
+      }
+
       liveMedia.delete(key);
       node.remove();
       continue;
@@ -3073,7 +3221,14 @@ type PendingStage = "queued" | "preparing" | "encrypting" | "uploading" | "sendi
 type OutboundBase = { oid: string; stage: PendingStage; progress?: number };
 type OutboundInput =
   | { peer: ApiUser; kind: "text"; text: string; replyTo?: QuoteRef }
-  | { peer: ApiUser; kind: "file"; file: File; spoiler: boolean; sticker?: boolean };
+  | {
+      peer: ApiUser;
+      kind: "file";
+      file: File;
+      spoiler: boolean;
+      sticker?: boolean;
+      album?: { id: string; index: number; count: number };
+    };
 type OutboundItem = OutboundBase & OutboundInput;
 
 const outboundQueue: OutboundItem[] = [];
@@ -3172,7 +3327,7 @@ async function drainOutbound(): Promise<void> {
           uploadStatus = { name, stage: "encrypting", loaded: 0, total: item.file.size, position: 1, count: fileItems.length };
           setPendingStage(item, "encrypting");
           await renderMain();
-          await sendFileTo(item.peer, item.file, item.spoiler, item.sticker ?? false, (stage, loaded, total) => {
+          await sendFileTo(item.peer, item.file, item.spoiler, item.sticker ?? false, item.album, (stage, loaded, total) => {
             if (uploadStatus && uploadStatus.name === name) {
               uploadStatus = { ...uploadStatus, stage, loaded, total };
               patchUploadBar();
@@ -3627,6 +3782,7 @@ async function sendFileTo(
   file: File,
   spoiler = false,
   sticker = false,
+  album?: { id: string; index: number; count: number },
   onStage?: (stage: UploadStage, loaded: number, total: number) => void
 ): Promise<void> {
   if (file.size > MAX_ATTACHMENT_BYTES) {
@@ -3661,6 +3817,7 @@ async function sendFileTo(
     ...(dimensions ?? {}),
     ...(spoiler ? { spoiler: true } : {}),
     ...(sticker ? { sticker: true } : {}),
+    ...(album ? { album } : {}),
   };
 
   // Cache our own plaintext locally so the preview works without a refetch.
@@ -5288,7 +5445,7 @@ async function renderMain(): Promise<void> {
     const activeGroup = isGroupKey(activePeer.username) ? groupForKey(activePeer.username) : null;
     const history = await loadHistory(activePeer.username);
 
-    const renderEntry = (entry: HistoryEntry): HTMLElement => {
+    const renderEntry = (entry: HistoryEntry, album?: HistoryEntry[]): HTMLElement => {
       // Author and time as separate spans: classic renders them inline as
       // before; the rail shell styles the author as a name-tag flag.
       const authorUsername = entry.direction === "out" ? api.currentUser?.username ?? "" : entry.sender ?? activePeer!.username;
@@ -5339,7 +5496,12 @@ async function renderMain(): Promise<void> {
         return bubble;
       }
 
-      const menuContext = { entry, peer: activePeer!, author: entry.direction === "out" ? "you" : authorUsername };
+      const menuContext = {
+        entry,
+        peer: activePeer!,
+        author: entry.direction === "out" ? "you" : authorUsername,
+        ...(album && album.length > 1 ? { album } : {}),
+      };
 
       // Replies carry their quoted context inline, so the quote renders even
       // when the original message never reached this device.
@@ -5450,8 +5612,16 @@ async function renderMain(): Promise<void> {
       // Emote-library sends render as compact stickers: image only, no
       // filename/size/download chrome (right-click still offers Save).
       const asSticker = Boolean(pointer.sticker) && pointer.mimeType.startsWith("image/");
-      const info = el("div", { class: "attachment-info" }, `📎 ${pointer.name}`, el("small", {}, ` ${formatFileSize(pointer.size)}`));
-      const downloadButton = el("button", { class: "ghost attachment-download" }, "Download");
+      const albumPointers = album && album.length > 1 ? album.map((member) => member.attachment!) : null;
+      const info = albumPointers
+        ? el(
+            "div",
+            { class: "attachment-info" },
+            `🖼 ${albumPointers.length} images`,
+            el("small", {}, ` ${formatFileSize(albumPointers.reduce((sum, item) => sum + item.size, 0))}`)
+          )
+        : el("div", { class: "attachment-info" }, `📎 ${pointer.name}`, el("small", {}, ` ${formatFileSize(pointer.size)}`));
+      const downloadButton = el("button", { class: "ghost attachment-download" }, albumPointers ? "Download all" : "Download");
       const status = el("div", { class: "meta attachment-status" });
 
       if (asSticker) {
@@ -5463,13 +5633,15 @@ async function renderMain(): Promise<void> {
           status.textContent = "";
 
           try {
-            const bytes = await getAttachmentBytes(pointer);
-            const url = URL.createObjectURL(new Blob([bytes], { type: pointer.mimeType }));
-            const anchor = el("a", { href: url, download: pointer.name });
-            document.body.append(anchor);
-            anchor.click();
-            anchor.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 60_000);
+            for (const item of albumPointers ?? [pointer]) {
+              const bytes = await getAttachmentBytes(item);
+              const url = URL.createObjectURL(new Blob([bytes], { type: item.mimeType }));
+              const anchor = el("a", { href: url, download: item.name });
+              document.body.append(anchor);
+              anchor.click();
+              anchor.remove();
+              setTimeout(() => URL.revokeObjectURL(url), 60_000);
+            }
           } catch (error) {
             status.textContent =
               error instanceof ApiError && error.code === "BLOB_NOT_FOUND"
@@ -5485,7 +5657,12 @@ async function renderMain(): Promise<void> {
         bubble.append(info);
       }
 
-      if (pointer.mimeType.startsWith("image/")) {
+      if (albumPointers) {
+        bubble.classList.add("album-msg");
+        bubble.append(renderAlbumGrid(albumPointers));
+      }
+
+      if (!albumPointers && pointer.mimeType.startsWith("image/")) {
         // Known dimensions reserve the exact layout box before the image
         // loads, so previews never reflow the list; older pointers without
         // dimensions get a fixed placeholder box for the same reason.
@@ -5639,7 +5816,9 @@ async function renderMain(): Promise<void> {
       // Right-click on the bubble (outside the image, which has its own
       // menu) offers reactions and reply for attachments too.
       bubble.addEventListener("contextmenu", (event) => {
-        if ((event.target as HTMLElement).classList?.contains("attachment-preview")) {
+        const target = event.target as HTMLElement;
+
+        if (target.classList?.contains("attachment-preview") || target.classList?.contains("album-tile")) {
           return;
         }
 
@@ -5654,7 +5833,30 @@ async function renderMain(): Promise<void> {
     const withDaySeparators: Node[] = [];
     let lastDayLabel = "";
 
-    for (const entry of history) {
+    // An album is a run of consecutive image messages from the same author
+    // sharing an album id; it renders as one bubble (deleted members fall
+    // out and keep their own tombstones).
+    const albumKey = (item: HistoryEntry): string | null =>
+      item.attachment?.album && item.attachment.mimeType.startsWith("image/") && !item.deleted && !item.attachment.sticker
+        ? `${item.direction}|${item.sender ?? ""}|${item.attachment.album.id}`
+        : null;
+
+    for (let position = 0; position < history.length; position += 1) {
+      const entry = history[position];
+      const key = albumKey(entry);
+      let album: HistoryEntry[] | undefined;
+
+      if (key) {
+        album = [entry];
+
+        while (position + 1 < history.length && albumKey(history[position + 1]) === key) {
+          position += 1;
+          album.push(history[position]);
+        }
+
+        album.sort((a, b) => (a.attachment!.album!.index ?? 0) - (b.attachment!.album!.index ?? 0));
+      }
+
       const label = dayLabel(entry.at);
 
       if (label !== lastDayLabel) {
@@ -5676,7 +5878,7 @@ async function renderMain(): Promise<void> {
           el(
             "div",
             { class: "msg-row mine-row" },
-            renderEntry(entry),
+            renderEntry(album ? album[0] : entry, album),
             profileClickable(ringed(avatarEl(me.username, me.displayName, 30), true), me.username, me.displayName)
           )
         );
@@ -5691,12 +5893,12 @@ async function renderMain(): Promise<void> {
                 "div",
                 { class: "msg-row" },
                 profileClickable(ringed(avatarEl(sender, sender, 30), onlineUsers.has(sender)), sender, senderDisplay),
-                renderEntry(entry)
+                renderEntry(album ? album[0] : entry, album)
               )
-            : renderEntry(entry)
+            : renderEntry(album ? album[0] : entry, album)
         );
       } else {
-        withDaySeparators.push(renderEntry(entry));
+        withDaySeparators.push(renderEntry(album ? album[0] : entry, album));
       }
     }
 
@@ -5729,16 +5931,29 @@ async function renderMain(): Promise<void> {
 
     // A textarea so Shift+Enter can start a new line; Enter still sends.
     // It grows with its content (capped in CSS) and snaps back on send.
-    const input = el("textarea", {
-      class: "composer-text",
-      rows: "1",
-      placeholder: activeGroup ? `Message ${activeGroup.name}` : `Message @${activePeer.username}`,
-    });
+    //
+    // The SAME element is kept for a conversation across re-renders. A
+    // rebuild used to snapshot the text at its start, await a database
+    // read, then write the snapshot into a fresh box — every keystroke in
+    // between was dropped or reverted, and uploads (one re-render per file
+    // and stage, plus extra database writes) made that window wide. The
+    // live element rides the media slot mechanism, so its text, cursor,
+    // focus and even an in-progress phone keyboard composition survive.
+    const composerKey = `composer:${activePeer.username}`;
+    const reusedComposer = liveMedia.get(composerKey) as HTMLTextAreaElement | undefined;
+    const input = reusedComposer ?? (el("textarea", { class: "composer-text", rows: "1" }) as HTMLTextAreaElement);
+    input.placeholder = activeGroup ? `Message ${activeGroup.name}` : `Message @${activePeer.username}`;
+    liveMedia.set(composerKey, input);
+    // Listeners belong to this render (their closures see this render's
+    // state); the previous render's are removed with the abort.
+    composerListeners?.abort();
+    composerListeners = new AbortController();
+    const listen = { signal: composerListeners.signal };
     const autosize = () => {
       input.style.height = "auto";
       input.style.height = `${input.scrollHeight}px`;
     };
-    input.addEventListener("input", autosize);
+    input.addEventListener("input", autosize, listen);
     const sendButton = el("button", {}, "Send");
     const fileInput = el("input", { type: "file", multiple: "", style: "display: none" });
     const attachButton = el("button", { class: "ghost", title: "Attach encrypted files (10 MB each) — sent when you press Send" }, "📎");
@@ -5764,9 +5979,15 @@ async function renderMain(): Promise<void> {
       composerNotice = "";
       const files = stagedAttachments.map((staged) => ({ file: staged.file, spoiler: staged.spoiler }));
       clearStagedAttachments();
+      // Two or more images sent together become an album.
+      const imageCount = files.filter((item) => item.file.type.startsWith("image/")).length;
+      const albumId = imageCount > 1 ? crypto.randomUUID() : null;
+      let albumIndex = 0;
 
       for (const item of files) {
-        enqueueSend({ peer, kind: "file", file: item.file, spoiler: item.spoiler });
+        const album =
+          albumId && item.file.type.startsWith("image/") ? { id: albumId, index: albumIndex++, count: imageCount } : undefined;
+        enqueueSend({ peer, kind: "file", file: item.file, spoiler: item.spoiler, ...(album ? { album } : {}) });
       }
 
       if (text) {
@@ -5787,7 +6008,7 @@ async function renderMain(): Promise<void> {
         event.preventDefault();
         void submit();
       }
-    });
+    }, listen);
 
     // Paste images (or any files) straight from the clipboard into the tray.
     input.addEventListener("paste", (event) => {
@@ -5814,7 +6035,7 @@ async function renderMain(): Promise<void> {
         composerNotice = stageFiles(files) ?? "";
         void renderMain();
       }
-    });
+    }, listen);
 
     attachButton.addEventListener("click", () => fileInput.click());
     fileInput.addEventListener("change", () => {
@@ -6349,7 +6570,7 @@ async function renderMain(): Promise<void> {
       ...(replyBar ? [replyBar] : []),
       ...(noticeBar ? [noticeBar] : []),
       ...(uploadBar ? [uploadBar] : []),
-      el("div", { class: "composer" }, attachButton, emoteButton, fileInput, input, sendButton)
+      el("div", { class: "composer" }, attachButton, emoteButton, fileInput, reusedComposer ? liveMediaSlot(composerKey)! : input, sendButton)
     );
 
     const peerChanged = lastRenderedPeerUsername !== activePeer.username;
@@ -6363,6 +6584,14 @@ async function renderMain(): Promise<void> {
 
       if (peerChanged) {
         input.focus();
+      } else if (reusedComposer) {
+        // Same element: text and cursor are intact. Only a browser without
+        // state-preserving moves drops focus; give it back.
+        autosize();
+
+        if (uiState.composer?.focused && document.activeElement !== input) {
+          input.focus();
+        }
       } else if (uiState.composer) {
         input.value = uiState.composer.value;
         autosize();
