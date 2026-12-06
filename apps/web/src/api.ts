@@ -215,6 +215,10 @@ export class ApiClient {
     return this.request("DELETE", `/devices/${encodeURIComponent(deviceId)}`);
   }
 
+  desktopLatest(): Promise<{ installers: Record<string, { version: string; url: string }> }> {
+    return this.request("GET", "/desktop/latest");
+  }
+
   pushPublicKey(): Promise<{ publicKey: string | null }> {
     return this.request("GET", "/push/public-key");
   }

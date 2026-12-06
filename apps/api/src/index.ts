@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readdirSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { extname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +29,7 @@ import {
 } from "./models/prekeys.ts";
 import { BlobQuotaError, BlobRepository, MAX_BLOB_BYTES, PER_USER_BLOB_QUOTA_BYTES } from "./models/blobs.ts";
 import { imageBytesMatch } from "./image-signature.ts";
+import { newestInstallers, parseInstallerName } from "./desktop-updates.ts";
 import { GAME_ID_PATTERN, GAME_KEY_PATTERN, GameDataQuotaError, GameDataRepository } from "./models/gamedata.ts";
 import {
   EMOTE_MIME_TYPES,
@@ -1715,6 +1716,66 @@ route("DELETE", "/dnd", ({ req, res }) => {
 
   mutes.setDnd(session.userId, null);
   sendJson(res, 200, mutes.getState(session.userId));
+});
+
+// Desktop app updates. Installers the owner drops into the downloads folder
+// (next to the database: /var/lib/venpoint/downloads in production) are
+// listed newest-per-platform and served from here. For installers hosted
+// elsewhere, DESKTOP_LATEST_VERSION + DESKTOP_DOWNLOAD_URL in the env file
+// take over and the app links there instead.
+const desktopDownloadsDir = resolvePath(process.env.DESKTOP_DOWNLOADS_DIR ?? join(dirname(resolveDatabasePath()), "downloads"));
+
+route("GET", "/desktop/latest", ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const envVersion = (process.env.DESKTOP_LATEST_VERSION ?? "").trim();
+  const envUrl = (process.env.DESKTOP_DOWNLOAD_URL ?? "").trim();
+
+  if (/^\d+\.\d+\.\d+$/.test(envVersion) && /^https:\/\//.test(envUrl)) {
+    sendJson(res, 200, { installers: { any: { version: envVersion, url: envUrl } } });
+    return;
+  }
+
+  let names: string[] = [];
+
+  try {
+    names = readdirSync(desktopDownloadsDir);
+  } catch {
+    // no downloads folder: nothing published
+  }
+
+  const installers: Record<string, { version: string; url: string }> = {};
+
+  for (const [platform, installer] of Object.entries(newestInstallers(names))) {
+    installers[platform] = { version: installer.version, url: `/api/desktop/download/${encodeURIComponent(installer.name)}` };
+  }
+
+  sendJson(res, 200, { installers });
+});
+
+// The download itself is opened in the system browser, which has no session,
+// so it is public. Only files whose names are recognised installer names
+// are ever served — the name cannot point outside the folder.
+route("GET", "/desktop/download/:name", ({ req, res, params }) => {
+  takeRateLimit(`desktop-download:${clientIp(req)}`, 30, 60 * 60 * 1000);
+  const installer = parseInstallerName(decodeURIComponent(params.name));
+  const filePath = installer ? join(desktopDownloadsDir, installer.name) : "";
+
+  if (!installer || !existsSync(filePath) || !statSync(filePath).isFile()) {
+    throw new HttpError(404, "NOT_FOUND", "No such installer.");
+  }
+
+  res.writeHead(200, {
+    "Content-Type": "application/octet-stream",
+    "Content-Length": statSync(filePath).size,
+    "Content-Disposition": `attachment; filename="${installer.name.replace(/"/g, "")}"`,
+    "Cache-Control": "no-store",
+  });
+  createReadStream(filePath).pipe(res);
 });
 
 // The client needs this to call pushManager.subscribe(). Null when the server

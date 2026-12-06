@@ -29,6 +29,28 @@ chat. Settings → Notifications switches back to system notifications and
 sets the sound volume. A game running in exclusive fullscreen still covers
 every other window, popups included; the sound is what gets through there.
 
+## Updating (Settings → Account → Check for updates)
+
+The repo is private, so the app asks the Venpoint server, not GitHub. To
+publish a build, copy the installers onto the server:
+
+```bash
+sudo mkdir -p /var/lib/venpoint/downloads
+scp Venpoint.Setup.0.1.12.exe Venpoint-0.1.12.AppImage you@server:/tmp/
+sudo mv /tmp/Venpoint* /var/lib/venpoint/downloads/
+```
+
+Keep the file names as built — the version is read from them. The button
+then offers the newest one for the user's system and downloads it from the
+server. No restart is needed. If you would rather host the files elsewhere
+(a Drive link, say), set both of these in `/etc/venpoint/venpoint.env` and
+restart the service; the button then links there:
+
+```
+DESKTOP_LATEST_VERSION=0.1.12
+DESKTOP_DOWNLOAD_URL=https://example.com/your-link
+```
+
 ## Push to talk
 
 Settings → Audio → **Push to talk**: pick a key (or a mouse side button)

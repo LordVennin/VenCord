@@ -4974,6 +4974,72 @@ async function renderMain(): Promise<void> {
       dndButtons.append(untilOff);
     }
 
+    // Desktop app only: ask the server whether a newer installer exists.
+    const desktopInfo = (window as { venpointDesktop?: { platform?: string; systemAudioStatus?: () => Promise<{ appVersion: string }> } })
+      .venpointDesktop;
+    const updateStatus = el("div", { class: "meta update-status" });
+    const updateActions = el("div", { class: "profile-row update-actions" });
+    const checkUpdatesButton = el("button", { class: "ghost check-updates" }, "Check for updates");
+    const newerThan = (a: string, b: string): boolean => {
+      const left = a.split(".").map((part) => Number.parseInt(part, 10) || 0);
+      const right = b.split(".").map((part) => Number.parseInt(part, 10) || 0);
+
+      for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+        if ((left[index] ?? 0) !== (right[index] ?? 0)) {
+          return (left[index] ?? 0) > (right[index] ?? 0);
+        }
+      }
+
+      return false;
+    };
+    checkUpdatesButton.addEventListener("click", () => {
+      checkUpdatesButton.setAttribute("disabled", "");
+      updateStatus.textContent = "Checking…";
+      updateActions.replaceChildren();
+      void (async () => {
+        try {
+          const current = (await desktopInfo?.systemAudioStatus?.())?.appVersion ?? "";
+          const { installers } = await api.desktopLatest();
+          // Windows gets the .exe; Linux is offered the AppImage and, where
+          // published, the .deb.
+          const wanted = desktopInfo?.platform === "win32" ? ["win32"] : ["linux", "linux-deb"];
+          const offers = [...wanted, "any"].flatMap((platform) => (installers[platform] ? [{ platform, ...installers[platform] }] : []));
+
+          if (offers.length === 0) {
+            updateStatus.textContent = `You have version ${current || "?"}. No installers are published on this server yet.`;
+            return;
+          }
+
+          const newer = offers.filter((offer) => !current || newerThan(offer.version, current));
+
+          if (newer.length === 0) {
+            updateStatus.textContent = `You're up to date (version ${current}).`;
+            return;
+          }
+
+          updateStatus.textContent = `Version ${newer[0].version} is available — you have ${current || "an older one"}. Download it, close Venpoint, then run the installer.`;
+
+          for (const offer of newer) {
+            const label = offer.platform === "linux-deb" ? "Download .deb" : offer.platform === "linux" ? "Download AppImage" : "Download";
+            const button = el("button", { class: "update-download" }, label);
+            button.addEventListener("click", () => {
+              // A download link clicked in place: the app shows its normal
+              // "save as" dialog, with no extra window.
+              const link = el("a", { href: new URL(offer.url, window.location.origin).href, download: "" });
+              document.body.append(link);
+              link.click();
+              link.remove();
+            });
+            updateActions.append(button);
+          }
+        } catch (error) {
+          updateStatus.textContent = `Could not check: ${error instanceof Error ? error.message : "unknown error"}`;
+        } finally {
+          checkUpdatesButton.removeAttribute("disabled");
+        }
+      })();
+    });
+
     // Notification style + sound.
     const styleRadio = (value: "app" | "system", label: string) => {
       const input = el("input", { type: "radio", name: "notify-style", value, class: `notify-style-${value}` }) as HTMLInputElement;
@@ -5540,6 +5606,9 @@ async function renderMain(): Promise<void> {
           newInput,
           saveButton,
           passwordStatus,
+          ...(desktopInfo
+            ? [el("div", { class: "settings-section-title" }, "Desktop app"), checkUpdatesButton, updateStatus, updateActions]
+            : []),
         ],
       },
     ];
