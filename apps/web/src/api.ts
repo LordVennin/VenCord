@@ -235,6 +235,10 @@ export class ApiClient {
     return this.request("GET", "/calls/config");
   }
 
+  sendTyping(conversation: string): Promise<{ ok: boolean }> {
+    return this.request("POST", "/typing", { conversation });
+  }
+
   getCallToken(conversation: string): Promise<{ token: string; wsUrl: string; room: string }> {
     return this.request("POST", "/calls/token", { conversation });
   }

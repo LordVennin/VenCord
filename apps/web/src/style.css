@@ -3411,3 +3411,16 @@ button.ghost.active {
 .jump-latest.hidden {
   display: none;
 }
+
+/* "sam is typing…" — reserves its line so the composer never jumps. */
+.typing-line {
+  min-height: 18px;
+  padding: 0 16px;
+  font-size: 12px;
+  font-style: italic;
+  color: var(--text-muted);
+}
+
+body[data-shell="rail"] .typing-line {
+  padding: 0 5%;
+}

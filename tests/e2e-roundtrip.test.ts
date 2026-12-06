@@ -1317,6 +1317,22 @@ test("mutes and do-not-disturb are stored per user with expiry", async () => {
   assert.equal(expired.dndUntil, null);
 });
 
+test("typing pings follow the messaging consent rules and store nothing", async () => {
+  const tyra = await createActor("tyra");
+  const udo = await createActor("udo");
+  const vik = await createActor("typing_stranger");
+  await befriend(tyra, udo);
+
+  assert.deepEqual(await tyra.api.request("POST", "/typing", { conversation: "udo" }), { ok: true });
+  // Not friends, unknown user, and a group you are not in: all refused.
+  await assert.rejects(() => vik.api.request("POST", "/typing", { conversation: "udo" }), /NOT_FRIENDS/);
+  await assert.rejects(() => tyra.api.request("POST", "/typing", { conversation: "nobody_here" }), /NOT_FRIENDS/);
+  await assert.rejects(() => tyra.api.request("POST", "/typing", { conversation: "group:nope" }), /NOT_A_MEMBER/);
+  // A ping is not a message: nothing waits in the recipient's mailbox.
+  const inbox = await udo.api.request("GET", `/devices/${udo.deviceId}/messages?afterSeq=0`);
+  assert.equal(inbox.messages.length, 0);
+});
+
 test("push subscriptions are stored, scoped to the device, and cleaned up", async () => {
   const percy = await createActor("percy");
 

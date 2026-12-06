@@ -1851,6 +1851,53 @@ route("GET", "/calls/config", ({ req, res }) => {
   sendJson(res, 200, { enabled: loadCallsConfig() !== null });
 });
 
+// Typing pings. Ephemeral by design: nothing is stored, nothing is pushed,
+// and only devices with a live stream hear it. The server learns that a
+// user is typing to someone it already knows they talk to — the same
+// metadata a sent message reveals — and never any text. Same consent rules
+// as messaging.
+route("POST", "/typing", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  takeRateLimit(`typing:${session.userId}`, 40, 60 * 1000);
+  const body = asRecord(await readJsonBody(req));
+  const conversation = typeof body.conversation === "string" ? body.conversation.trim() : "";
+  let recipientUserIds: string[];
+  let scope = "";
+
+  if (conversation.startsWith("group:")) {
+    const groupId = conversation.slice("group:".length);
+
+    if (!groups.getById(groupId) || !groups.isMember(groupId, session.userId)) {
+      throw new HttpError(403, "NOT_A_MEMBER", "You are not a member of that group.");
+    }
+
+    recipientUserIds = groups.memberUserIds(groupId).filter((id) => id !== session.userId);
+    scope = groupId;
+  } else {
+    const username = normalizeUsername(conversation);
+    const target = username ? users.getByUsername(username) : undefined;
+
+    if (!target || !friends.canContact(session.userId, target.id)) {
+      throw new HttpError(403, "NOT_FRIENDS", "You can only message people you are friends with.");
+    }
+
+    recipientUserIds = [target.id];
+  }
+
+  for (const userId of recipientUserIds) {
+    for (const device of devices.listActiveByUserId(userId)) {
+      eventBus.notify(device.id, `typing:${session.username}|${scope}`);
+    }
+  }
+
+  sendJson(res, 200, { ok: true });
+});
+
 route("POST", "/calls/token", async ({ req, res }) => {
   const session = requireActiveSession(req, res);
 

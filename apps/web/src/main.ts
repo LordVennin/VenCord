@@ -2431,6 +2431,71 @@ let pendingDivider: { key: string; count: number } | null = null;
 // "N new messages" jump button counts from.
 const seenAtBottom: Record<string, number> = {};
 
+// Typing indicators. Who is typing where, with an expiry: a ping is valid
+// for a few seconds and is renewed while the person keeps typing. The line
+// above the composer is patched in place — no re-render per ping.
+const TYPING_SEND_EVERY_MS = 3000;
+const TYPING_SHOWN_FOR_MS = 6000;
+const typingUntil = new Map<string, Map<string, number>>();
+let typingSweep: number | null = null;
+let lastTypingSentAt = 0;
+
+function typingText(key: string): string {
+  const now = Date.now();
+  const names = [...(typingUntil.get(key) ?? [])].filter(([, until]) => until > now).map(([name]) => name);
+
+  if (names.length === 0) {
+    return "";
+  }
+
+  if (names.length === 1) {
+    return `${names[0]} is typing…`;
+  }
+
+  return names.length === 2 ? `${names[0]} and ${names[1]} are typing…` : "Several people are typing…";
+}
+
+function patchTypingLine(): void {
+  const line = document.querySelector<HTMLElement>(".typing-line");
+
+  if (line && activePeer) {
+    line.textContent = typingText(activePeer.username);
+  }
+
+  const anyLive = [...typingUntil.values()].some((people) => [...people.values()].some((until) => until > Date.now()));
+
+  if (anyLive && typingSweep === null) {
+    typingSweep = window.setInterval(patchTypingLine, 1000);
+  } else if (!anyLive && typingSweep !== null) {
+    window.clearInterval(typingSweep);
+    typingSweep = null;
+  }
+}
+
+function noteTyping(key: string, username: string, typing: boolean): void {
+  const people = typingUntil.get(key) ?? new Map<string, number>();
+
+  if (typing) {
+    people.set(username, Date.now() + TYPING_SHOWN_FOR_MS);
+  } else {
+    people.delete(username);
+  }
+
+  typingUntil.set(key, people);
+  patchTypingLine();
+}
+
+// Called on composer input: at most one ping every few seconds, and only
+// while there is text.
+function pingTyping(key: string, hasText: boolean): void {
+  if (!hasText || Date.now() - lastTypingSentAt < TYPING_SEND_EVERY_MS) {
+    return;
+  }
+
+  lastTypingSentAt = Date.now();
+  void api.sendTyping(key).catch(() => {});
+}
+
 function historyRef(entry: HistoryEntry): string {
   return entry.id ?? `at:${entry.at}`;
 }
@@ -2687,8 +2752,20 @@ syncChannel?.addEventListener("message", () => {
   }
 });
 
+// Set when a sync is asked for while one is already running. The running
+// one may have fetched before the new mail landed, so dropping the request
+// (as this used to) left the newest message undelivered until some later
+// event or the slow safety poll. One follow-up sync covers any number of
+// requests that arrived meanwhile.
+let syncQueued = false;
+
 async function syncInbound(options: { waitMs?: number; signal?: AbortSignal } = {}): Promise<void> {
-  if (!signal || !myDevice || polling) {
+  if (!signal || !myDevice) {
+    return;
+  }
+
+  if (polling) {
+    syncQueued = true;
     return;
   }
 
@@ -2702,6 +2779,11 @@ async function syncInbound(options: { waitMs?: number; signal?: AbortSignal } = 
     }
   } finally {
     polling = false;
+  }
+
+  if (syncQueued) {
+    syncQueued = false;
+    await syncInbound();
   }
 }
 
@@ -2841,6 +2923,9 @@ async function syncInboundLocked(options: { waitMs?: number; signal?: AbortSigna
           if (groupTag && !groupForKey(conversationKey)) {
             sawUnknownGroup = true;
           }
+
+          // Their message landed: they are no longer "typing".
+          noteTyping(conversationKey, message.senderUsername, false);
 
           await appendHistory(conversationKey, {
             direction: "in",
@@ -3056,7 +3141,15 @@ function startEventStream(): void {
 
           const chunk = decoder.decode(value, { stream: true });
 
-          if (chunk.includes("data:")) {
+          // Typing pings: "typing:<user>|<groupId or empty>".
+          for (const ping of chunk.matchAll(/"typing:([a-z0-9_]+)\|([^"]*)"/g)) {
+            noteTyping(ping[2] ? `group:${ping[2]}` : ping[1], ping[1], true);
+          }
+
+          // A chunk carrying nothing but typing pings has no mail behind it.
+          const onlyTyping = chunk.includes('"typing:') && !/"event":"(?!typing:)/.test(chunk);
+
+          if (chunk.includes("data:") && !onlyTyping) {
             void syncInbound();
 
             // Friend-request pings ride the same stream; refresh and
@@ -6034,6 +6127,7 @@ async function renderMain(): Promise<void> {
       input.style.height = `${input.scrollHeight}px`;
     };
     input.addEventListener("input", autosize, listen);
+    input.addEventListener("input", () => pingTyping(composerKey.slice("composer:".length), input.value.trim().length > 0), listen);
     const sendButton = el("button", {}, "Send");
     const fileInput = el("input", { type: "file", multiple: "", style: "display: none" });
     const attachButton = el("button", { class: "ghost", title: "Attach encrypted files (10 MB each) — sent when you press Send" }, "📎");
@@ -6056,6 +6150,7 @@ async function renderMain(): Promise<void> {
 
       input.value = "";
       autosize();
+      lastTypingSentAt = 0;
       unreadDivider = null;
       composerNotice = "";
       const files = stagedAttachments.map((staged) => ({ file: staged.file, spoiler: staged.spoiler }));
@@ -6649,6 +6744,7 @@ async function renderMain(): Promise<void> {
       jumpButton,
       ...(trayChips.length > 0 ? [el("div", { class: "attachment-tray" }, ...trayChips)] : []),
       ...(emotePickerOpen ? [buildEmotePicker(activePeer)] : []),
+      el("div", { class: "typing-line", "aria-live": "polite" }, typingText(activePeer.username)),
       ...(replyBar ? [replyBar] : []),
       ...(noticeBar ? [noticeBar] : []),
       ...(uploadBar ? [uploadBar] : []),
