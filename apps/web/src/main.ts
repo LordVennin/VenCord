@@ -83,6 +83,14 @@ const NOTIFICATION_PREVIEWS_KEY = "venpoint.notifications.previews";
 function notificationPreviewsEnabled(): boolean {
   return localStorage.getItem(NOTIFICATION_PREVIEWS_KEY) === "on";
 }
+// Whether this device tells others when you are typing. On unless switched
+// off; you still see other people's indicators either way.
+const TYPING_OFF_KEY = "venpoint.typing.off";
+
+function typingIndicatorEnabled(): boolean {
+  return localStorage.getItem(TYPING_OFF_KEY) !== "1";
+}
+
 // Mirrors MAX_ACTIVE_DEVICES_PER_USER on the server; display only.
 const MAX_DEVICES = 5;
 
@@ -2488,7 +2496,7 @@ function noteTyping(key: string, username: string, typing: boolean): void {
 // Called on composer input: at most one ping every few seconds, and only
 // while there is text.
 function pingTyping(key: string, hasText: boolean): void {
-  if (!hasText || Date.now() - lastTypingSentAt < TYPING_SEND_EVERY_MS) {
+  if (!typingIndicatorEnabled() || !hasText || Date.now() - lastTypingSentAt < TYPING_SEND_EVERY_MS) {
     return;
   }
 
@@ -4756,6 +4764,16 @@ async function renderMain(): Promise<void> {
       dndButtons.append(untilOff);
     }
 
+    const typingToggle = el("input", { type: "checkbox", class: "typing-toggle" }) as HTMLInputElement;
+    typingToggle.checked = typingIndicatorEnabled();
+    typingToggle.addEventListener("change", () => {
+      if (typingToggle.checked) {
+        localStorage.removeItem(TYPING_OFF_KEY);
+      } else {
+        localStorage.setItem(TYPING_OFF_KEY, "1");
+      }
+    });
+
     const previewToggle = el("input", { type: "checkbox" }) as HTMLInputElement;
     previewToggle.checked = notificationPreviewsEnabled();
     previewToggle.addEventListener("change", () => {
@@ -5128,6 +5146,12 @@ async function renderMain(): Promise<void> {
             "div",
             { class: "meta" },
             "Friends see you as offline on every device. Messages, calls, and streams still work normally."
+          ),
+          el("label", { class: "member-pick" }, typingToggle, "Show others when I'm typing (this device)"),
+          el(
+            "div",
+            { class: "meta" },
+            "Off: nothing is sent while you type. You still see when other people are typing."
           ),
           el("div", { class: "settings-section-title" }, "Status"),
           statusInput,
