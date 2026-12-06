@@ -19,6 +19,16 @@ npm start                              # loads venpoint.fyi
 VENPOINT_URL=http://127.0.0.1:3000 npm start   # against a local dev stack
 ```
 
+## Notifications
+
+By default the app draws its own notification popups in the bottom-right
+corner of the screen (a small always-on-top window that never takes focus)
+and plays its own sound, instead of using the operating system's toasts —
+Windows mutes those during fullscreen games. Click a popup to open that
+chat. Settings → Notifications switches back to system notifications and
+sets the sound volume. A game running in exclusive fullscreen still covers
+every other window, popups included; the sound is what gets through there.
+
 ## Push to talk
 
 Settings → Audio → **Push to talk**: pick a key (or a mouse side button)

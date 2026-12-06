@@ -2672,6 +2672,127 @@ async function refreshMuteState(): Promise<void> {
   }
 }
 
+// --- Notification preferences (per device) --------------------------------
+// Style "app": Venpoint draws its own popups (a corner window in the desktop
+// app, an in-page stack in a browser) and plays its own sound. Operating-
+// system notifications are used only where nothing else can reach the user:
+// a hidden browser tab or a phone. Style "system": always the OS's.
+const NOTIFY_STYLE_KEY = "venpoint.notify.style";
+const NOTIFY_VOLUME_KEY = "venpoint.notify.volume";
+
+function notifyStyle(): "app" | "system" {
+  return localStorage.getItem(NOTIFY_STYLE_KEY) === "system" ? "system" : "app";
+}
+
+// 0–100. Defaults loud enough to hear over a game.
+function notifyVolume(): number {
+  const stored = Number(localStorage.getItem(NOTIFY_VOLUME_KEY));
+  return localStorage.getItem(NOTIFY_VOLUME_KEY) !== null && Number.isFinite(stored) ? Math.min(100, Math.max(0, stored)) : 80;
+}
+
+// The message sound: two bright rising notes, synthesized so there is no
+// audio file to load. It plays through the app's own audio, so the OS
+// muting its notification toasts (Windows does during fullscreen games)
+// cannot silence it.
+let notifyAudio: AudioContext | null = null;
+let lastNotifySoundAt = 0;
+
+function playNotifySound(force = false): void {
+  const volume = notifyVolume();
+
+  // A burst of messages is one sound, not a machine gun.
+  if (volume <= 0 || (!force && Date.now() - lastNotifySoundAt < 1500)) {
+    return;
+  }
+
+  lastNotifySoundAt = Date.now();
+
+  try {
+    notifyAudio ??= new AudioContext();
+    const context = notifyAudio;
+    void context.resume().catch(() => {});
+    const peak = 0.6 * (volume / 100) ** 1.5;
+
+    for (const [frequency, startOffset, length] of [
+      [880, 0, 0.13],
+      [1318.5, 0.11, 0.24],
+    ]) {
+      const start = context.currentTime + startOffset;
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      oscillator.type = "triangle";
+      oscillator.frequency.value = frequency;
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak), start + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + length);
+      oscillator.connect(gain).connect(context.destination);
+      oscillator.start(start);
+      oscillator.stop(start + length + 0.02);
+    }
+  } catch {
+    // no audio device / autoplay not yet unlocked: the popup still shows
+  }
+}
+
+// In-page popups: a small stack in the corner of the app itself.
+function showInAppToast(conversationKey: string, title: string, body: string): void {
+  let stack = document.querySelector<HTMLElement>(".toast-stack");
+
+  if (!stack) {
+    stack = el("div", { class: "toast-stack", "aria-live": "polite" });
+    document.body.append(stack);
+  }
+
+  // One per conversation; a newer message replaces the older popup.
+  for (const node of [...stack.children] as HTMLElement[]) {
+    if (node.dataset.key === conversationKey) {
+      node.remove();
+    }
+  }
+
+  while (stack.children.length >= 4) {
+    stack.firstElementChild?.remove();
+  }
+
+  const close = el("button", { class: "ghost toast-close", title: "Dismiss" }, "✕");
+  const toast = el(
+    "div",
+    { class: "app-toast", "data-key": conversationKey, role: "status" },
+    avatarEl(conversationKey, title, 36, isGroupKey(conversationKey)),
+    el("div", { class: "toast-text" }, el("div", { class: "toast-title" }, title), el("div", { class: "toast-body" }, body)),
+    close
+  );
+  const accent = isGroupKey(conversationKey) ? null : accentFor(conversationKey);
+
+  if (accent) {
+    toast.style.setProperty("--acc", accent);
+  }
+
+  close.addEventListener("click", (event) => {
+    event.stopPropagation();
+    toast.remove();
+  });
+  toast.addEventListener("click", () => {
+    toast.remove();
+    openConversation(conversationKey);
+  });
+  stack.append(toast);
+  window.setTimeout(() => toast.remove(), 6000);
+}
+
+type DesktopNotifyBridge = {
+  requestAttention?: () => void;
+  showToast?: (toast: { key: string; title: string; body: string; color?: string }) => void;
+  onToastClick?: (callback: (key: string) => void) => void;
+};
+
+function desktopNotifyBridge(): DesktopNotifyBridge | undefined {
+  return (window as { venpointDesktop?: DesktopNotifyBridge }).venpointDesktop;
+}
+
+// A click on one of the desktop app's corner popups opens that chat.
+desktopNotifyBridge()?.onToastClick?.((key) => openConversation(key));
+
 // Notify unless the user is actively looking at this very conversation.
 // Plaintext previews never leave the device — the notification renders locally.
 async function maybeNotify(
@@ -2681,12 +2802,7 @@ async function maybeNotify(
   sender: string,
   count = 1
 ): Promise<void> {
-  if (
-    !notificationsAvailable() ||
-    Notification.permission !== "granted" ||
-    isViewingConversation(conversationKey) ||
-    isConversationMuted(conversationKey)
-  ) {
+  if (isViewingConversation(conversationKey) || isConversationMuted(conversationKey)) {
     return;
   }
 
@@ -2706,21 +2822,43 @@ async function maybeNotify(
         ? `${text.slice(0, 120)}…`
         : text;
 
+  const desktopBridge = desktopNotifyBridge();
+  const inDesktopShell = Boolean(desktopBridge);
+
+  playNotifySound();
+  // The shell also flashes the taskbar button, which clears itself on focus.
+  desktopBridge?.requestAttention?.();
+
+  if (notifyStyle() === "app") {
+    // Desktop app: our own corner window, visible while the app is behind
+    // a game or minimised.
+    if (desktopBridge?.showToast) {
+      desktopBridge.showToast({ key: conversationKey, title, body, ...(isGroup ? {} : { color: accentFor(conversationKey) ?? undefined }) });
+      return;
+    }
+
+    // Browser with the page on screen: a popup inside the app.
+    if (!document.hidden) {
+      showInAppToast(conversationKey, title, body);
+      return;
+    }
+
+    // Hidden tab or phone: only the operating system can reach the user.
+  }
+
+  if (!notificationsAvailable() || Notification.permission !== "granted") {
+    return;
+  }
+
   const options: NotificationOptions = {
     body,
     tag: `venpoint-${conversationKey}`,
     icon: "/icons/icon-192.png",
     badge: "/icons/icon-192.png",
     data: { username: conversationKey },
+    // Our sound already played; without this some systems add their own.
+    silent: notifyVolume() > 0,
   };
-
-  const desktopBridge = (window as { venpointDesktop?: { requestAttention?: () => void } }).venpointDesktop;
-  const inDesktopShell = Boolean(desktopBridge);
-
-  // OS toast delivery is best-effort (Windows Focus Assist mutes them during
-  // fullscreen games); the shell also flashes the taskbar button, which
-  // survives that and clears itself on focus.
-  desktopBridge?.requestAttention?.();
 
   if (swRegistration && !inDesktopShell) {
     try {
@@ -4764,6 +4902,50 @@ async function renderMain(): Promise<void> {
       dndButtons.append(untilOff);
     }
 
+    // Notification style + sound.
+    const styleRadio = (value: "app" | "system", label: string) => {
+      const input = el("input", { type: "radio", name: "notify-style", value, class: `notify-style-${value}` }) as HTMLInputElement;
+      input.checked = notifyStyle() === value;
+      input.addEventListener("change", () => {
+        if (input.checked) {
+          localStorage.setItem(NOTIFY_STYLE_KEY, value);
+        }
+      });
+      return el("label", { class: "member-pick" }, input, label);
+    };
+    const notifyStyleRow = el(
+      "div",
+      { class: "notify-style" },
+      styleRadio("app", "Venpoint popups (recommended)"),
+      styleRadio("system", "System notifications")
+    );
+    const volumeSlider = el("input", { type: "range", min: "0", max: "100", step: "5", class: "notify-volume" }) as HTMLInputElement;
+    volumeSlider.value = String(notifyVolume());
+    const volumeLabel = el("span", { class: "meta notify-volume-label" }, volumeSlider.value === "0" ? "Off" : `${volumeSlider.value}%`);
+    volumeSlider.addEventListener("input", () => {
+      localStorage.setItem(NOTIFY_VOLUME_KEY, volumeSlider.value);
+      volumeLabel.textContent = volumeSlider.value === "0" ? "Off" : `${volumeSlider.value}%`;
+    });
+    volumeSlider.addEventListener("change", () => playNotifySound(true));
+    const testNotifyButton = el("button", { class: "ghost notify-test" }, "Test");
+    testNotifyButton.addEventListener("click", () => {
+      playNotifySound(true);
+      const bridge = desktopNotifyBridge();
+
+      if (notifyStyle() === "app" && bridge?.showToast) {
+        bridge.showToast({ key: api.currentUser?.username ?? "", title: "Venpoint", body: "This is what a notification looks like." });
+      } else if (notifyStyle() === "app") {
+        showInAppToast(api.currentUser?.username ?? "", "Venpoint", "This is what a notification looks like.");
+      } else if (notificationsAvailable() && Notification.permission === "granted") {
+        try {
+          new Notification("Venpoint", { body: "This is what a notification looks like.", icon: "/icons/icon-192.png" });
+        } catch {
+          // phones only allow notifications through the service worker
+          void swRegistration?.showNotification("Venpoint", { body: "This is what a notification looks like.", icon: "/icons/icon-192.png" });
+        }
+      }
+    });
+
     const typingToggle = el("input", { type: "checkbox", class: "typing-toggle" }) as HTMLInputElement;
     typingToggle.checked = typingIndicatorEnabled();
     typingToggle.addEventListener("change", () => {
@@ -5169,6 +5351,15 @@ async function renderMain(): Promise<void> {
         icon: "🔔",
         label: "Notifications",
         content: () => [
+          el("div", { class: "settings-section-title" }, "Style"),
+          notifyStyleRow,
+          el(
+            "div",
+            { class: "meta" },
+            "Venpoint popups are drawn by the app itself with its own sound, so they are not hidden or muted the way system notifications are during games. A phone or a hidden browser tab still uses the system's."
+          ),
+          el("div", { class: "settings-section-title" }, "Sound"),
+          el("div", { class: "profile-row" }, volumeSlider, volumeLabel, testNotifyButton),
           el("label", { class: "member-pick" }, previewToggle, "Show message previews in notifications (this device)"),
           el("div", { class: "settings-section-title" }, "Do not disturb"),
           dndStatus,

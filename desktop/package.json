@@ -1,6 +1,6 @@
 {
   "name": "venpoint-desktop",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "private": true,
   "description": "Venpoint desktop app",
   "main": "main.js",
@@ -27,6 +27,7 @@
       "audio-worker.js",
       "share-audio.js",
       "picker/**",
+      "toast/**",
       "native/build/Release/*.node"
     ],
     "asarUnpack": [

@@ -1,0 +1,57 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+  <title>Venpoint notifications</title>
+  <style>
+    :root { color-scheme: dark; }
+    html, body { margin: 0; background: #111214; overflow: hidden; font: 13px system-ui, sans-serif; color: #dbdee1; user-select: none; }
+    #stack { display: flex; flex-direction: column; gap: 6px; padding: 6px; }
+    .toast { display: flex; gap: 10px; align-items: center; padding: 10px 12px; background: #2b2d31; border-left: 4px solid var(--c, #5865f2); border-radius: 6px; cursor: pointer; animation: in 0.16s ease-out; }
+    .toast:hover { background: #35373c; }
+    .ava { width: 36px; height: 36px; border-radius: 50%; background: var(--c, #5865f2); color: #fff; font-weight: 700; font-size: 16px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+    .text { min-width: 0; flex: 1; }
+    .title { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .body { color: #b5bac1; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+    .close { background: none; border: none; color: #949ba4; font-size: 16px; cursor: pointer; padding: 2px 4px; }
+    .close:hover { color: #fff; }
+    @keyframes in { from { opacity: 0; transform: translateX(24px); } to { opacity: 1; transform: none; } }
+  </style>
+</head>
+<body>
+  <div id="stack"></div>
+  <script>
+    const stack = document.getElementById("stack");
+    const MAX = 4;
+    const LIFETIME_MS = 6000;
+    const report = () => window.venpointToast.resize(stack.children.length ? Math.ceil(stack.getBoundingClientRect().height) : 0);
+    const dismiss = (node) => { node.remove(); report(); };
+
+    window.venpointToast.onAdd((toast) => {
+      // One toast per conversation: a newer message replaces the older one.
+      for (const node of [...stack.children]) {
+        if (node.dataset.key === toast.key) node.remove();
+      }
+      while (stack.children.length >= MAX) stack.firstElementChild.remove();
+
+      const node = document.createElement("div");
+      node.className = "toast";
+      node.dataset.key = toast.key;
+      if (/^#[0-9a-f]{6}$/i.test(toast.color || "")) node.style.setProperty("--c", toast.color);
+      const ava = document.createElement("div"); ava.className = "ava"; ava.textContent = (toast.title || "?").trim().charAt(0).toUpperCase();
+      const text = document.createElement("div"); text.className = "text";
+      const title = document.createElement("div"); title.className = "title"; title.textContent = toast.title || "Venpoint";
+      const body = document.createElement("div"); body.className = "body"; body.textContent = toast.body || "";
+      text.append(title, body);
+      const close = document.createElement("button"); close.className = "close"; close.textContent = "✕"; close.title = "Dismiss";
+      close.addEventListener("click", (event) => { event.stopPropagation(); dismiss(node); });
+      node.addEventListener("click", () => { window.venpointToast.click(toast.key); dismiss(node); });
+      node.append(ava, text, close);
+      stack.append(node);
+      setTimeout(() => { if (node.isConnected) dismiss(node); }, LIFETIME_MS);
+      report();
+    });
+  </script>
+</body>
+</html>

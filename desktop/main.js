@@ -7,7 +7,7 @@
 // (contextIsolation on, nodeIntegration off, sandboxed). The preload exposes
 // exactly one read-only marker object. Navigation is pinned to the app
 // origin; everything else opens in the system browser.
-const { app, BrowserWindow, desktopCapturer, ipcMain, Menu, MessageChannelMain, powerSaveBlocker, session, shell, utilityProcess } = require("electron");
+const { app, BrowserWindow, desktopCapturer, ipcMain, Menu, MessageChannelMain, powerSaveBlocker, screen, session, shell, utilityProcess } = require("electron");
 const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -894,6 +894,122 @@ ipcMain.on("shell:attention", () => {
   }
 });
 
+// Venpoint's own notification popups (the Discord approach): a small
+// always-on-top window in the corner of the screen, drawn by us, instead of
+// operating-system toasts — which Windows mutes during fullscreen games and
+// which look and behave differently on every desktop. The window never
+// takes focus, sizes itself to the toasts showing, and hides when empty.
+// Clicking a toast raises the app on that conversation.
+const TOAST_WIDTH = 360;
+let toastWindow = null;
+let toastReady = false;
+const toastBacklog = [];
+
+function ensureToastWindow() {
+  if (toastWindow && !toastWindow.isDestroyed()) {
+    return toastWindow;
+  }
+
+  toastReady = false;
+  toastWindow = new BrowserWindow({
+    width: TOAST_WIDTH,
+    height: 80,
+    show: false,
+    frame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    focusable: false,
+    alwaysOnTop: true,
+    hasShadow: true,
+    backgroundColor: "#111214",
+    webPreferences: {
+      preload: path.join(__dirname, "toast", "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  // Above ordinary always-on-top windows and borderless-fullscreen games.
+  toastWindow.setAlwaysOnTop(true, "screen-saver");
+  toastWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  toastWindow.webContents.on("did-finish-load", () => {
+    toastReady = true;
+
+    for (const toast of toastBacklog.splice(0)) {
+      toastWindow.webContents.send("toast:add", toast);
+    }
+  });
+  toastWindow.on("closed", () => {
+    toastWindow = null;
+    toastReady = false;
+  });
+  void toastWindow.loadFile(path.join(__dirname, "toast", "toast.html"));
+  return toastWindow;
+}
+
+ipcMain.on("notify:show", (event, raw) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents || !raw || typeof raw !== "object") {
+    return;
+  }
+
+  const toast = {
+    key: String(raw.key ?? "").slice(0, 200),
+    title: String(raw.title ?? "").slice(0, 80),
+    body: String(raw.body ?? "").slice(0, 240),
+    color: /^#[0-9a-f]{6}$/i.test(String(raw.color ?? "")) ? String(raw.color) : "",
+  };
+  const win = ensureToastWindow();
+
+  if (toastReady) {
+    win.webContents.send("toast:add", toast);
+  } else {
+    toastBacklog.push(toast);
+  }
+});
+
+ipcMain.on("toast:resize", (event, height) => {
+  if (!toastWindow || toastWindow.isDestroyed() || event.sender !== toastWindow.webContents) {
+    return;
+  }
+
+  if (!(height > 0)) {
+    toastWindow.hide();
+    return;
+  }
+
+  // Bottom-right of the screen the app is on, inside the work area (clear
+  // of the taskbar/panel).
+  const display =
+    mainWindow && !mainWindow.isDestroyed() ? screen.getDisplayMatching(mainWindow.getBounds()) : screen.getPrimaryDisplay();
+  const area = display.workArea;
+  const clamped = Math.min(Math.round(height), area.height - 24);
+  toastWindow.setBounds({
+    x: area.x + area.width - TOAST_WIDTH - 12,
+    y: area.y + area.height - clamped - 12,
+    width: TOAST_WIDTH,
+    height: clamped,
+  });
+  toastWindow.showInactive();
+  toastWindow.moveTop();
+});
+
+ipcMain.on("toast:click", (event, key) => {
+  if (!toastWindow || event.sender !== toastWindow.webContents || !mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+
+  mainWindow.show();
+  mainWindow.focus();
+  mainWindow.webContents.send("notify:open", String(key));
+});
+
 // While a call is up, keep the OS from suspending the app (throttled
 // timers starve the audio pipeline and stall stream decode when the
 // window sits behind a fullscreen game for a long stretch).
@@ -1223,6 +1339,10 @@ function createWindow() {
   mainWindow.on("focus", () => mainWindow?.flashFrame(false));
   mainWindow.on("closed", () => {
     mainWindow = null;
+
+    if (toastWindow && !toastWindow.isDestroyed()) {
+      toastWindow.close();
+    }
   });
 }
 

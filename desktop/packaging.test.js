@@ -36,7 +36,7 @@ function localRequires(relative) {
 }
 
 test("entry points are packaged", () => {
-  for (const entry of ["main.js", "preload.js", "audio-worker.js", "picker/preload.js", "picker/picker.html"]) {
+  for (const entry of ["main.js", "preload.js", "audio-worker.js", "picker/preload.js", "picker/picker.html", "toast/preload.js", "toast/toast.html"]) {
     assert.ok(packaged(entry), `${entry} missing from build.files`);
   }
 });

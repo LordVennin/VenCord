@@ -22,6 +22,11 @@ contextBridge.exposeInMainWorld("venpointDesktop", Object.freeze({
   noteShareAudio: (event, detail) => ipcRenderer.invoke("system-audio:note", String(event), detail ?? {}),
   shareAudioDiagnostics: () => ipcRenderer.invoke("system-audio:diagnose"),
   requestAttention: () => ipcRenderer.send("shell:attention"),
+  // Venpoint's own corner popups: show one; hear which one was clicked.
+  showToast: (toast) => ipcRenderer.send("notify:show", toast),
+  onToastClick: (callback) => {
+    ipcRenderer.on("notify:open", (_event, key) => callback(String(key)));
+  },
   setCallActive: (active) => ipcRenderer.invoke("shell:call-active", Boolean(active)),
   setSystemAudioMode: (mode) => ipcRenderer.invoke("system-audio:set-mode", String(mode)),
   // Global push-to-talk: configure the key; receive down/up from the hook.
