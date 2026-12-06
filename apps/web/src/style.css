@@ -651,6 +651,29 @@ input {
   width: 100%;
 }
 
+/* Sliders are not text boxes: without this they inherit the input box's
+   border, background and side padding, and the track stops 10px short of
+   each end. */
+input[type="range"] {
+  padding: 0;
+  border: none;
+  background: transparent;
+  border-radius: 0;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+input[type="range"]:focus {
+  outline: none;
+}
+
+input[type="range"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
 input:focus,
 textarea:focus {
   outline: 2px solid var(--accent);
