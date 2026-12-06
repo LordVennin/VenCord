@@ -3503,3 +3503,13 @@ body[data-shell="rail"] .typing-line {
 .settings-panel input.notify-volume {
   width: 180px;
 }
+
+.settings-panel select.notify-sound {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--edge);
+  border-radius: 4px;
+  padding: 7px 10px;
+  font-size: 14px;
+  min-width: 180px;
+}

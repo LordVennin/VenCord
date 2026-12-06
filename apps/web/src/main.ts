@@ -2711,16 +2711,28 @@ function playNotifySound(force = false): void {
     notifyAudio ??= new AudioContext();
     const context = notifyAudio;
     void context.resume().catch(() => {});
-    const peak = 0.6 * (volume / 100) ** 1.5;
+    const level = (volume / 100) ** 1.5;
+    const choice = notifySoundChoice();
 
-    for (const [frequency, startOffset, length] of [
-      [880, 0, 0.13],
-      [1318.5, 0.11, 0.24],
-    ]) {
+    // Your own sound file, if one is chosen and loaded.
+    if (choice === "custom" && customNotifyBuffer) {
+      const source = context.createBufferSource();
+      const gain = context.createGain();
+      source.buffer = customNotifyBuffer;
+      gain.gain.value = level;
+      source.connect(gain).connect(context.destination);
+      source.start(0, 0, NOTIFY_CUSTOM_MAX_SECONDS);
+      return;
+    }
+
+    const preset = NOTIFY_SOUNDS[choice] ?? NOTIFY_SOUNDS.chime;
+    const peak = 0.6 * level;
+
+    for (const [frequency, startOffset, length] of preset.notes) {
       const start = context.currentTime + startOffset;
       const oscillator = context.createOscillator();
       const gain = context.createGain();
-      oscillator.type = "triangle";
+      oscillator.type = preset.wave;
       oscillator.frequency.value = frequency;
       gain.gain.setValueAtTime(0.0001, start);
       gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak), start + 0.012);
@@ -2732,6 +2744,66 @@ function playNotifySound(force = false): void {
   } catch {
     // no audio device / autoplay not yet unlocked: the popup still shows
   }
+}
+
+// Built-in sounds: [frequency Hz, start s, length s] notes on one waveform.
+const NOTIFY_SOUNDS: Record<string, { label: string; wave: OscillatorType; notes: Array<[number, number, number]> }> = {
+  chime: { label: "Chime", wave: "triangle", notes: [[880, 0, 0.13], [1318.5, 0.11, 0.24]] },
+  ping: { label: "Ping", wave: "sine", notes: [[1568, 0, 0.32]] },
+  pop: { label: "Pop", wave: "sine", notes: [[520, 0, 0.05], [780, 0.04, 0.07]] },
+  bell: { label: "Bell", wave: "sine", notes: [[1046.5, 0, 0.6], [2093, 0, 0.35], [3139.5, 0, 0.18]] },
+  knock: { label: "Knock", wave: "square", notes: [[180, 0, 0.05], [180, 0.14, 0.05]] },
+  alert: { label: "Alert (loud)", wave: "sawtooth", notes: [[988, 0, 0.12], [1319, 0.13, 0.12], [988, 0.26, 0.12], [1319, 0.39, 0.16]] },
+};
+const NOTIFY_SOUND_KEY = "venpoint.notify.sound";
+const NOTIFY_CUSTOM_STORE_KEY = "notifySoundCustom";
+const NOTIFY_CUSTOM_MAX_BYTES = 1024 * 1024;
+const NOTIFY_CUSTOM_MAX_SECONDS = 5;
+let customNotifyBuffer: AudioBuffer | null = null;
+
+function notifySoundChoice(): string {
+  const stored = localStorage.getItem(NOTIFY_SOUND_KEY) ?? "chime";
+  return stored === "custom" || stored in NOTIFY_SOUNDS ? stored : "chime";
+}
+
+// The custom file lives in this device's local store (never uploaded) and
+// is decoded once per session.
+async function loadCustomNotifySound(): Promise<boolean> {
+  try {
+    const stored = await store?.getValue<{ name: string; bytes: ArrayBuffer }>(NOTIFY_CUSTOM_STORE_KEY);
+
+    if (!stored) {
+      customNotifyBuffer = null;
+      return false;
+    }
+
+    notifyAudio ??= new AudioContext();
+    customNotifyBuffer = await notifyAudio.decodeAudioData(stored.bytes.slice(0));
+    return true;
+  } catch {
+    customNotifyBuffer = null;
+    return false;
+  }
+}
+
+async function saveCustomNotifySound(file: File): Promise<void> {
+  if (file.size > NOTIFY_CUSTOM_MAX_BYTES) {
+    throw new Error(`That file is ${formatFileSize(file.size)} — sound files are limited to ${formatFileSize(NOTIFY_CUSTOM_MAX_BYTES)}.`);
+  }
+
+  const bytes = await file.arrayBuffer();
+  notifyAudio ??= new AudioContext();
+  let decoded: AudioBuffer;
+
+  try {
+    decoded = await notifyAudio.decodeAudioData(bytes.slice(0));
+  } catch {
+    throw new Error("That file isn't a sound this browser can play. Try an MP3, WAV or OGG.");
+  }
+
+  await store?.setValue(NOTIFY_CUSTOM_STORE_KEY, { name: file.name, bytes });
+  customNotifyBuffer = decoded;
+  localStorage.setItem(NOTIFY_SOUND_KEY, "custom");
 }
 
 // In-page popups: a small stack in the corner of the app itself.
@@ -4927,6 +4999,65 @@ async function renderMain(): Promise<void> {
       volumeLabel.textContent = volumeSlider.value === "0" ? "Off" : `${volumeSlider.value}%`;
     });
     volumeSlider.addEventListener("change", () => playNotifySound(true));
+    // Which sound: a built-in, or your own file (kept on this device only).
+    const soundSelect = el("select", { class: "notify-sound" }) as HTMLSelectElement;
+    const customOption = el("option", { value: "custom" }, "Custom file…") as HTMLOptionElement;
+    soundSelect.append(
+      ...Object.entries(NOTIFY_SOUNDS).map(([id, sound]) => el("option", { value: id }, sound.label)),
+      customOption
+    );
+    soundSelect.value = notifySoundChoice();
+    const soundFile = el("input", { type: "file", accept: "audio/*", style: "display: none", class: "notify-sound-file" }) as HTMLInputElement;
+    const soundStatus = el("span", { class: "meta notify-sound-status" });
+    const chooseSoundButton = el("button", { class: "ghost notify-sound-choose" }, "Choose file");
+    const describeCustom = () => {
+      void store?.getValue<{ name: string }>(NOTIFY_CUSTOM_STORE_KEY).then((stored) => {
+        customOption.textContent = stored ? `Custom: ${stored.name}` : "Custom file…";
+
+        if (soundSelect.value === "custom") {
+          soundStatus.textContent = stored ? "" : "Pick a sound file (MP3, WAV, OGG — up to 1 MB, first 5 seconds play).";
+        }
+      });
+    };
+    describeCustom();
+    chooseSoundButton.addEventListener("click", () => soundFile.click());
+    soundSelect.addEventListener("change", () => {
+      soundStatus.textContent = "";
+
+      if (soundSelect.value === "custom" && !customNotifyBuffer) {
+        // Nothing uploaded yet: ask for the file; the choice is saved once
+        // it loads.
+        describeCustom();
+        soundFile.click();
+        return;
+      }
+
+      localStorage.setItem(NOTIFY_SOUND_KEY, soundSelect.value);
+      playNotifySound(true);
+    });
+    soundFile.addEventListener("change", () => {
+      const file = soundFile.files?.[0];
+      soundFile.value = "";
+
+      if (!file) {
+        soundSelect.value = notifySoundChoice();
+        return;
+      }
+
+      void saveCustomNotifySound(file).then(
+        () => {
+          soundSelect.value = "custom";
+          soundStatus.textContent = "";
+          describeCustom();
+          playNotifySound(true);
+        },
+        (error: unknown) => {
+          soundSelect.value = notifySoundChoice();
+          soundStatus.textContent = error instanceof Error ? error.message : "Could not use that file.";
+        }
+      );
+    });
+
     const testNotifyButton = el("button", { class: "ghost notify-test" }, "Test");
     testNotifyButton.addEventListener("click", () => {
       playNotifySound(true);
@@ -5359,6 +5490,8 @@ async function renderMain(): Promise<void> {
             "Venpoint popups are drawn by the app itself with its own sound, so they are not hidden or muted the way system notifications are during games. A phone or a hidden browser tab still uses the system's."
           ),
           el("div", { class: "settings-section-title" }, "Sound"),
+          el("div", { class: "profile-row" }, soundSelect, chooseSoundButton, soundFile),
+          soundStatus,
           el("div", { class: "profile-row" }, volumeSlider, volumeLabel, testNotifyButton),
           el("label", { class: "member-pick" }, previewToggle, "Show message previews in notifications (this device)"),
           el("div", { class: "settings-section-title" }, "Do not disturb"),
@@ -7259,6 +7392,7 @@ async function bootstrapSession(): Promise<void> {
       }),
   ]);
   void ensurePushSubscription();
+  void loadCustomNotifySound();
 
   initCalls({
     onMajorChange: () => void renderMain(),
