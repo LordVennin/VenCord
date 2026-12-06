@@ -3373,3 +3373,41 @@ button.ghost.active {
 .boot-card .profile-row {
   justify-content: center;
 }
+
+/* Where the unread run starts. */
+.unread-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 2px;
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.unread-divider::before,
+.unread-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--danger);
+  opacity: 0.6;
+}
+
+/* Sits over the bottom edge of the message list while scrolled up. */
+.jump-latest {
+  align-self: center;
+  position: relative;
+  z-index: 3;
+  margin: -44px 0 10px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  font-size: 13px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+}
+
+.jump-latest.hidden {
+  display: none;
+}

@@ -2420,10 +2420,37 @@ function isNarrowScreen(): boolean {
 
 // Single entry point for "show me this conversation", used by contact clicks,
 // notification clicks, and the ?chat= deep link.
+// "New messages" line: where the unread run began when the conversation
+// was opened (or the window regained focus). It stays put while reading and
+// goes away when the user replies or opens another chat.
+let unreadDivider: { key: string; ref: string } | null = null;
+// Armed with the unread count before it is zeroed; resolved to a concrete
+// message by the next render, which has the history loaded.
+let pendingDivider: { key: string; count: number } | null = null;
+// History length last seen at the bottom, per conversation — what the
+// "N new messages" jump button counts from.
+const seenAtBottom: Record<string, number> = {};
+
+function historyRef(entry: HistoryEntry): string {
+  return entry.id ?? `at:${entry.at}`;
+}
+
+function armUnreadDivider(key: string): void {
+  const unread = conversationMeta[key]?.unread ?? 0;
+
+  if (unread > 0) {
+    pendingDivider = { key, count: unread };
+    unreadDivider = null;
+  }
+}
+
 function openConversation(username: string): void {
   if (activePeer?.username !== username) {
     clearStagedAttachments();
+    unreadDivider = null;
   }
+
+  armUnreadDivider(username);
 
   setChatHidden(username, false);
 
@@ -5446,6 +5473,27 @@ async function renderMain(): Promise<void> {
   } else {
     const activeGroup = isGroupKey(activePeer.username) ? groupForKey(activePeer.username) : null;
     const history = await loadHistory(activePeer.username);
+    // Resolve an armed divider: the Nth-from-last received message is where
+    // the unread run starts.
+    let dividerFresh = false;
+
+    if (pendingDivider?.key === activePeer.username) {
+      let remaining = pendingDivider.count;
+      let ref: string | null = null;
+
+      for (let position = history.length - 1; position >= 0 && remaining > 0; position -= 1) {
+        if (history[position].direction === "in") {
+          remaining -= 1;
+          ref = historyRef(history[position]);
+        }
+      }
+
+      unreadDivider = ref ? { key: activePeer.username, ref } : null;
+      pendingDivider = null;
+      dividerFresh = unreadDivider !== null;
+    }
+
+    let dividerElement: HTMLElement | null = null;
 
     const renderEntry = (entry: HistoryEntry, album?: HistoryEntry[]): HTMLElement => {
       // Author and time as separate spans: classic renders them inline as
@@ -5866,6 +5914,15 @@ async function renderMain(): Promise<void> {
         lastDayLabel = label;
       }
 
+      if (
+        !dividerElement &&
+        unreadDivider?.key === activePeer.username &&
+        (album ?? [entry]).some((member) => historyRef(member) === unreadDivider!.ref)
+      ) {
+        dividerElement = el("div", { class: "unread-divider" }, el("span", {}, "New messages"));
+        withDaySeparators.push(dividerElement);
+      }
+
       // Every bubble carries its author's avatar — inbound on the left,
       // own messages on the right — in DMs and groups alike. The rail shell
       // adds a presence ring (classic ignores the classes).
@@ -5930,6 +5987,27 @@ async function renderMain(): Promise<void> {
     }
 
     const messageList = el("div", { class: "messages" }, ...withDaySeparators);
+    // Floats over the bottom of the list whenever the reader is scrolled up;
+    // counts what has arrived since they were last at the bottom.
+    const jumpButton = el("button", { class: "jump-latest hidden", type: "button" }, "↓ Jump to latest");
+    const jumpKey = activePeer.username;
+    const updateJump = () => {
+      const distance = messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight;
+
+      if (distance < 120) {
+        seenAtBottom[jumpKey] = history.length;
+        jumpButton.classList.add("hidden");
+        return;
+      }
+
+      const fresh = history.length - (seenAtBottom[jumpKey] ?? history.length);
+      jumpButton.textContent = fresh > 0 ? `↓ ${fresh} new message${fresh === 1 ? "" : "s"}` : "↓ Jump to latest";
+      jumpButton.classList.remove("hidden");
+    };
+    messageList.addEventListener("scroll", updateJump, { passive: true });
+    jumpButton.addEventListener("click", () => {
+      messageList.scrollTop = messageList.scrollHeight;
+    });
 
     // A textarea so Shift+Enter can start a new line; Enter still sends.
     // It grows with its content (capped in CSS) and snaps back on send.
@@ -5978,6 +6056,7 @@ async function renderMain(): Promise<void> {
 
       input.value = "";
       autosize();
+      unreadDivider = null;
       composerNotice = "";
       const files = stagedAttachments.map((staged) => ({ file: staged.file, spoiler: staged.spoiler }));
       clearStagedAttachments();
@@ -6567,6 +6646,7 @@ async function renderMain(): Promise<void> {
       ...(chatSearchOpen ? [buildChatSearchBar()] : []),
       ...(pinnedPanelOpen ? [buildPinnedPanel(history)] : []),
       messageList,
+      jumpButton,
       ...(trayChips.length > 0 ? [el("div", { class: "attachment-tray" }, ...trayChips)] : []),
       ...(emotePickerOpen ? [buildEmotePicker(activePeer)] : []),
       ...(replyBar ? [replyBar] : []),
@@ -6583,6 +6663,18 @@ async function renderMain(): Promise<void> {
     queueMicrotask(() => {
       const stickToBottom = peerChanged || !uiState.scroll || uiState.scroll.atBottom;
       messageList.scrollTop = stickToBottom ? messageList.scrollHeight : uiState.scroll!.top;
+
+      // Opening onto unread messages lands on where they start, when that
+      // is above the fold; the jump button covers the way down.
+      if (dividerFresh && dividerElement) {
+        const dividerTop = dividerElement.offsetTop - messageList.offsetTop;
+
+        if (dividerTop < messageList.scrollTop) {
+          messageList.scrollTop = Math.max(0, dividerTop - 40);
+        }
+      }
+
+      updateJump();
 
       if (peerChanged) {
         input.focus();
@@ -6910,12 +7002,14 @@ async function bootstrapSession(): Promise<void> {
 // Returning to the tab clears the badge for whatever is on screen.
 window.addEventListener("focus", () => {
   if (activePeer && isViewingConversation(activePeer.username)) {
+    armUnreadDivider(activePeer.username);
     void markConversationRead(activePeer.username).then(() => renderMain());
   }
 });
 
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && activePeer && isViewingConversation(activePeer.username)) {
+    armUnreadDivider(activePeer.username);
     void markConversationRead(activePeer.username).then(() => renderMain());
   }
 });
