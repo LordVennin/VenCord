@@ -3340,3 +3340,36 @@ button.ghost.active {
   color: #fff;
   font-size: 13px;
 }
+
+/* Startup card: shown the instant the page loads, and while retrying. */
+.boot-card {
+  text-align: center;
+  gap: 12px;
+}
+
+.boot-line {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--text-muted);
+}
+
+.boot-spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--edge);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: boot-spin 0.8s linear infinite;
+}
+
+@keyframes boot-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.boot-card .profile-row {
+  justify-content: center;
+}

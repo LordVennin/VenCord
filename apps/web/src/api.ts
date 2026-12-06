@@ -62,6 +62,9 @@ export type InboundWireMessage = {
   createdAt: string;
 };
 
+// Long enough for a slow phone connection, short enough to notice a dead one.
+const REQUEST_TIMEOUT_MS = 20_000;
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -110,15 +113,28 @@ export class ApiClient {
   }
 
   private async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-    const response = await fetch(`/api${path}`, {
-      method,
-      headers: {
-        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal,
-    });
+    let response: Response;
+
+    try {
+      response = await fetch(`/api${path}`, {
+        method,
+        headers: {
+          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+          ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        // Callers that hold a request open on purpose (the long-poll) pass
+        // their own signal; everything else gives up after a while instead
+        // of hanging forever on a dead connection.
+        signal: signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (error) {
+      if (!signal && error instanceof DOMException && error.name === "TimeoutError") {
+        throw new Error("The server did not answer in time.");
+      }
+
+      throw error;
+    }
 
     this.absorbRefreshedToken(response);
     const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;

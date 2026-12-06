@@ -2510,6 +2510,8 @@ async function registerServiceWorker(): Promise<void> {
 let pushReady = false;
 
 async function ensurePushSubscription(): Promise<void> {
+  await swReady;
+
   if (!swRegistration || !myDevice || Notification.permission !== "granted") {
     return;
   }
@@ -6837,17 +6839,23 @@ async function bootstrapSession(): Promise<void> {
   const me = mine.devices.find((device) => device.id === myDevice?.id);
   await signal.ensurePublishedBundle(myDevice.id, me?.hasBundle ?? false, me?.oneTimePreKeyCount ?? 0);
 
-  await loadConversationMeta();
-  await refreshMuteState();
-  await refreshGroups();
-  await refreshFriends();
+  // Independent lookups run together: on a slow phone link the startup
+  // wait is the slowest of them, not their sum.
+  await Promise.all([
+    loadConversationMeta(),
+    refreshMuteState(),
+    refreshGroups(),
+    refreshFriends(),
+    api
+      .getCallsConfig()
+      .then((config) => {
+        callsEnabled = config.enabled;
+      })
+      .catch(() => {
+        callsEnabled = false;
+      }),
+  ]);
   void ensurePushSubscription();
-
-  try {
-    callsEnabled = (await api.getCallsConfig()).enabled;
-  } catch {
-    callsEnabled = false;
-  }
 
   initCalls({
     onMajorChange: () => void renderMain(),
@@ -6876,12 +6884,16 @@ async function bootstrapSession(): Promise<void> {
 
   // Admin status is discovered, not stored: the only signal is whether the
   // admin API answers, so a non-admin never sees the panel exists.
-  try {
-    await api.adminListUsers();
-    isAdminUser = true;
-  } catch {
-    isAdminUser = false;
-  }
+  // Not worth holding the first paint for: the Admin button appears when
+  // the answer arrives.
+  isAdminUser = false;
+  void api
+    .adminListUsers()
+    .then(() => {
+      isAdminUser = true;
+      void renderMain();
+    })
+    .catch(() => {});
 
   // Deep link from a notification click that had no tab to focus.
   const requestedChat = new URLSearchParams(window.location.search).get("chat");
@@ -6955,18 +6967,86 @@ document.addEventListener("visibilitychange", () => {
 // immediately.
 document.addEventListener("freeze", pauseSyncForBackground);
 
-void (async () => {
-  await registerServiceWorker();
+// Startup. Something is on screen at once (the page used to stay black
+// until the service worker and ~8 API calls had all answered), and a
+// failure that is not about the login itself — no signal, a slow or
+// restarting server — keeps the session and retries instead of logging
+// the user out.
+function renderBoot(message: string, retry?: { detail: string; seconds: number; now: () => void }): void {
+  const card = el(
+    "div",
+    { class: "auth-wrap boot-card" },
+    el("h1", {}, "Venpoint"),
+    el("div", { class: "boot-line" }, ...(retry ? [] : [el("span", { class: "boot-spinner" })]), message)
+  );
 
-  if (api.isAuthenticated) {
-    try {
-      await bootstrapSession();
-      return;
-    } catch (error) {
-      console.error("Session bootstrap failed:", error);
+  if (retry) {
+    const retryButton = el("button", {}, "Try again now");
+    retryButton.addEventListener("click", retry.now);
+    const signOut = el("button", { class: "ghost" }, "Sign out");
+    signOut.addEventListener("click", () => {
+      window.clearTimeout(bootRetryTimer ?? undefined);
       api.logout();
-    }
+      renderAuth();
+    });
+    card.append(
+      el("div", { class: "meta" }, retry.detail),
+      el("div", { class: "meta" }, `Trying again in ${retry.seconds}s. You are still signed in.`),
+      el("div", { class: "profile-row" }, retryButton, signOut)
+    );
   }
 
-  renderAuth();
-})();
+  app.replaceChildren(card);
+}
+
+let bootRetryTimer: number | null = null;
+
+async function boot(attempt = 0): Promise<void> {
+  window.clearTimeout(bootRetryTimer ?? undefined);
+  bootRetryTimer = null;
+
+  if (!api.isAuthenticated) {
+    renderAuth();
+    return;
+  }
+
+  renderBoot(attempt === 0 ? "Connecting…" : "Reconnecting…");
+
+  try {
+    await bootstrapSession();
+  } catch (error) {
+    console.error("Session bootstrap failed:", error);
+
+    // Only the server saying "this login is no longer valid" ends the session.
+    if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+      api.logout();
+      renderAuth(error.status === 403 ? error.message : "");
+      return;
+    }
+
+    const seconds = Math.min(30, 3 * 2 ** attempt);
+    const again = () => void boot(attempt + 1);
+    renderBoot("Can't reach the server.", {
+      detail:
+        error instanceof TypeError
+          ? "No connection — check your internet."
+          : error instanceof Error && error.message
+            ? error.message
+            : "The connection failed.",
+      seconds,
+      now: again,
+    });
+    bootRetryTimer = window.setTimeout(again, seconds * 1000);
+  }
+}
+
+// Coming back online retries at once instead of waiting out the timer.
+window.addEventListener("online", () => {
+  if (bootRetryTimer !== null) {
+    void boot(1);
+  }
+});
+
+// Notifications are not needed to draw the app; registration runs alongside.
+const swReady = registerServiceWorker();
+void boot();

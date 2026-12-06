@@ -110,6 +110,16 @@ function serveStaticFile(req: IncomingMessage, res: ServerResponse, pathname: st
 
   const requested = resolvePath(join(webDistDir, pathname === "/" ? "index.html" : decodeURIComponent(pathname)));
 
+  // A missing build asset must be a real 404. Answering with the app shell
+  // (as for page URLs below) hands HTML to a <script> or stylesheet request:
+  // after a deploy, a phone still holding the old page asked for a script
+  // that no longer existed, got HTML back, and sat on a blank screen.
+  if (pathname.startsWith("/assets/") && !(requested.startsWith(webDistDir) && existsSync(requested) && statSync(requested).isFile())) {
+    res.writeHead(404, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
+    res.end("Not found");
+    return true;
+  }
+
   // SPA fallback: unknown paths (and anything escaping the dist dir) get
   // index.html so client-side state survives reloads on any URL.
   const filePath =
