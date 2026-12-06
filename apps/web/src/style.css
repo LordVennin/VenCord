@@ -2099,21 +2099,53 @@ body[data-shell="rail"] .msg-author.accented {
   cursor: pointer;
 }
 
+/* Profile editor: every text control shares one column width, so status,
+   bio and the info-field rows line up on both edges. */
 .field-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
   gap: 8px;
+  width: 100%;
   max-width: 400px;
 }
 
-/* Outranks the settings-panel width:100% default on inputs. */
-.settings-panel .field-row input.field-label {
-  width: 130px;
+/* The :not() chain on the settings-panel input default outranks a plain
+   class selector, so these repeat it to win. */
+.settings-panel .field-row input:not([type="checkbox"]):not([type="range"]) {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+}
+
+.settings-panel input:not([type="checkbox"]):not([type="range"]).accent-picker {
+  width: 56px;
+  height: 34px;
+  padding: 2px;
   flex-shrink: 0;
 }
 
-.settings-panel .field-row input.field-value {
-  flex: 1;
-  width: auto;
+.settings-panel > input:not([type="checkbox"]):not([type="range"]):not([type="color"]),
+.settings-panel > textarea {
+  width: 100%;
+  max-width: 400px;
+  box-sizing: border-box;
+}
+
+.settings-panel textarea.bio-input {
+  min-height: 92px;
+  resize: vertical;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.4;
+  padding: 9px 10px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--edge);
+  border-radius: 4px;
+}
+
+.settings-panel .profile-row {
+  flex-wrap: wrap;
 }
 
 .profile-banner {
