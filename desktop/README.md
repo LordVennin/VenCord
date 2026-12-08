@@ -22,12 +22,16 @@ VENPOINT_URL=http://127.0.0.1:3000 npm start   # against a local dev stack
 ## Notifications
 
 By default the app draws its own notification popups in the bottom-right
-corner of the screen (a small always-on-top window that never takes focus)
+corner of the primary screen (a small always-on-top window that never takes focus)
 and plays its own sound, instead of using the operating system's toasts —
 Windows mutes those during fullscreen games. Click a popup to open that
 chat. Settings → Notifications switches back to system notifications and
 sets the sound volume. A game running in exclusive fullscreen still covers
 every other window, popups included; the sound is what gets through there.
+
+On a Wayland session (the default on KDE Plasma) apps cannot position their
+own windows, so the popup lands wherever the compositor puts it — often
+under the mouse pointer. Use system notifications there.
 
 ## Updating (Settings → Account → Check for updates)
 

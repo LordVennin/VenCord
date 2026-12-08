@@ -980,11 +980,10 @@ ipcMain.on("toast:resize", (event, height) => {
     return;
   }
 
-  // Bottom-right of the screen the app is on, inside the work area (clear
-  // of the taskbar/panel).
-  const display =
-    mainWindow && !mainWindow.isDestroyed() ? screen.getDisplayMatching(mainWindow.getBounds()) : screen.getPrimaryDisplay();
-  const area = display.workArea;
+  // Bottom-right of the primary screen, inside the work area (clear of the
+  // taskbar/panel) — where people look for notifications, whichever screen
+  // the app itself is parked on.
+  const area = screen.getPrimaryDisplay().workArea;
   const clamped = Math.min(Math.round(height), area.height - 24);
   toastWindow.setBounds({
     x: area.x + area.width - TOAST_WIDTH - 12,
