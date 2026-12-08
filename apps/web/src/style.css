@@ -90,7 +90,7 @@ body[data-theme="wine"] {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 14px;
   padding: 10px 0;
   overflow-y: auto;
 }
@@ -138,16 +138,18 @@ body[data-theme="wine"] {
   border-radius: 50%;
 }
 
+/* A black ring sits between the picture and the coloured ring, so the green
+   reads as "online" even around a green or busy picture. */
 .rail-ava.online {
-  box-shadow: 0 0 0 2.5px var(--ok);
+  box-shadow: 0 0 0 2px #000, 0 0 0 4.5px var(--ok);
 }
 
 .rail-ava.active {
-  box-shadow: 0 0 0 2.5px var(--accent);
+  box-shadow: 0 0 0 2px #000, 0 0 0 4.5px var(--accent);
 }
 
 .rail-ava.online.active {
-  box-shadow: 0 0 0 2.5px var(--accent), 0 0 0 5px var(--ok);
+  box-shadow: 0 0 0 2px #000, 0 0 0 4.5px var(--accent), 0 0 0 7px var(--ok);
 }
 
 .rail-unread {
@@ -3023,13 +3025,15 @@ button.ghost.active {
 
 .online-dot {
   position: absolute;
-  right: -1px;
-  bottom: -1px;
-  width: 9px;
-  height: 9px;
+  right: -2px;
+  bottom: -2px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
   background: var(--ok);
-  border: 2px solid var(--panel);
+  /* Black, not the panel colour: the dot stays separate from the picture
+     on every theme and on hovered or selected rows. */
+  border: 2.5px solid #000;
 }
 
 .spoiler-hidden {
