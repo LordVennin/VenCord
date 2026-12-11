@@ -4346,8 +4346,16 @@ async function drainOutbound(): Promise<void> {
         // Leave the failed item queued for a Retry and surface the error
         // above the composer (module state, so re-renders keep it).
         uploadStatus = null;
+        // Say what was being sent and at which step, and never show an empty
+        // bar: some browser errors (a failed encryption, for one) carry a
+        // name but no message.
+        const step = item.stage === "queued" ? "preparing" : item.stage;
+        const what = item.kind === "file" ? item.file.name || "the file" : "the message";
+        const reason =
+          error instanceof Error ? error.message.trim() || error.name || "unknown error" : String(error || "unknown error");
+        failure = `Couldn't send ${what} (while ${step}): ${reason}`;
+        console.error("Send failed", { what, step, error });
         setPendingStage(item, "failed");
-        failure = error instanceof Error ? error.message : "Send failed.";
         break;
       }
     }
@@ -5393,8 +5401,8 @@ async function renderMain(): Promise<void> {
 
         storageLine.textContent = `${formatFileSize(usedBytes)} of ${formatFileSize(quotaBytes)} used · files up to ${formatFileSize(maxFileBytes)} · attachments expire after 14 days`;
       })
-      .catch(() => {
-        storageLine.textContent = "Could not load storage usage.";
+      .catch((error) => {
+        storageLine.textContent = `Could not load storage usage${error instanceof Error && error.message ? `: ${error.message}` : "."}`;
       });
 
     // --- Appearance ---------------------------------------------------------

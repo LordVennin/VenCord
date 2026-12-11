@@ -142,7 +142,11 @@ export class ApiClient {
     }
 
     this.absorbRefreshedToken(response);
-    const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    let unreadable = false;
+    const payload = (await response.json().catch(() => {
+      unreadable = true;
+      return {};
+    })) as Record<string, unknown>;
 
     if (!response.ok) {
       throw new ApiError(
@@ -151,6 +155,12 @@ export class ApiClient {
         typeof payload.message === "string" ? payload.message : `Request failed with status ${response.status}`,
         payload
       );
+    }
+
+    // A success whose body could not be read is not a success: treating it
+    // as an empty answer hid broken connections behind blank or "NaN" UI.
+    if (unreadable && response.status !== 204) {
+      throw new ApiError(response.status, "UNREADABLE_REPLY", `The server's reply to ${method} ${path.split("?")[0]} could not be read.`);
     }
 
     return payload as T;
@@ -618,6 +628,11 @@ export class ApiClient {
                 : `Upload failed: the server answered ${xhr.status}.`
             )
           );
+          return;
+        }
+
+        if (typeof payload.blobId !== "string") {
+          reject(new ApiError(xhr.status, "UNREADABLE_REPLY", "Upload failed: the server's reply could not be read."));
           return;
         }
 
