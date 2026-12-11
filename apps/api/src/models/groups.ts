@@ -14,6 +14,7 @@ export type Group = {
   creatorUsername: string;
   createdAt: string;
   members: string[]; // usernames, sorted
+  wallpaper: { updatedAt: string; options: WallpaperOptions } | null;
 };
 
 export class GroupValidationError extends Error {
@@ -42,6 +43,32 @@ export function validateGroupName(value: unknown): string {
   }
 
   return name;
+}
+
+// How a wallpaper is drawn. Every field is a bounded number or one of a
+// few words, so nothing free-form is stored or sent on to other members.
+export type WallpaperOptions = { dim: number; fade: number; blur: number; fit: "cover" | "contain" | "tile" };
+export const DEFAULT_WALLPAPER_OPTIONS: WallpaperOptions = { dim: 45, fade: 0, blur: 0, fit: "cover" };
+
+export function normalizeWallpaperOptions(value: unknown): WallpaperOptions {
+  const raw = value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  const bounded = (input: unknown, max: number, fallback: number) =>
+    typeof input === "number" && Number.isFinite(input) ? Math.min(max, Math.max(0, Math.round(input))) : fallback;
+
+  return {
+    dim: bounded(raw.dim, 90, DEFAULT_WALLPAPER_OPTIONS.dim),
+    fade: bounded(raw.fade, 100, DEFAULT_WALLPAPER_OPTIONS.fade),
+    blur: bounded(raw.blur, 20, DEFAULT_WALLPAPER_OPTIONS.blur),
+    fit: raw.fit === "contain" || raw.fit === "tile" ? raw.fit : "cover",
+  };
+}
+
+function parseWallpaperOptions(raw: string | null): WallpaperOptions {
+  try {
+    return normalizeWallpaperOptions(JSON.parse(raw ?? "{}"));
+  } catch {
+    return { ...DEFAULT_WALLPAPER_OPTIONS };
+  }
 }
 
 export class GroupRepository {
@@ -134,14 +161,15 @@ export class GroupRepository {
   listForUser(userId: string): Group[] {
     const rows = this.db
       .prepare(
-        `SELECT g.id, g.name, g.creator_user_id, cu.username AS creator_username, g.created_at
+        `SELECT g.id, g.name, g.creator_user_id, cu.username AS creator_username, g.created_at,
+                g.wallpaper_updated_at, g.wallpaper_options
          FROM groups g
          JOIN group_members gm ON gm.group_id = g.id
          LEFT JOIN users cu ON cu.id = g.creator_user_id
          WHERE gm.user_id = ?
          ORDER BY g.created_at DESC`
       )
-      .all(userId) as Array<{ id: string; name: string; creator_user_id: string; creator_username: string | null; created_at: string }>;
+      .all(userId) as Array<{ id: string; name: string; creator_user_id: string; creator_username: string | null; created_at: string; wallpaper_updated_at: string | null; wallpaper_options: string | null }>;
 
     const memberStatement = this.db.prepare(
       `SELECT u.username
@@ -158,6 +186,9 @@ export class GroupRepository {
       creatorUsername: row.creator_username ?? "",
       createdAt: row.created_at,
       members: (memberStatement.all(row.id) as Array<{ username: string }>).map((member) => member.username),
+      wallpaper: row.wallpaper_updated_at
+        ? { updatedAt: row.wallpaper_updated_at, options: parseWallpaperOptions(row.wallpaper_options) }
+        : null,
     }));
   }
 
@@ -184,5 +215,41 @@ export class GroupRepository {
     }
 
     return { bytes: Buffer.from(row.avatar), mimeType: row.avatar_type, updatedAt: row.avatar_updated_at };
+  }
+
+  // The shared wallpaper: any member may set it, every member sees it.
+  setWallpaper(groupId: string, bytes: Buffer | null, mimeType: string | null, now = new Date()): void {
+    if (bytes) {
+      this.db
+        .prepare("UPDATE groups SET wallpaper = ?, wallpaper_type = ?, wallpaper_updated_at = ? WHERE id = ?")
+        .run(bytes, mimeType, now.toISOString(), groupId.trim());
+    } else {
+      this.db
+        .prepare("UPDATE groups SET wallpaper = NULL, wallpaper_type = NULL, wallpaper_updated_at = NULL, wallpaper_options = NULL WHERE id = ?")
+        .run(groupId.trim());
+    }
+  }
+
+  // Returns false when the group has no wallpaper to apply options to.
+  setWallpaperOptions(groupId: string, options: WallpaperOptions): boolean {
+    return (
+      this.db
+        .prepare("UPDATE groups SET wallpaper_options = ? WHERE id = ? AND wallpaper IS NOT NULL")
+        .run(JSON.stringify(options), groupId.trim()).changes > 0
+    );
+  }
+
+  getWallpaper(groupId: string): { bytes: Buffer; mimeType: string; updatedAt: string } | null {
+    const row = this.db
+      .prepare("SELECT wallpaper, wallpaper_type, wallpaper_updated_at FROM groups WHERE id = ?")
+      .get(groupId.trim()) as
+      | { wallpaper: Uint8Array | null; wallpaper_type: string | null; wallpaper_updated_at: string | null }
+      | undefined;
+
+    if (!row?.wallpaper || !row.wallpaper_type || !row.wallpaper_updated_at) {
+      return null;
+    }
+
+    return { bytes: Buffer.from(row.wallpaper), mimeType: row.wallpaper_type, updatedAt: row.wallpaper_updated_at };
   }
 }

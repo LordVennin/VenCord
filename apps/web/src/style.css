@@ -3585,14 +3585,15 @@ body[data-shell="rail"] .typing-line {
   font-size: 13px;
 }
 
-.chat-wallpaper-dim-row {
-  display: flex;
+.chat-wallpaper-option {
+  display: grid;
+  grid-template-columns: 90px minmax(0, 1fr);
   align-items: center;
   gap: 10px;
 }
 
-.chat-wallpaper-dim-row input {
-  flex: 1;
+.chat-wallpaper-option[hidden] {
+  display: none;
 }
 
 /* ---------------------------------------------------------------------------

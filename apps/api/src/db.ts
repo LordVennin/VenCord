@@ -222,6 +222,15 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     db.exec("ALTER TABLE groups ADD COLUMN avatar_updated_at TEXT;");
   }
 
+  // Shared group wallpaper: one image plus its display options (JSON),
+  // same trust boundary as the group picture.
+  if (!groupColumns.some((column) => column.name === "wallpaper")) {
+    db.exec("ALTER TABLE groups ADD COLUMN wallpaper BLOB;");
+    db.exec("ALTER TABLE groups ADD COLUMN wallpaper_type TEXT;");
+    db.exec("ALTER TABLE groups ADD COLUMN wallpaper_updated_at TEXT;");
+    db.exec("ALTER TABLE groups ADD COLUMN wallpaper_options TEXT;");
+  }
+
   // Friendships: the consent layer for who may contact whom. One row per
   // pair (lower user id first); pending = an open request from requested_by.
   db.exec(`

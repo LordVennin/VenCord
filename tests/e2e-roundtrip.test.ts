@@ -1832,6 +1832,55 @@ test("group identity: any member renames and re-pictures; outsiders get 404", as
     headers: { Authorization: `Bearer ${wren.token}` },
   });
   assert.equal(outsiderAvatar.status, 404);
+
+  // Shared wallpaper: any member sets it, every member reads it and its
+  // options; options are clamped; outsiders get 404 on every verb.
+  type WallpaperView = { id: string; wallpaper: { updatedAt: string; options: Record<string, unknown> } | null };
+  const wallpaperOf = async (actor: typeof vic) =>
+    ((await actor.api.request("GET", "/groups")).groups as WallpaperView[]).find((group) => group.id === groupId)?.wallpaper;
+  assert.equal(await wallpaperOf(ursula), null);
+  const optionsEarly = await fetch(`${API_BASE}/groups/${groupId}/wallpaper/options`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${vic.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ dim: 10 }),
+  });
+  assert.equal(optionsEarly.status, 404);
+  const mislabelled = await fetch(`${API_BASE}/groups/${groupId}/wallpaper`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${vic.token}`, "Content-Type": "image/png" },
+    body: new TextEncoder().encode("<html><script>alert(1)</script>"),
+  });
+  assert.equal(mislabelled.status, 400);
+  const wallpaperUpload = await fetch(`${API_BASE}/groups/${groupId}/wallpaper`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${vic.token}`, "Content-Type": "image/png" },
+    body: pictureBytes,
+  });
+  assert.equal(wallpaperUpload.status, 200);
+  await vic.api.request("PUT", `/groups/${groupId}/wallpaper/options`, { dim: 500, fade: 35, blur: -3, fit: "url(evil)" });
+  assert.deepEqual((await wallpaperOf(ursula))?.options, { dim: 90, fade: 35, blur: 0, fit: "cover" });
+  const wallpaperRead = await fetch(`${API_BASE}/groups/${groupId}/wallpaper`, {
+    headers: { Authorization: `Bearer ${ursula.token}` },
+  });
+  assert.equal(wallpaperRead.status, 200);
+  assert.deepEqual(new Uint8Array(await wallpaperRead.arrayBuffer()), pictureBytes);
+
+  for (const [method, path, body] of [
+    ["GET", "wallpaper", undefined],
+    ["PUT", "wallpaper", pictureBytes],
+    ["PUT", "wallpaper/options", JSON.stringify({ dim: 0 })],
+    ["DELETE", "wallpaper", undefined],
+  ] as const) {
+    const outsider = await fetch(`${API_BASE}/groups/${groupId}/${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${wren.token}`, "Content-Type": typeof body === "string" ? "application/json" : "image/png" },
+      body,
+    });
+    assert.equal(outsider.status, 404, `outsider ${method} ${path}`);
+  }
+
+  await ursula.api.request("DELETE", `/groups/${groupId}/wallpaper`);
+  assert.equal(await wallpaperOf(vic), null);
 });
 
 test("presence: online means a live event stream, visible to friends only", async () => {

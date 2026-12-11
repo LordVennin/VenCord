@@ -9,7 +9,10 @@ export type ApiGroup = {
   creatorUsername: string;
   createdAt: string;
   members: string[];
+  wallpaper?: { updatedAt: string; options: WallpaperOptions } | null;
 };
+
+export type WallpaperOptions = { dim: number; fade: number; blur: number; fit: "cover" | "contain" | "tile" };
 
 export type GroupRecipient = { username: string; devices: Array<{ id: string; hasBundle: boolean }> };
 
@@ -289,6 +292,48 @@ export class ApiClient {
 
   async fetchGroupAvatar(groupId: string): Promise<Blob | null> {
     const response = await fetch(`/api/groups/${encodeURIComponent(groupId)}/avatar`, {
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    return response.blob();
+  }
+
+  async setGroupWallpaper(groupId: string, bytes: Blob): Promise<void> {
+    const response = await fetch(`/api/groups/${encodeURIComponent(groupId)}/wallpaper`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": bytes.type || "image/webp",
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+      body: bytes,
+    });
+
+    this.absorbRefreshedToken(response);
+
+    if (!response.ok) {
+      const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      throw new ApiError(
+        response.status,
+        typeof payload.code === "string" ? payload.code : "UPLOAD_FAILED",
+        typeof payload.message === "string" ? payload.message : "Could not upload the wallpaper."
+      );
+    }
+  }
+
+  setGroupWallpaperOptions(groupId: string, options: WallpaperOptions): Promise<{ options: WallpaperOptions }> {
+    return this.request("PUT", `/groups/${encodeURIComponent(groupId)}/wallpaper/options`, options);
+  }
+
+  deleteGroupWallpaper(groupId: string): Promise<{ ok: boolean }> {
+    return this.request("DELETE", `/groups/${encodeURIComponent(groupId)}/wallpaper`);
+  }
+
+  async fetchGroupWallpaper(groupId: string): Promise<Blob | null> {
+    const response = await fetch(`/api/groups/${encodeURIComponent(groupId)}/wallpaper`, {
       headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
     });
 

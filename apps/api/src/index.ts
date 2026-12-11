@@ -41,7 +41,7 @@ import {
 import { fetchLiveRooms, loadCallsConfig, mintCallToken, roomForDm, roomForGroup, type LiveRoom } from "./calls.ts";
 import { PushService, PushValidationError, validatePushSubscription } from "./push.ts";
 import { MuteRepository, MuteValidationError, parseMuteUntil, validateConversationKey } from "./models/mutes.ts";
-import { GroupRepository, GroupValidationError, MAX_GROUP_MEMBERS, validateGroupName } from "./models/groups.ts";
+import { GroupRepository, GroupValidationError, MAX_GROUP_MEMBERS, normalizeWallpaperOptions, validateGroupName } from "./models/groups.ts";
 import { FriendRepository, FriendValidationError } from "./models/friends.ts";
 import { resolveDatabasePath } from "./db.ts";
 import { dirname } from "node:path";
@@ -263,6 +263,9 @@ const AVATAR_UPLOADS_PER_HOUR = envLimit("RATE_LIMIT_AVATAR_UPLOADS_PER_HOUR", 1
 // the expected size.
 const MAX_AVATAR_BYTES = 256 * 1024;
 const MAX_BANNER_BYTES = 1024 * 1024;
+const MAX_WALLPAPER_BYTES = 2 * 1024 * 1024;
+const WALLPAPER_UPLOADS_PER_HOUR = envLimit("RATE_LIMIT_WALLPAPER_UPLOADS_PER_HOUR", 20);
+const WALLPAPER_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 const MAX_BIO_LENGTH = 400;
 const MAX_PROFILE_FIELDS = 4;
 const MAX_FIELD_LABEL_LENGTH = 24;
@@ -1657,6 +1660,94 @@ route("GET", "/groups/:groupId/avatar", ({ req, res, params }) => {
     "Cache-Control": "private, no-cache",
   });
   res.end(avatar.bytes);
+});
+
+// Shared group wallpaper: any member sets it, every member's chat shows it.
+// Like the group picture it is plain server-side data, not end-to-end
+// encrypted; display options are bounded numbers, never free text.
+route("PUT", "/groups/:groupId/wallpaper", async ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+  requireMembership(groupId, session.userId);
+  takeRateLimit(`wallpaper:${session.userId}`, WALLPAPER_UPLOADS_PER_HOUR, 60 * 60 * 1000);
+  const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+
+  if (!WALLPAPER_MIME_TYPES.has(mimeType)) {
+    throw new HttpError(400, "UNSUPPORTED_WALLPAPER_TYPE", "Wallpapers must be PNG, JPEG, or WebP.");
+  }
+
+  const bytes = await readRawBody(req, MAX_WALLPAPER_BYTES);
+
+  if (bytes.length === 0) {
+    throw new HttpError(400, "EMPTY_WALLPAPER", "Wallpaper body is empty.");
+  }
+
+  requireImageBytes(bytes, mimeType, "wallpaper");
+  groups.setWallpaper(groupId, bytes, mimeType);
+  notifyGroupMembers(groupId);
+  sendJson(res, 200, { ok: true });
+});
+
+route("PUT", "/groups/:groupId/wallpaper/options", async ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+  requireMembership(groupId, session.userId);
+  const options = normalizeWallpaperOptions(asRecord(await readJsonBody(req)));
+
+  if (!groups.setWallpaperOptions(groupId, options)) {
+    throw new HttpError(404, "NO_WALLPAPER", "This group has no wallpaper yet.");
+  }
+
+  notifyGroupMembers(groupId);
+  sendJson(res, 200, { options });
+});
+
+route("DELETE", "/groups/:groupId/wallpaper", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+  requireMembership(groupId, session.userId);
+  groups.setWallpaper(groupId, null, null);
+  notifyGroupMembers(groupId);
+  sendJson(res, 200, { ok: true });
+});
+
+route("GET", "/groups/:groupId/wallpaper", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+  requireMembership(groupId, session.userId);
+  const wallpaper = groups.getWallpaper(groupId);
+
+  if (!wallpaper) {
+    throw new HttpError(404, "NO_WALLPAPER", "No wallpaper set.");
+  }
+
+  res.writeHead(200, {
+    "Content-Type": wallpaper.mimeType,
+    "Content-Length": wallpaper.bytes.length,
+    "Cache-Control": "private, no-cache",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(wallpaper.bytes);
 });
 
 // The fan-out target list: every other member's active, bundled devices in

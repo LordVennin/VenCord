@@ -3,6 +3,7 @@ import {
   ApiError,
   type ApiDevice,
   type ApiGroup,
+  type WallpaperOptions,
   type ApiUser,
   type EmoteSummary,
   type FriendState,
@@ -957,7 +958,12 @@ function openMessageMenu(
 async function deleteChatLocally(key: string): Promise<void> {
   await store?.deleteValue(`history:${key}`);
   await clearChatSound(key);
-  await clearChatWallpaper(key);
+
+  // A group's wallpaper is shared with the other members; only a private
+  // one goes with the chat.
+  if (!isGroupKey(key)) {
+    await clearChatWallpaper(key);
+  }
   delete conversationMeta[key];
   await store?.setValue("conversationMeta", conversationMeta);
   updateUnreadIndicators();
@@ -2975,13 +2981,122 @@ async function clearChatSound(key: string): Promise<void> {
 }
 
 // --- Per-conversation wallpaper ---------------------------------------------
-// A picture behind one chat's messages, on this device only. It is scaled
-// down and re-encoded here, so the stored copy carries no metadata.
-type ChatWallpaper = { url: string; dim: number };
+// A picture behind a chat's messages. For a one-to-one chat it lives on this
+// device only. For a group it is shared: stored on the server next to the
+// group picture, so every member sees the same wallpaper and options.
+// Either way the image is scaled down and re-encoded here first, so the
+// stored copy carries no metadata.
+type ChatWallpaper = { blob: Blob; url: string; options: WallpaperOptions; version: string; blurred?: { amount: number; url: string } };
+type StoredWallpaper = { bytes: ArrayBuffer; mimeType: string; dim?: number; fade?: number; blur?: number; fit?: string };
 const chatWallpapers = new Map<string, ChatWallpaper | null>();
-const CHAT_WALLPAPER_DEFAULT_DIM = 45;
+const DEFAULT_WALLPAPER_OPTIONS: WallpaperOptions = { dim: 45, fade: 0, blur: 0, fit: "cover" };
+
+function normalizeWallpaperOptions(raw: Partial<Record<keyof WallpaperOptions, unknown>> | null | undefined): WallpaperOptions {
+  const bounded = (input: unknown, max: number, fallback: number) =>
+    typeof input === "number" && Number.isFinite(input) ? Math.min(max, Math.max(0, Math.round(input))) : fallback;
+
+  return {
+    dim: bounded(raw?.dim, 90, DEFAULT_WALLPAPER_OPTIONS.dim),
+    fade: bounded(raw?.fade, 100, DEFAULT_WALLPAPER_OPTIONS.fade),
+    blur: bounded(raw?.blur, 20, DEFAULT_WALLPAPER_OPTIONS.blur),
+    fit: raw?.fit === "contain" || raw?.fit === "tile" ? raw.fit : "cover",
+  };
+}
+
+// Blur is baked into a second, in-memory copy of the picture: the wallpaper
+// is a CSS background of the scrolling message list, which cannot be
+// filtered on its own. Browsers without canvas filters skip the blur.
+function canvasBlurSupported(): boolean {
+  const context = document.createElement("canvas").getContext("2d");
+  return Boolean(context && typeof context.filter === "string");
+}
+
+async function ensureWallpaperBlur(wallpaper: ChatWallpaper): Promise<void> {
+  const amount = wallpaper.options.blur;
+
+  if (wallpaper.blurred && wallpaper.blurred.amount !== amount) {
+    URL.revokeObjectURL(wallpaper.blurred.url);
+    wallpaper.blurred = undefined;
+  }
+
+  if (amount <= 0 || wallpaper.blurred || !canvasBlurSupported()) {
+    return;
+  }
+
+  try {
+    const bitmap = await createImageBitmap(wallpaper.blob);
+    // A blurred picture needs few pixels; half size keeps this instant.
+    const scale = Math.min(1, 960 / bitmap.width);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext("2d")!;
+    const radius = amount * scale;
+    context.filter = `blur(${radius}px)`;
+    // Drawn slightly oversize so the blur has no transparent rim.
+    context.drawImage(bitmap, -radius * 2, -radius * 2, canvas.width + radius * 4, canvas.height + radius * 4);
+    bitmap.close();
+    const blob = await new Promise<Blob | null>((resolveBlob) => canvas.toBlob(resolveBlob, "image/webp", 0.8));
+
+    if (blob && wallpaper.options.blur === amount) {
+      wallpaper.blurred = { amount, url: URL.createObjectURL(blob) };
+    }
+  } catch {
+    // the sharp picture still shows
+  }
+}
+
+function forgetWallpaper(key: string): void {
+  const previous = chatWallpapers.get(key);
+
+  if (previous) {
+    URL.revokeObjectURL(previous.url);
+
+    if (previous.blurred) {
+      URL.revokeObjectURL(previous.blurred.url);
+    }
+  }
+
+  chatWallpapers.delete(key);
+}
 
 async function chatWallpaper(key: string): Promise<ChatWallpaper | null> {
+  const group = groupForKey(key);
+
+  if (group) {
+    const shared = group.wallpaper ?? null;
+    const cached = chatWallpapers.get(key);
+
+    if (!shared) {
+      forgetWallpaper(key);
+      return null;
+    }
+
+    // Same picture as last time: only the options can have moved.
+    if (cached && cached.version === shared.updatedAt) {
+      cached.options = normalizeWallpaperOptions(shared.options);
+      await ensureWallpaperBlur(cached);
+      return cached;
+    }
+
+    const blob = await api.fetchGroupWallpaper(group.id).catch(() => null);
+
+    if (!blob) {
+      return cached ?? null;
+    }
+
+    forgetWallpaper(key);
+    const fresh: ChatWallpaper = {
+      blob,
+      url: URL.createObjectURL(blob),
+      options: normalizeWallpaperOptions(shared.options),
+      version: shared.updatedAt,
+    };
+    await ensureWallpaperBlur(fresh);
+    chatWallpapers.set(key, fresh);
+    return fresh;
+  }
+
   if (chatWallpapers.has(key)) {
     return chatWallpapers.get(key) ?? null;
   }
@@ -2989,10 +3104,12 @@ async function chatWallpaper(key: string): Promise<ChatWallpaper | null> {
   let found: ChatWallpaper | null = null;
 
   try {
-    const stored = await store?.getValue<{ bytes: ArrayBuffer; mimeType: string; dim: number }>(`wallpaper:${key}`);
+    const stored = await store?.getValue<StoredWallpaper>(`wallpaper:${key}`);
 
     if (stored) {
-      found = { url: URL.createObjectURL(new Blob([stored.bytes], { type: stored.mimeType })), dim: stored.dim };
+      const blob = new Blob([stored.bytes], { type: stored.mimeType });
+      found = { blob, url: URL.createObjectURL(blob), options: normalizeWallpaperOptions(stored), version: "local" };
+      await ensureWallpaperBlur(found);
     }
   } catch {
     found = null;
@@ -3002,7 +3119,11 @@ async function chatWallpaper(key: string): Promise<ChatWallpaper | null> {
   return found;
 }
 
-async function saveChatWallpaper(key: string, file: File, dim: number): Promise<void> {
+// Scales a picked picture down and re-encodes it, stepping the quality
+// down until it fits the size the server accepts for shared wallpapers.
+const WALLPAPER_MAX_BYTES = 2 * 1024 * 1024;
+
+async function prepareWallpaper(file: File): Promise<Blob> {
   let bitmap: ImageBitmap;
 
   try {
@@ -3017,55 +3138,108 @@ async function saveChatWallpaper(key: string, file: File, dim: number): Promise<
   canvas.height = Math.max(1, Math.round(bitmap.height * scale));
   canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   bitmap.close();
-  const blob = await new Promise<Blob | null>((resolveBlob) => canvas.toBlob(resolveBlob, "image/webp", 0.82));
 
-  if (!blob) {
-    throw new Error("Couldn't prepare that image.");
+  for (const quality of [0.82, 0.7, 0.55, 0.4]) {
+    const blob = await new Promise<Blob | null>((resolveBlob) => canvas.toBlob(resolveBlob, "image/webp", quality));
+
+    if (blob && blob.size <= WALLPAPER_MAX_BYTES) {
+      return blob;
+    }
   }
 
-  await store?.setValue(`wallpaper:${key}`, { bytes: await blob.arrayBuffer(), mimeType: blob.type, dim });
-  const previous = chatWallpapers.get(key);
-
-  if (previous) {
-    URL.revokeObjectURL(previous.url);
-  }
-
-  chatWallpapers.set(key, { url: URL.createObjectURL(blob), dim });
+  throw new Error("Couldn't shrink that image enough — try a simpler one.");
 }
 
-async function setChatWallpaperDim(key: string, dim: number): Promise<void> {
-  const current = chatWallpapers.get(key);
-  const stored = await store?.getValue<{ bytes: ArrayBuffer; mimeType: string; dim: number }>(`wallpaper:${key}`);
+async function saveChatWallpaper(key: string, file: File, options: WallpaperOptions): Promise<void> {
+  const blob = await prepareWallpaper(file);
+  const group = groupForKey(key);
 
-  if (!current || !stored) {
+  if (group) {
+    await api.setGroupWallpaper(group.id, blob);
+    await api.setGroupWallpaperOptions(group.id, options);
+    await refreshGroups();
     return;
   }
 
-  current.dim = dim;
-  await store?.setValue(`wallpaper:${key}`, { ...stored, dim });
+  await store?.setValue(`wallpaper:${key}`, { bytes: await blob.arrayBuffer(), mimeType: blob.type, ...options });
+  forgetWallpaper(key);
+}
+
+// Updates the picture already on screen; `persist` is false while a slider
+// is still being dragged, so a group is not re-synced on every tick.
+async function setChatWallpaperOptions(key: string, options: WallpaperOptions, persist: boolean): Promise<void> {
+  const current = chatWallpapers.get(key);
+
+  if (!current) {
+    return;
+  }
+
+  current.options = options;
+  await ensureWallpaperBlur(current);
+
+  if (!persist) {
+    return;
+  }
+
+  const group = groupForKey(key);
+
+  if (group) {
+    await api.setGroupWallpaperOptions(group.id, options);
+
+    if (group.wallpaper) {
+      group.wallpaper.options = options;
+    }
+
+    return;
+  }
+
+  const stored = await store?.getValue<StoredWallpaper>(`wallpaper:${key}`);
+
+  if (stored) {
+    await store?.setValue(`wallpaper:${key}`, { bytes: stored.bytes, mimeType: stored.mimeType, ...options });
+  }
 }
 
 async function clearChatWallpaper(key: string): Promise<void> {
-  const previous = chatWallpapers.get(key);
+  const group = groupForKey(key);
 
-  if (previous) {
-    URL.revokeObjectURL(previous.url);
+  if (group) {
+    await api.deleteGroupWallpaper(group.id);
+    await refreshGroups();
+  } else {
+    await store?.deleteValue(`wallpaper:${key}`);
   }
 
-  chatWallpapers.set(key, null);
-  await store?.deleteValue(`wallpaper:${key}`);
+  forgetWallpaper(key);
 }
 
+// Layers, top to bottom: edge fade (two gradients into the page colour),
+// the darkening shade, then the picture.
 function paintChatWallpaper(target: HTMLElement, wallpaper: ChatWallpaper | null): void {
   target.classList.toggle("has-wallpaper", Boolean(wallpaper));
 
   if (!wallpaper) {
-    target.style.removeProperty("background-image");
+    for (const property of ["background-image", "background-size", "background-repeat", "background-position"]) {
+      target.style.removeProperty(property);
+    }
+
     return;
   }
 
-  const shade = `rgba(0, 0, 0, ${Math.min(90, Math.max(0, wallpaper.dim)) / 100})`;
-  target.style.backgroundImage = `linear-gradient(${shade}, ${shade}), url("${wallpaper.url}")`;
+  const { dim, fade, blur, fit } = wallpaper.options;
+  const shade = `rgba(0, 0, 0, ${dim / 100})`;
+  // At 100 the fade reaches 40% in from each edge.
+  const reach = (fade * 0.4).toFixed(1);
+  const far = (100 - fade * 0.4).toFixed(1);
+  const edge = (direction: string) =>
+    `linear-gradient(${direction}, var(--bg) 0%, transparent ${reach}%, transparent ${far}%, var(--bg) 100%)`;
+  const picture = blur > 0 && wallpaper.blurred?.amount === blur ? wallpaper.blurred.url : wallpaper.url;
+  const size = fit === "contain" ? "contain" : fit === "tile" ? "320px auto" : "cover";
+
+  target.style.backgroundImage = `${edge("to bottom")}, ${edge("to right")}, linear-gradient(${shade}, ${shade}), url("${picture}")`;
+  target.style.backgroundSize = `auto, auto, auto, ${size}`;
+  target.style.backgroundRepeat = `no-repeat, no-repeat, no-repeat, ${fit === "tile" ? "repeat" : "no-repeat"}`;
+  target.style.backgroundPosition = "center";
 }
 
 // A small centred dialog for the per-chat options. Escape, Close or a click
@@ -3177,23 +3351,41 @@ function openChatSoundDialog(peer: ApiUser): void {
 
 function openChatWallpaperDialog(peer: ApiUser): void {
   const key = peer.username;
+  const shared = isGroupKey(key);
 
   openAppDialog(`Wallpaper — ${peer.displayName}`, () => {
     const status = el("div", { class: "meta chat-wallpaper-status" });
     const fileInput = el("input", { type: "file", accept: "image/*", hidden: "true", class: "chat-wallpaper-file" }) as HTMLInputElement;
     const chooseButton = el("button", { class: "ghost" }, "Choose image");
     const removeButton = el("button", { class: "ghost danger-text chat-wallpaper-remove" }, "Remove");
-    const dimSlider = el("input", { type: "range", min: "0", max: "90", step: "5", class: "chat-wallpaper-dim" }) as HTMLInputElement;
+    const slider = (className: string, max: number, step: number) =>
+      el("input", { type: "range", min: "0", max: String(max), step: String(step), class: className }) as HTMLInputElement;
+    const dimSlider = slider("chat-wallpaper-dim", 90, 5);
+    const fadeSlider = slider("chat-wallpaper-fade", 100, 5);
+    const blurSlider = slider("chat-wallpaper-blur", 20, 1);
+    const fitSelect = el(
+      "select",
+      { class: "chat-wallpaper-fit" },
+      el("option", { value: "cover" }, "Fill"),
+      el("option", { value: "contain" }, "Fit whole image"),
+      el("option", { value: "tile" }, "Tile")
+    ) as HTMLSelectElement;
+    const blurRow = el("label", { class: "meta chat-wallpaper-option" }, "Blur", blurSlider);
+    blurRow.hidden = !canvasBlurSupported();
     const preview = el("div", { class: "chat-wallpaper-preview" });
+    const controls = [dimSlider, fadeSlider, blurSlider, fitSelect];
+    const chosen = (): WallpaperOptions =>
+      normalizeWallpaperOptions({
+        dim: Number(dimSlider.value),
+        fade: Number(fadeSlider.value),
+        blur: Number(blurSlider.value),
+        fit: fitSelect.value,
+      });
     // The open chat repaints in place: a full re-render per slider tick
-    // would be wasteful and would close nothing but flicker everything.
-    const repaint = async () => {
-      const wallpaper = await chatWallpaper(key);
+    // would be wasteful and would flicker everything.
+    const paint = (wallpaper: ChatWallpaper | null) => {
       paintChatWallpaper(preview, wallpaper);
       preview.textContent = wallpaper ? "" : "No wallpaper";
-      removeButton.hidden = !wallpaper;
-      dimSlider.disabled = !wallpaper;
-      dimSlider.value = String(wallpaper?.dim ?? CHAT_WALLPAPER_DEFAULT_DIM);
 
       if (activePeer?.username === key) {
         const list = document.querySelector<HTMLElement>(".messages");
@@ -3203,8 +3395,31 @@ function openChatWallpaperDialog(peer: ApiUser): void {
         }
       }
     };
+    const load = async () => {
+      const wallpaper = await chatWallpaper(key);
+      const options = wallpaper?.options ?? DEFAULT_WALLPAPER_OPTIONS;
+      dimSlider.value = String(options.dim);
+      fadeSlider.value = String(options.fade);
+      blurSlider.value = String(options.blur);
+      fitSelect.value = options.fit;
+      removeButton.hidden = !wallpaper;
 
-    void repaint();
+      for (const control of controls) {
+        control.disabled = !wallpaper;
+      }
+
+      paint(wallpaper);
+    };
+    const failed = (fallback: string) => (error: unknown) => {
+      status.textContent = error instanceof Error ? error.message : fallback;
+    };
+    const applyOptions = (persist: boolean) => {
+      void setChatWallpaperOptions(key, chosen(), persist)
+        .then(() => paint(chatWallpapers.get(key) ?? null))
+        .catch(failed("Could not save that."));
+    };
+
+    void load();
     chooseButton.addEventListener("click", () => fileInput.click());
     fileInput.addEventListener("change", () => {
       const file = fileInput.files?.[0];
@@ -3214,29 +3429,41 @@ function openChatWallpaperDialog(peer: ApiUser): void {
         return;
       }
 
-      status.textContent = "Preparing…";
-      void saveChatWallpaper(key, file, Number(dimSlider.value))
+      status.textContent = shared ? "Uploading…" : "Preparing…";
+      void saveChatWallpaper(key, file, chosen())
         .then(async () => {
           status.textContent = "";
-          await repaint();
+          await load();
         })
-        .catch((error) => {
-          status.textContent = error instanceof Error ? error.message : "Could not use that image.";
-        });
+        .catch(failed("Could not use that image."));
     });
-    dimSlider.addEventListener("input", () => {
-      void setChatWallpaperDim(key, Number(dimSlider.value)).then(repaint);
-    });
+
+    for (const control of [dimSlider, fadeSlider, blurSlider]) {
+      // Dragging previews; letting go saves (and, for a group, syncs).
+      control.addEventListener("input", () => applyOptions(false));
+      control.addEventListener("change", () => applyOptions(true));
+    }
+
+    fitSelect.addEventListener("change", () => applyOptions(true));
     removeButton.addEventListener("click", () => {
-      void clearChatWallpaper(key).then(repaint);
+      void clearChatWallpaper(key).then(load).catch(failed("Could not remove the wallpaper."));
     });
 
     return [
       preview,
       el("div", { class: "profile-row" }, chooseButton, removeButton, fileInput),
-      el("label", { class: "meta chat-wallpaper-dim-row" }, "Darken", dimSlider),
+      el("label", { class: "meta chat-wallpaper-option" }, "Darken", dimSlider),
+      el("label", { class: "meta chat-wallpaper-option" }, "Fade edges", fadeSlider),
+      blurRow,
+      el("label", { class: "meta chat-wallpaper-option" }, "Layout", fitSelect),
       status,
-      el("div", { class: "meta" }, "Only on this device. The image is never uploaded."),
+      el(
+        "div",
+        { class: "meta" },
+        shared
+          ? "Shared: everyone in this group sees this wallpaper and these settings, and any member can change them. It is stored on the Venpoint server like the group picture, not end-to-end encrypted."
+          : "Only on this device. The image is never uploaded."
+      ),
     ];
   });
 }
