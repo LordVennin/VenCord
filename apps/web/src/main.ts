@@ -1073,12 +1073,8 @@ function buildPinnedPanel(history: HistoryEntry[]): HTMLElement {
       el("span", { class: "meta" }, new Date(entry.at).toLocaleDateString())
     );
     row.addEventListener("click", () => {
-      const target = entry.id ? document.querySelector<HTMLElement>(`[data-mid="${entry.id}"]`) : null;
-
-      if (target) {
-        target.scrollIntoView({ block: "center", behavior: "smooth" });
-        target.classList.add("flash");
-        window.setTimeout(() => target.classList.remove("flash"), 1400);
+      if (entry.id) {
+        revealMessage(entry.id);
       }
     });
     panel.append(row);
@@ -5226,6 +5222,80 @@ function updateStatusline(): void {
 // the new one — otherwise every inbound message would yank the user around.
 let lastRenderedPeerUsername: string | null = null;
 
+// ---------------------------------------------------------------------------
+// Rendering window: an open chat draws only its latest messages, plus older
+// ones as the reader scrolls up, instead of its whole history on every
+// redraw. The window's first message is remembered by reference, so new
+// messages arriving while someone reads further up do not shift what they
+// are looking at; back at the bottom, the window trims to its usual size.
+// ---------------------------------------------------------------------------
+const CHAT_WINDOW = 60;
+// How close to the top (px) scrolling gets before older messages load.
+const CHAT_WINDOW_LOAD_AT = 600;
+let chatWindow: { key: string; startRef: string } | null = null;
+// After loading older messages, the reader stays where they were: the
+// distance from the bottom of the list is put back.
+let chatWindowAnchor: { key: string; fromBottom: number } | null = null;
+// A message to scroll to once it has been drawn (a pinned row or a quote
+// pointing outside the window).
+let pendingReveal: string | null = null;
+let renderedHistory: { key: string; entries: HistoryEntry[] } | null = null;
+
+function flashMessage(target: HTMLElement): void {
+  target.scrollIntoView({ block: "center", behavior: "smooth" });
+  target.classList.add("flash");
+  window.setTimeout(() => target.classList.remove("flash"), 1400);
+}
+
+// Scrolls to a message, drawing older history first when it is outside the
+// window. False when this device does not have that message.
+function revealMessage(id: string): boolean {
+  const target = document.querySelector<HTMLElement>(`[data-mid="${CSS.escape(id)}"]`);
+
+  if (target) {
+    flashMessage(target);
+    return true;
+  }
+
+  const entries = renderedHistory?.entries ?? [];
+  const index = entries.findIndex((entry) => entry.id === id);
+
+  if (!renderedHistory || index < 0) {
+    return false;
+  }
+
+  chatWindow = { key: renderedHistory.key, startRef: historyRef(entries[Math.max(0, index - 10)]) };
+  pendingReveal = id;
+  void renderMain();
+  return true;
+}
+
+// Effects animate only while on screen (with a margin): an animated filter
+// costs a repaint every frame, and a long chat can hold dozens of them.
+let effectObserver: IntersectionObserver | null = null;
+
+function watchEffectVisibility(list: HTMLElement): void {
+  effectObserver?.disconnect();
+
+  if (typeof IntersectionObserver === "undefined") {
+    return;
+  }
+
+  effectObserver = new IntersectionObserver(
+    (records) => {
+      for (const record of records) {
+        record.target.classList.toggle("fx-offscreen", !record.isIntersecting);
+      }
+    },
+    { root: list, rootMargin: "300px 0px" }
+  );
+
+  for (const node of list.querySelectorAll('[class*="fx-ava-"], [class*="fx-bub-"]')) {
+    node.classList.add("fx-offscreen");
+    effectObserver.observe(node);
+  }
+}
+
 function captureUiState() {
   const list = document.querySelector<HTMLDivElement>(".messages");
   const composer = document.querySelector<HTMLTextAreaElement>(".composer textarea");
@@ -6044,7 +6114,11 @@ async function renderMain(): Promise<void> {
       setEffectClass(effectPreviewAvatar, "fx-ava", avatarEffectSelect.value || null, myAccent);
       setEffectClass(effectPreviewBubble, "fx-bub", bubbleEffectSelect.value || null, myAccent);
     };
+    // Set once the user picks something, so a slower profile load cannot
+    // put the old values back over their choice.
+    let effectsTouched = false;
     const saveEffects = () => {
+      effectsTouched = true;
       refreshEffectPreview();
       void api
         .setEffects(avatarEffectSelect.value || null, bubbleEffectSelect.value || null)
@@ -6238,9 +6312,11 @@ async function renderMain(): Promise<void> {
       .getMyProfile()
       .then(({ statusText, bio, accentColor, fields, appearOffline, avatarEffect, bubbleEffect }) => {
         appearOfflineToggle.checked = Boolean(appearOffline);
-        myEffects = { avatar: avatarEffect ?? null, bubble: bubbleEffect ?? null };
-        avatarEffectSelect.value = myEffects.avatar ?? "";
-        bubbleEffectSelect.value = myEffects.bubble ?? "";
+        if (!effectsTouched) {
+          myEffects = { avatar: avatarEffect ?? null, bubble: bubbleEffect ?? null };
+          avatarEffectSelect.value = myEffects.avatar ?? "";
+          bubbleEffectSelect.value = myEffects.bubble ?? "";
+        }
         myAppearOffline = Boolean(appearOffline);
 
         if (bio && !bioInput.value) {
@@ -7025,13 +7101,7 @@ async function renderMain(): Promise<void> {
         );
         quote.addEventListener("click", (event) => {
           event.stopPropagation();
-          const target = quoted.id ? document.querySelector<HTMLElement>(`[data-mid="${quoted.id}"]`) : null;
-
-          if (target) {
-            target.scrollIntoView({ block: "center", behavior: "smooth" });
-            target.classList.add("flash");
-            window.setTimeout(() => target.classList.remove("flash"), 1400);
-          } else {
+          if (!quoted.id || !revealMessage(quoted.id)) {
             quoteNote.textContent = " — original message isn't on this device";
             window.setTimeout(() => {
               quoteNote.textContent = "";
@@ -7349,7 +7419,50 @@ async function renderMain(): Promise<void> {
         ? `${item.direction}|${item.sender ?? ""}|${item.attachment.album.id}`
         : null;
 
-    for (let position = 0; position < history.length; position += 1) {
+    // Which part of the history to draw (see CHAT_WINDOW). Search looks at
+    // the drawn bubbles, so an open search draws everything.
+    const windowKey = activePeer.username;
+    const switchingChat = lastRenderedPeerUsername !== windowKey;
+    let windowStart = Math.max(0, history.length - CHAT_WINDOW);
+
+    if (chatSearchOpen) {
+      windowStart = 0;
+    } else if (!switchingChat && chatWindow?.key === windowKey) {
+      const kept = history.findIndex((item) => historyRef(item) === chatWindow!.startRef);
+      const atBottom = !uiState.scroll || uiState.scroll.atBottom;
+
+      // Keep what the reader scrolled up to, unless they are back at the
+      // bottom with far more than a window drawn.
+      if (kept >= 0 && !(atBottom && !pendingReveal && history.length - kept > CHAT_WINDOW * 2)) {
+        windowStart = Math.min(kept, windowStart);
+      }
+    }
+
+    // Opening onto unread messages draws from where they start. Only when
+    // the divider is new: afterwards the window above decides.
+    if (dividerFresh && unreadDivider?.key === windowKey) {
+      const dividerIndex = history.findIndex((item) => historyRef(item) === unreadDivider!.ref);
+
+      if (dividerIndex >= 0 && dividerIndex < windowStart) {
+        windowStart = Math.max(0, dividerIndex - 5);
+      }
+    }
+
+    // Never cut an album in half at the top edge.
+    while (windowStart > 0 && albumKey(history[windowStart]) !== null && albumKey(history[windowStart]) === albumKey(history[windowStart - 1])) {
+      windowStart -= 1;
+    }
+
+    chatWindow = history.length > 0 ? { key: windowKey, startRef: historyRef(history[windowStart]) } : null;
+    renderedHistory = { key: windowKey, entries: history };
+
+    if (windowStart > 0) {
+      const olderButton = el("button", { class: "ghost history-older" }, `Show older messages (${windowStart})`);
+      olderButton.addEventListener("click", () => loadOlder());
+      withDaySeparators.push(olderButton);
+    }
+
+    for (let position = windowStart; position < history.length; position += 1) {
       const entry = history[position];
       const key = albumKey(entry);
       let album: HistoryEntry[] | undefined;
@@ -7464,6 +7577,28 @@ async function renderMain(): Promise<void> {
       jumpButton.classList.remove("hidden");
     };
     messageList.addEventListener("scroll", updateJump, { passive: true });
+    // Reaching the top draws the next older slice, keeping the reader's place.
+    let loadingOlder = false;
+    function loadOlder(): void {
+      if (loadingOlder || windowStart === 0) {
+        return;
+      }
+
+      loadingOlder = true;
+      const next = Math.max(0, windowStart - CHAT_WINDOW);
+      chatWindow = { key: windowKey, startRef: historyRef(history[next]) };
+      chatWindowAnchor = { key: windowKey, fromBottom: messageList.scrollHeight - messageList.scrollTop };
+      void renderMain();
+    }
+    messageList.addEventListener(
+      "scroll",
+      () => {
+        if (windowStart > 0 && messageList.scrollTop < CHAT_WINDOW_LOAD_AT) {
+          loadOlder();
+        }
+      },
+      { passive: true }
+    );
     jumpButton.addEventListener("click", () => {
       messageList.scrollTop = messageList.scrollHeight;
     });
@@ -8124,7 +8259,25 @@ async function renderMain(): Promise<void> {
     // including the append, has completed).
     queueMicrotask(() => {
       const stickToBottom = peerChanged || !uiState.scroll || uiState.scroll.atBottom;
-      messageList.scrollTop = stickToBottom ? messageList.scrollHeight : uiState.scroll!.top;
+
+      if (chatWindowAnchor?.key === activePeer!.username && !peerChanged) {
+        // Older messages were just drawn above: same view as before.
+        messageList.scrollTop = messageList.scrollHeight - chatWindowAnchor.fromBottom;
+      } else {
+        messageList.scrollTop = stickToBottom ? messageList.scrollHeight : uiState.scroll!.top;
+      }
+
+      chatWindowAnchor = null;
+      watchEffectVisibility(messageList);
+
+      if (pendingReveal) {
+        const target = messageList.querySelector<HTMLElement>(`[data-mid="${CSS.escape(pendingReveal)}"]`);
+        pendingReveal = null;
+
+        if (target) {
+          flashMessage(target);
+        }
+      }
 
       // Opening onto unread messages lands on where they start, when that
       // is above the fold; the jump button covers the way down.

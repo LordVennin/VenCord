@@ -3783,3 +3783,14 @@ body[data-shell="rail"] .typing-line {
   from { background-position: -40% 0; }
   to { background-position: 140% 0; }
 }
+
+/* Effects scrolled well out of view stop animating (see watchEffectVisibility). */
+.fx-offscreen {
+  animation-play-state: paused !important;
+}
+
+.history-older {
+  align-self: center;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
