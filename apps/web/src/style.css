@@ -3743,3 +3743,43 @@ body[data-shell="rail"] .typing-line {
     background-image: none;
   }
 }
+
+/* Desktop installer download (Settings → Account). */
+.update-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.update-box .check-updates {
+  align-self: flex-start;
+}
+
+.update-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.update-progress-wrap[hidden] {
+  display: none;
+}
+
+.update-bar .storage-bar-fill {
+  background: var(--accent);
+  transition: width 0.15s linear;
+}
+
+/* No size known: a moving stripe instead of a percentage. */
+.update-bar.indeterminate .storage-bar-fill {
+  width: 100%;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size: 40% 100%;
+  background-repeat: no-repeat;
+  animation: update-bar-slide 1.2s linear infinite;
+}
+
+@keyframes update-bar-slide {
+  from { background-position: -40% 0; }
+  to { background-position: 140% 0; }
+}

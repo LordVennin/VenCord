@@ -3468,6 +3468,267 @@ function openChatWallpaperDialog(peer: ApiUser): void {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Desktop app: "Check for updates" and the installer download.
+//
+// The panel is ONE element kept for the session, so a re-render of Settings
+// (a message arriving, say) moves it instead of rebuilding it, and a running
+// download keeps its progress bar.
+//
+// Downloads show progress either way. Builds that know "downloadUpdate" let
+// the shell save the file natively (save dialog, then Run / Show in folder);
+// older builds download in the page and hand the finished file to the save
+// dialog.
+// ---------------------------------------------------------------------------
+
+type UpdateOffer = { platform: string; version: string; url: string; name?: string; size?: number };
+type UpdateProgress = { state: string; received: number; total: number; fileName?: string };
+type DesktopUpdateBridge = {
+  platform?: string;
+  systemAudioStatus?: () => Promise<{ appVersion: string }>;
+  downloadUpdate?: (url: string) => Promise<{ ok: boolean; error?: string }>;
+  onUpdateProgress?: (callback: (progress: UpdateProgress) => void) => void;
+  cancelUpdate?: () => Promise<void>;
+  openUpdate?: () => Promise<{ ok: boolean; error?: string }>;
+  showUpdate?: () => Promise<void>;
+};
+
+let updateBoxElement: HTMLElement | null = null;
+
+function desktopUpdateBridge(): DesktopUpdateBridge | null {
+  return (window as { venpointDesktop?: DesktopUpdateBridge }).venpointDesktop ?? null;
+}
+
+function newerVersion(a: string, b: string): boolean {
+  const left = a.split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const right = b.split(".").map((part) => Number.parseInt(part, 10) || 0);
+
+  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+    if ((left[index] ?? 0) !== (right[index] ?? 0)) {
+      return (left[index] ?? 0) > (right[index] ?? 0);
+    }
+  }
+
+  return false;
+}
+
+function desktopUpdateBox(): HTMLElement {
+  if (updateBoxElement) {
+    return updateBoxElement;
+  }
+
+  const bridge = desktopUpdateBridge();
+  const checkButton = el("button", { class: "ghost check-updates" }, "Check for updates");
+  const status = el("div", { class: "meta update-status" });
+  const actions = el("div", { class: "profile-row update-actions" });
+  const bar = el("div", { class: "storage-bar update-bar" }, el("div", { class: "storage-bar-fill" }));
+  const progressLabel = el("div", { class: "meta update-progress" });
+  const doneActions = el("div", { class: "profile-row update-done-actions" });
+  const progressWrap = el("div", { class: "update-progress-wrap", hidden: "" }, bar, progressLabel, doneActions);
+  let busy = false;
+
+  const showProgress = (received: number, total: number, text: string) => {
+    progressWrap.hidden = false;
+    bar.classList.toggle("indeterminate", !(total > 0));
+    const fill = bar.querySelector<HTMLElement>(".storage-bar-fill")!;
+    fill.style.width = total > 0 ? `${Math.min(100, Math.round((received / total) * 100))}%` : "100%";
+    progressLabel.textContent = text;
+  };
+  const sizeText = (received: number, total: number) =>
+    total > 0
+      ? `${Math.min(100, Math.round((received / total) * 100))}% · ${formatFileSize(received)} of ${formatFileSize(total)}`
+      : formatFileSize(received);
+  const setBusy = (value: boolean) => {
+    busy = value;
+
+    for (const button of actions.querySelectorAll("button")) {
+      button.toggleAttribute("disabled", value);
+    }
+
+    checkButton.toggleAttribute("disabled", value);
+  };
+  const finished = (fileName: string, native: boolean) => {
+    setBusy(false);
+    showProgress(1, 1, "");
+    bar.querySelector<HTMLElement>(".storage-bar-fill")!.style.width = "100%";
+    doneActions.replaceChildren();
+    const windows = bridge?.platform === "win32";
+
+    if (native) {
+      progressLabel.textContent = windows
+        ? `Downloaded ${fileName}. Click Run installer — Venpoint closes so it can be replaced.`
+        : `Downloaded ${fileName}. Close Venpoint, then open the new file.`;
+
+      if (windows && bridge?.openUpdate) {
+        const runButton = el("button", { class: "update-run" }, "Run installer");
+        runButton.addEventListener("click", () => {
+          void bridge.openUpdate!().then((result) => {
+            if (!result.ok) {
+              progressLabel.textContent = result.error ?? "Could not start the installer.";
+            }
+          });
+        });
+        doneActions.append(runButton);
+      }
+
+      if (bridge?.showUpdate) {
+        const showButton = el("button", { class: "ghost update-show" }, "Show in folder");
+        showButton.addEventListener("click", () => void bridge.showUpdate!());
+        doneActions.append(showButton);
+      }
+    } else {
+      progressLabel.textContent = windows
+        ? `Downloaded ${fileName}. Choose where to save it; once saved, close Venpoint and run it.`
+        : `Downloaded ${fileName}. Choose where to save it; once saved, close Venpoint and open it (an AppImage needs "Allow executing as program" in its Properties).`;
+    }
+  };
+  const failed = (message: string) => {
+    setBusy(false);
+    progressWrap.hidden = false;
+    doneActions.replaceChildren();
+    progressLabel.textContent = message;
+  };
+
+  // Native path: the shell reports progress for the download it runs.
+  if (bridge?.onUpdateProgress) {
+    bridge.onUpdateProgress((progress) => {
+      if (progress.state === "progressing") {
+        showProgress(progress.received, progress.total, `Downloading · ${sizeText(progress.received, progress.total)}`);
+      } else if (progress.state === "completed") {
+        finished(progress.fileName ?? "the installer", true);
+      } else if (progress.state === "cancelled") {
+        failed("Download cancelled.");
+      } else {
+        failed("The download was interrupted. Check your connection and try again.");
+      }
+    });
+  }
+
+  // Older shells: download in the page with a progress bar, then hand the
+  // finished file to the save dialog.
+  const downloadInPage = async (offer: UpdateOffer, href: string) => {
+    const response = await fetch(href, { cache: "no-store" });
+
+    if (!response.ok || !response.body) {
+      throw new Error(`The server answered ${response.status}.`);
+    }
+
+    const total = Number(response.headers.get("content-length")) || offer.size || 0;
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+
+    for (;;) {
+      const { done, value } = await reader.read();
+
+      if (done) {
+        break;
+      }
+
+      chunks.push(value);
+      received += value.byteLength;
+      showProgress(received, total, `Downloading · ${sizeText(received, total)}`);
+    }
+
+    if (total > 0 && received < total) {
+      throw new Error("The download stopped early. Check your connection and try again.");
+    }
+
+    const fileName = offer.name ?? decodeURIComponent(href.split("/").pop() ?? "Venpoint-installer");
+    const blobUrl = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: "application/octet-stream" }));
+    const link = el("a", { href: blobUrl, download: fileName });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    // The save dialog reads the file from this URL; give it time.
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 10 * 60 * 1000);
+    finished(fileName, false);
+  };
+
+  const startDownload = (offer: UpdateOffer) => {
+    const href = new URL(offer.url, window.location.origin).href;
+
+    // A link to somewhere else (an installer hosted outside this server):
+    // the shell opens it in the browser.
+    if (new URL(href).origin !== window.location.origin) {
+      window.open(href, "_blank");
+      return;
+    }
+
+    setBusy(true);
+    doneActions.replaceChildren();
+    showProgress(0, offer.size ?? 0, "Starting download…");
+
+    if (bridge?.downloadUpdate) {
+      void bridge
+        .downloadUpdate(href)
+        .then((result) => {
+          if (!result.ok) {
+            failed(result.error ?? "Could not start the download.");
+          }
+        })
+        .catch(() => failed("Could not start the download."));
+      return;
+    }
+
+    void downloadInPage(offer, href).catch((error) => {
+      failed(`Download failed: ${error instanceof Error ? error.message : "unknown error"}`);
+    });
+  };
+
+  checkButton.addEventListener("click", () => {
+    if (busy) {
+      return;
+    }
+
+    checkButton.setAttribute("disabled", "");
+    status.textContent = "Checking…";
+    actions.replaceChildren();
+    progressWrap.hidden = true;
+    void (async () => {
+      try {
+        const current = (await bridge?.systemAudioStatus?.())?.appVersion ?? "";
+        const { installers } = await api.desktopLatest();
+        // Windows gets the .exe; Linux is offered the AppImage and, where
+        // published, the .deb.
+        const wanted = bridge?.platform === "win32" ? ["win32"] : ["linux", "linux-deb"];
+        const offers: UpdateOffer[] = [...wanted, "any"].flatMap((platform) =>
+          installers[platform] ? [{ platform, ...installers[platform] }] : []
+        );
+
+        if (offers.length === 0) {
+          status.textContent = `You have version ${current || "?"}. No installers are published on this server yet.`;
+          return;
+        }
+
+        const newer = offers.filter((offer) => !current || newerVersion(offer.version, current));
+
+        if (newer.length === 0) {
+          status.textContent = `You're up to date (version ${current}).`;
+          return;
+        }
+
+        status.textContent = `Version ${newer[0].version} is available — you have ${current || "an older one"}.`;
+
+        for (const offer of newer) {
+          const label =
+            offer.platform === "linux-deb" ? "Download .deb" : offer.platform === "linux" ? "Download AppImage" : "Download";
+          const button = el("button", { class: "update-download" }, `${label}${offer.size ? ` (${formatFileSize(offer.size)})` : ""}`);
+          button.addEventListener("click", () => startDownload(offer));
+          actions.append(button);
+        }
+      } catch (error) {
+        status.textContent = `Could not check: ${error instanceof Error ? error.message : "unknown error"}`;
+      } finally {
+        checkButton.removeAttribute("disabled");
+      }
+    })();
+  });
+
+  updateBoxElement = el("div", { class: "update-box" }, checkButton, status, actions, progressWrap);
+  return updateBoxElement;
+}
+
 // In-page popups: a small stack in the corner of the app itself.
 function showInAppToast(conversationKey: string, title: string, body: string): void {
   let stack = document.querySelector<HTMLElement>(".toast-stack");
@@ -5645,70 +5906,8 @@ async function renderMain(): Promise<void> {
     }
 
     // Desktop app only: ask the server whether a newer installer exists.
-    const desktopInfo = (window as { venpointDesktop?: { platform?: string; systemAudioStatus?: () => Promise<{ appVersion: string }> } })
-      .venpointDesktop;
-    const updateStatus = el("div", { class: "meta update-status" });
-    const updateActions = el("div", { class: "profile-row update-actions" });
-    const checkUpdatesButton = el("button", { class: "ghost check-updates" }, "Check for updates");
-    const newerThan = (a: string, b: string): boolean => {
-      const left = a.split(".").map((part) => Number.parseInt(part, 10) || 0);
-      const right = b.split(".").map((part) => Number.parseInt(part, 10) || 0);
-
-      for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
-        if ((left[index] ?? 0) !== (right[index] ?? 0)) {
-          return (left[index] ?? 0) > (right[index] ?? 0);
-        }
-      }
-
-      return false;
-    };
-    checkUpdatesButton.addEventListener("click", () => {
-      checkUpdatesButton.setAttribute("disabled", "");
-      updateStatus.textContent = "Checking…";
-      updateActions.replaceChildren();
-      void (async () => {
-        try {
-          const current = (await desktopInfo?.systemAudioStatus?.())?.appVersion ?? "";
-          const { installers } = await api.desktopLatest();
-          // Windows gets the .exe; Linux is offered the AppImage and, where
-          // published, the .deb.
-          const wanted = desktopInfo?.platform === "win32" ? ["win32"] : ["linux", "linux-deb"];
-          const offers = [...wanted, "any"].flatMap((platform) => (installers[platform] ? [{ platform, ...installers[platform] }] : []));
-
-          if (offers.length === 0) {
-            updateStatus.textContent = `You have version ${current || "?"}. No installers are published on this server yet.`;
-            return;
-          }
-
-          const newer = offers.filter((offer) => !current || newerThan(offer.version, current));
-
-          if (newer.length === 0) {
-            updateStatus.textContent = `You're up to date (version ${current}).`;
-            return;
-          }
-
-          updateStatus.textContent = `Version ${newer[0].version} is available — you have ${current || "an older one"}. Download it, close Venpoint, then run the installer.`;
-
-          for (const offer of newer) {
-            const label = offer.platform === "linux-deb" ? "Download .deb" : offer.platform === "linux" ? "Download AppImage" : "Download";
-            const button = el("button", { class: "update-download" }, label);
-            button.addEventListener("click", () => {
-              // A download link clicked in place: the app shows its normal
-              // "save as" dialog, with no extra window.
-              const link = el("a", { href: new URL(offer.url, window.location.origin).href, download: "" });
-              document.body.append(link);
-              link.click();
-              link.remove();
-            });
-            updateActions.append(button);
-          }
-        } catch (error) {
-          updateStatus.textContent = `Could not check: ${error instanceof Error ? error.message : "unknown error"}`;
-        } finally {
-          checkUpdatesButton.removeAttribute("disabled");
-        }
-      })();
-    });
+    const desktopInfo = desktopUpdateBridge();
+    const updateBox = desktopInfo ? desktopUpdateBox() : null;
 
     // Notification style + sound.
     const styleRadio = (value: "app" | "system", label: string) => {
@@ -6353,8 +6552,8 @@ async function renderMain(): Promise<void> {
           newInput,
           saveButton,
           passwordStatus,
-          ...(desktopInfo
-            ? [el("div", { class: "settings-section-title" }, "Desktop app"), checkUpdatesButton, updateStatus, updateActions]
+          ...(updateBox
+            ? [el("div", { class: "settings-section-title" }, "Desktop app"), updateBox]
             : []),
         ],
       },

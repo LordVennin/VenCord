@@ -27,6 +27,14 @@ contextBridge.exposeInMainWorld("venpointDesktop", Object.freeze({
   onToastClick: (callback) => {
     ipcRenderer.on("notify:open", (_event, key) => callback(String(key)));
   },
+  // Installer download from Settings → Check for updates.
+  downloadUpdate: (url) => ipcRenderer.invoke("update:download", String(url)),
+  onUpdateProgress: (callback) => {
+    ipcRenderer.on("update:progress", (_event, progress) => callback(progress));
+  },
+  cancelUpdate: () => ipcRenderer.invoke("update:cancel"),
+  openUpdate: () => ipcRenderer.invoke("update:open"),
+  showUpdate: () => ipcRenderer.invoke("update:show"),
   setCallActive: (active) => ipcRenderer.invoke("shell:call-active", Boolean(active)),
   setSystemAudioMode: (mode) => ipcRenderer.invoke("system-audio:set-mode", String(mode)),
   // Global push-to-talk: configure the key; receive down/up from the hook.

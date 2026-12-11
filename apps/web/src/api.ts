@@ -230,7 +230,7 @@ export class ApiClient {
     return this.request("DELETE", `/devices/${encodeURIComponent(deviceId)}`);
   }
 
-  desktopLatest(): Promise<{ installers: Record<string, { version: string; url: string }> }> {
+  desktopLatest(): Promise<{ installers: Record<string, { version: string; url: string; name?: string; size?: number }> }> {
     return this.request("GET", "/desktop/latest");
   }
 

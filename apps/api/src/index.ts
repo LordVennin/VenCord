@@ -1874,10 +1874,23 @@ route("GET", "/desktop/latest", ({ req, res }) => {
     // no downloads folder: nothing published
   }
 
-  const installers: Record<string, { version: string; url: string }> = {};
+  const installers: Record<string, { version: string; url: string; name: string; size: number }> = {};
 
   for (const [platform, installer] of Object.entries(newestInstallers(names))) {
-    installers[platform] = { version: installer.version, url: `/api/desktop/download/${encodeURIComponent(installer.name)}` };
+    let size = 0;
+
+    try {
+      size = statSync(join(desktopDownloadsDir, installer.name)).size;
+    } catch {
+      // listed a moment ago, gone now: offered without a size
+    }
+
+    installers[platform] = {
+      version: installer.version,
+      url: `/api/desktop/download/${encodeURIComponent(installer.name)}`,
+      name: installer.name,
+      size,
+    };
   }
 
   sendJson(res, 200, { installers });

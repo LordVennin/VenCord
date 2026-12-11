@@ -1345,6 +1345,140 @@ function createWindow() {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Installer downloads (Settings → Account → Check for updates). The page asks
+// for one installer link on this server; the shell downloads it with a save
+// dialog, reports progress back, and afterwards can run it (Windows) or show
+// it in its folder. Only /api/desktop/download/ links on the app origin are
+// accepted, and only the file this session downloaded can be opened.
+// ---------------------------------------------------------------------------
+let pendingUpdateUrl = null;
+let updateItem = null;
+let updateSavedPath = null;
+
+function sendUpdateProgress(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("update:progress", payload);
+  }
+}
+
+function watchUpdateDownloads() {
+  session.defaultSession.on("will-download", (_event, item) => {
+    // Any other download keeps Electron's default handling.
+    if (!pendingUpdateUrl || item.getURL() !== pendingUpdateUrl) {
+      return;
+    }
+
+    pendingUpdateUrl = null;
+    updateItem = item;
+    updateSavedPath = null;
+    item.setSaveDialogOptions({
+      title: "Save the Venpoint installer",
+      defaultPath: path.join(app.getPath("downloads"), path.basename(item.getFilename())),
+    });
+
+    let lastSent = 0;
+    item.on("updated", (_updateEvent, state) => {
+      const now = Date.now();
+
+      // A few updates a second is plenty for a progress bar.
+      if (state === "progressing" && now - lastSent < 200) {
+        return;
+      }
+
+      lastSent = now;
+      sendUpdateProgress({
+        state: "progressing",
+        received: item.getReceivedBytes(),
+        total: item.getTotalBytes(),
+      });
+    });
+    item.once("done", (_doneEvent, state) => {
+      const savePath = item.getSavePath();
+      updateItem = null;
+
+      if (state === "completed" && savePath) {
+        updateSavedPath = savePath;
+
+        // An AppImage must be executable to open with a double-click.
+        if (process.platform === "linux" && /\.AppImage$/i.test(savePath)) {
+          try {
+            fs.chmodSync(savePath, 0o755);
+          } catch {
+            // the user can still mark it executable themselves
+          }
+        }
+      }
+
+      sendUpdateProgress({
+        state,
+        received: item.getReceivedBytes(),
+        total: item.getTotalBytes(),
+        ...(state === "completed" && savePath ? { fileName: path.basename(savePath) } : {}),
+      });
+    });
+  });
+}
+
+ipcMain.handle("update:download", (event, rawUrl) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    return { ok: false, error: "Not allowed." };
+  }
+
+  let url;
+
+  try {
+    url = new URL(String(rawUrl), APP_ORIGIN);
+  } catch {
+    return { ok: false, error: "That is not an installer link." };
+  }
+
+  if (url.origin !== new URL(APP_ORIGIN).origin || !url.pathname.startsWith("/api/desktop/download/")) {
+    return { ok: false, error: "That is not an installer link." };
+  }
+
+  if (updateItem && updateItem.getState() === "progressing") {
+    return { ok: false, error: "A download is already running." };
+  }
+
+  pendingUpdateUrl = url.href;
+  mainWindow.webContents.downloadURL(url.href);
+  return { ok: true };
+});
+
+ipcMain.handle("update:cancel", (event) => {
+  if (mainWindow && event.sender === mainWindow.webContents && updateItem) {
+    updateItem.cancel();
+  }
+});
+
+ipcMain.handle("update:show", (event) => {
+  if (mainWindow && event.sender === mainWindow.webContents && updateSavedPath) {
+    shell.showItemInFolder(updateSavedPath);
+  }
+});
+
+// Windows: start the installer and quit so it can replace the app.
+ipcMain.handle("update:open", async (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents || !updateSavedPath) {
+    return { ok: false, error: "No downloaded installer to run." };
+  }
+
+  if (process.platform !== "win32" || !/\.exe$/i.test(updateSavedPath)) {
+    shell.showItemInFolder(updateSavedPath);
+    return { ok: true };
+  }
+
+  const failure = await shell.openPath(updateSavedPath);
+
+  if (failure) {
+    return { ok: false, error: `Could not start the installer: ${failure}` };
+  }
+
+  setTimeout(() => app.quit(), 1500);
+  return { ok: true };
+});
+
 app.whenReady().then(() => {
   if (process.env.VENPOINT_DIAG === "1") {
     void runAppDiagnostic();
@@ -1355,6 +1489,8 @@ app.whenReady().then(() => {
   // ends (setDisplayMediaRequestHandler / system-audio:stop-capture) —
   // never at launch, so simply running Venpoint leaves audio routing alone.
   void detectCaptureQuirks();
+
+  watchUpdateDownloads();
 
   // Media/notification permissions: the app origin gets them, nobody else.
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
