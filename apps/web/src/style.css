@@ -3540,3 +3540,205 @@ body[data-shell="rail"] .typing-line {
   font-size: 14px;
   min-width: 180px;
 }
+
+/* ---------------------------------------------------------------------------
+   Per-chat wallpaper and options dialogs
+--------------------------------------------------------------------------- */
+
+.messages.has-wallpaper,
+.chat-wallpaper-preview.has-wallpaper {
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+
+/* Text that sits straight on the picture gets a soft backing. */
+.messages.has-wallpaper .day-separator,
+.messages.has-wallpaper .unread-divider span {
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+
+.chat-option-dlg {
+  width: min(400px, calc(100vw - 40px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.chat-option-dlg .app-dlg-msg {
+  margin-bottom: 0;
+}
+
+.chat-option-dlg .profile-row {
+  flex-wrap: wrap;
+}
+
+.chat-wallpaper-preview {
+  height: 130px;
+  border-radius: 8px;
+  border: 1px solid var(--edge);
+  background-color: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.chat-wallpaper-dim-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.chat-wallpaper-dim-row input {
+  flex: 1;
+}
+
+/* ---------------------------------------------------------------------------
+   Profile effects. --fx is the owner's accent colour when they have one.
+   Avatars use filter (their box-shadow carries the presence ring); bubbles
+   use box-shadow, border and background layers.
+--------------------------------------------------------------------------- */
+
+.effect-preview {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 16px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--edge);
+  max-width: 400px;
+  box-sizing: border-box;
+}
+
+.effect-preview .msg {
+  max-width: none;
+}
+
+.avatar[class*="fx-ava-"],
+.msg[class*="fx-bub-"] {
+  --fx: var(--accent);
+}
+
+/* The rail keeps its presence rings clean. */
+.rail-ava .avatar[class*="fx-ava-"] {
+  filter: none;
+  animation: none;
+}
+
+.avatar.fx-ava-glow {
+  filter: drop-shadow(0 0 5px var(--fx)) drop-shadow(0 0 2px var(--fx));
+}
+
+.avatar.fx-ava-pulse {
+  animation: fx-ava-pulse 2.2s ease-in-out infinite;
+}
+
+@keyframes fx-ava-pulse {
+  0%, 100% { filter: drop-shadow(0 0 1px var(--fx)); }
+  50% { filter: drop-shadow(0 0 8px var(--fx)) drop-shadow(0 0 3px var(--fx)); }
+}
+
+.avatar.fx-ava-rainbow {
+  animation: fx-ava-rainbow 5s linear infinite;
+}
+
+@keyframes fx-ava-rainbow {
+  0%, 100% { filter: drop-shadow(0 0 5px #ff4d4d); }
+  17% { filter: drop-shadow(0 0 5px #ffb84d); }
+  33% { filter: drop-shadow(0 0 5px #e6ff4d); }
+  50% { filter: drop-shadow(0 0 5px #4dff88); }
+  67% { filter: drop-shadow(0 0 5px #4dc3ff); }
+  83% { filter: drop-shadow(0 0 5px #b84dff); }
+}
+
+.avatar.fx-ava-fire {
+  animation: fx-ava-fire 1.1s ease-in-out infinite;
+}
+
+@keyframes fx-ava-fire {
+  0%, 100% { filter: drop-shadow(0 -2px 4px #ff7a18) drop-shadow(0 0 2px #ffd34d); }
+  35% { filter: drop-shadow(1px -4px 7px #ff3b1f) drop-shadow(0 0 3px #ffb347); }
+  70% { filter: drop-shadow(-1px -3px 5px #ff9a1f) drop-shadow(0 0 2px #ffe08a); }
+}
+
+.avatar.fx-ava-frost {
+  animation: fx-ava-frost 3.4s ease-in-out infinite;
+}
+
+@keyframes fx-ava-frost {
+  0%, 100% { filter: drop-shadow(0 0 3px #9be7ff) drop-shadow(0 0 1px #fff); }
+  50% { filter: drop-shadow(0 0 8px #5cc8ff) drop-shadow(0 0 2px #e8f9ff); }
+}
+
+/* Stickers and deleted messages have no bubble to decorate. */
+.msg.sticker-msg[class*="fx-bub-"],
+.msg.deleted[class*="fx-bub-"] {
+  box-shadow: none;
+  animation: none;
+  background-image: none;
+}
+
+.msg.fx-bub-glow:not(.sticker-msg):not(.deleted) {
+  box-shadow: 0 0 10px color-mix(in srgb, var(--fx) 65%, transparent);
+}
+
+.msg.fx-bub-neon:not(.sticker-msg):not(.deleted) {
+  border: 1px solid var(--fx);
+  box-shadow: 0 0 8px var(--fx), inset 0 0 8px color-mix(in srgb, var(--fx) 35%, transparent);
+}
+
+.msg.fx-bub-rainbow:not(.sticker-msg):not(.deleted) {
+  border: 1px solid transparent;
+  animation: fx-bub-rainbow 6s linear infinite;
+}
+
+@keyframes fx-bub-rainbow {
+  0%, 100% { border-color: #ff4d4d; box-shadow: 0 0 8px rgba(255, 77, 77, 0.55); }
+  17% { border-color: #ffb84d; box-shadow: 0 0 8px rgba(255, 184, 77, 0.55); }
+  33% { border-color: #e6ff4d; box-shadow: 0 0 8px rgba(230, 255, 77, 0.55); }
+  50% { border-color: #4dff88; box-shadow: 0 0 8px rgba(77, 255, 136, 0.55); }
+  67% { border-color: #4dc3ff; box-shadow: 0 0 8px rgba(77, 195, 255, 0.55); }
+  83% { border-color: #b84dff; box-shadow: 0 0 8px rgba(184, 77, 255, 0.55); }
+}
+
+.msg.fx-bub-shimmer:not(.sticker-msg):not(.deleted) {
+  background-image: linear-gradient(110deg, transparent 40%, rgba(255, 255, 255, 0.16) 50%, transparent 60%);
+  background-size: 250% 100%;
+  background-repeat: no-repeat;
+  animation: fx-bub-shimmer 3.2s linear infinite;
+}
+
+@keyframes fx-bub-shimmer {
+  0% { background-position: 120% 0; }
+  60%, 100% { background-position: -60% 0; }
+}
+
+.msg.fx-bub-gradient:not(.sticker-msg):not(.deleted) {
+  background-image: linear-gradient(135deg, color-mix(in srgb, var(--fx) 55%, transparent), transparent 75%);
+}
+
+/* People who ask their system for less motion get the still versions. */
+@media (prefers-reduced-motion: reduce) {
+  .avatar[class*="fx-ava-"],
+  .msg[class*="fx-bub-"] {
+    animation: none;
+  }
+
+  .avatar.fx-ava-pulse,
+  .avatar.fx-ava-rainbow,
+  .avatar.fx-ava-fire,
+  .avatar.fx-ava-frost {
+    filter: drop-shadow(0 0 5px var(--fx));
+  }
+
+  .msg.fx-bub-rainbow:not(.sticker-msg):not(.deleted) {
+    border-color: var(--fx);
+  }
+
+  .msg.fx-bub-shimmer:not(.sticker-msg):not(.deleted) {
+    background-image: none;
+  }
+}

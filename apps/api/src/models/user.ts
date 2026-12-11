@@ -208,11 +208,27 @@ export class UserRepository {
     return Boolean(row?.appear_offline);
   }
 
-  getProfileExtras(userId: string): { accentColor: string | null; fieldsJson: string | null } {
-    const row = this.db.prepare("SELECT accent_color, profile_fields FROM users WHERE id = ?").get(userId) as
-      | { accent_color: string | null; profile_fields: string | null }
+  setEffects(userId: string, avatarEffect: string | null, bubbleEffect: string | null): void {
+    this.db.prepare("UPDATE users SET avatar_effect = ?, bubble_effect = ? WHERE id = ?").run(avatarEffect, bubbleEffect, userId);
+  }
+
+  getProfileExtras(userId: string): {
+    accentColor: string | null;
+    fieldsJson: string | null;
+    avatarEffect: string | null;
+    bubbleEffect: string | null;
+  } {
+    const row = this.db
+      .prepare("SELECT accent_color, profile_fields, avatar_effect, bubble_effect FROM users WHERE id = ?")
+      .get(userId) as
+      | { accent_color: string | null; profile_fields: string | null; avatar_effect: string | null; bubble_effect: string | null }
       | undefined;
-    return { accentColor: row?.accent_color ?? null, fieldsJson: row?.profile_fields ?? null };
+    return {
+      accentColor: row?.accent_color ?? null,
+      fieldsJson: row?.profile_fields ?? null,
+      avatarEffect: row?.avatar_effect ?? null,
+      bubbleEffect: row?.bubble_effect ?? null,
+    };
   }
 
   setBanner(userId: string, bytes: Uint8Array | null, mimeType: string | null, now = new Date()): void {

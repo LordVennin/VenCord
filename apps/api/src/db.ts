@@ -82,6 +82,13 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     db.exec("ALTER TABLE users ADD COLUMN profile_fields TEXT;");
   }
 
+  // Profile effects: an animation preset for the avatar and one for chat
+  // bubbles, each an id from a fixed list (validated at the route).
+  if (!userColumns.some((column) => column.name === "avatar_effect")) {
+    db.exec("ALTER TABLE users ADD COLUMN avatar_effect TEXT;");
+    db.exec("ALTER TABLE users ADD COLUMN bubble_effect TEXT;");
+  }
+
   // Appear offline: while set, /presence reports this user as offline —
   // nothing else changes (messages, calls, and streams work as usual).
   if (!userColumns.some((column) => column.name === "appear_offline")) {

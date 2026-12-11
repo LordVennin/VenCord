@@ -477,9 +477,23 @@ test("profile bio and banner: friend-visible, limits enforced, ETag reads", asyn
     { label: "Favorite deck", value: "Grixis nonsense" },
   ]);
 
-  // Bad accent, too many fields, oversize labels: refused.
+  // Profile effects round-trip to the friend listing and to the own profile.
+  await zola.api.request("PUT", "/users/me/effects", { avatar: "rainbow", bubble: "neon" });
+  const withEffects = (
+    (await zeke.api.request("GET", "/friends")).friends as Array<{ username: string; avatarEffect: string | null; bubbleEffect: string | null }>
+  ).find((entry) => entry.username === "zola");
+  assert.equal(withEffects?.avatarEffect, "rainbow");
+  assert.equal(withEffects?.bubbleEffect, "neon");
+  const ownEffects = await zola.api.request("GET", "/me/profile");
+  assert.equal(ownEffects.avatarEffect, "rainbow");
+  await zola.api.request("PUT", "/users/me/effects", { avatar: null, bubble: "neon" });
+  assert.equal((await zola.api.request("GET", "/me/profile")).avatarEffect, null);
+
+  // Bad accent, unknown effect ids, too many fields, oversize labels: refused.
   for (const bad of [
     ["/users/me/accent", { accent: "red" }],
+    ["/users/me/effects", { avatar: "x\" onload=alert(1)", bubble: null }],
+    ["/users/me/effects", { avatar: null, bubble: "glow fx-ava-fire" }],
     ["/users/me/fields", { fields: Array.from({ length: 5 }, (_, i) => ({ label: `l${i}`, value: "v" })) }],
     ["/users/me/fields", { fields: [{ label: "x".repeat(25), value: "v" }] }],
   ] as const) {

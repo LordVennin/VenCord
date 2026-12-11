@@ -956,6 +956,8 @@ function openMessageMenu(
 // delete (local history gone, chat hidden until they write again).
 async function deleteChatLocally(key: string): Promise<void> {
   await store?.deleteValue(`history:${key}`);
+  await clearChatSound(key);
+  await clearChatWallpaper(key);
   delete conversationMeta[key];
   await store?.setValue("conversationMeta", conversationMeta);
   updateUnreadIndicators();
@@ -999,6 +1001,8 @@ function openConversationMenu(peer: ApiUser, x: number, y: number): void {
       muteState = await (muted ? api.unmuteConversation(key) : api.muteConversation(key));
       void renderMain();
     }),
+    item("🔊 Notification sound…", () => openChatSoundDialog(peer)),
+    item("🖼 Wallpaper…", () => openChatWallpaperDialog(peer)),
     item(
       group ? "🗑 Hide group chat" : "🗑 Delete chat",
       async () => {
@@ -1019,7 +1023,7 @@ function openConversationMenu(peer: ApiUser, x: number, y: number): void {
 
   imageMenu = el("div", { class: "image-menu conversation-menu" }, ...parts, status);
   imageMenu.style.left = `${Math.min(x, window.innerWidth - 240)}px`;
-  imageMenu.style.top = `${Math.min(y, window.innerHeight - 200)}px`;
+  imageMenu.style.top = `${Math.min(y, window.innerHeight - 280)}px`;
   document.body.append(imageMenu);
 }
 
@@ -1600,6 +1604,10 @@ function avatarEl(username: string, displayName: string, size: number, isGroup =
   });
   wrap.textContent = isGroup ? "👥" : (displayName.trim()[0] ?? "?").toUpperCase();
 
+  if (!isGroup) {
+    applyUserEffect(wrap, "fx-ava", username);
+  }
+
   // No connectivity guard here: on re-renders the cached URL resolves
   // before the new DOM is attached, and skipping the insert then would
   // leave the fallback initial in place (which is exactly the bug it
@@ -1754,6 +1762,60 @@ function accentFor(username: string): string | null {
   }
 
   return friendState.friends.find((entry) => entry.username === username)?.accentColor ?? null;
+}
+
+// Profile effects: an animation preset for the avatar and one for the
+// author's chat bubbles. The server only ever stores an id from these lists
+// and the id is re-checked here before it becomes a CSS class.
+const AVATAR_EFFECTS: Record<string, string> = { glow: "Glow", pulse: "Pulse", rainbow: "Rainbow", fire: "Fire", frost: "Frost" };
+const BUBBLE_EFFECTS: Record<string, string> = { glow: "Glow", neon: "Neon", rainbow: "Rainbow", shimmer: "Shimmer", gradient: "Gradient" };
+const EFFECTS_OFF_KEY = "venpoint.fx.off";
+let myEffects: { avatar: string | null; bubble: string | null } = { avatar: null, bubble: null };
+
+function effectsEnabled(): boolean {
+  return localStorage.getItem(EFFECTS_OFF_KEY) !== "1";
+}
+
+function effectsFor(username: string): { avatar: string | null; bubble: string | null } {
+  if (username === api.currentUser?.username) {
+    return myEffects;
+  }
+
+  const friend = friendState.friends.find((entry) => entry.username === username);
+  return { avatar: friend?.avatarEffect ?? null, bubble: friend?.bubbleEffect ?? null };
+}
+
+// Sets (or clears) one effect class on a node; the effect takes the user's
+// accent colour when they have one.
+function setEffectClass(node: HTMLElement, prefix: "fx-ava" | "fx-bub", effect: string | null, accent: string | null): void {
+  for (const name of [...node.classList]) {
+    if (name.startsWith(`${prefix}-`)) {
+      node.classList.remove(name);
+    }
+  }
+
+  const known = prefix === "fx-ava" ? AVATAR_EFFECTS : BUBBLE_EFFECTS;
+
+  if (!effect || !Object.hasOwn(known, effect)) {
+    return;
+  }
+
+  node.classList.add(`${prefix}-${effect}`);
+
+  if (accent) {
+    node.style.setProperty("--fx", accent);
+  } else {
+    node.style.removeProperty("--fx");
+  }
+}
+
+function applyUserEffect(node: HTMLElement, prefix: "fx-ava" | "fx-bub", username: string): void {
+  if (!effectsEnabled() || !username) {
+    return;
+  }
+
+  const effects = effectsFor(username);
+  setEffectClass(node, prefix, prefix === "fx-ava" ? effects.avatar : effects.bubble, accentFor(username));
 }
 
 function closeProfileCard(): void {
@@ -2697,7 +2759,7 @@ function notifyVolume(): number {
 let notifyAudio: AudioContext | null = null;
 let lastNotifySoundAt = 0;
 
-function playNotifySound(force = false): void {
+function playNotifySound(force = false, conversationKey?: string): void {
   const volume = notifyVolume();
 
   // A burst of messages is one sound, not a machine gun.
@@ -2712,17 +2774,47 @@ function playNotifySound(force = false): void {
     const context = notifyAudio;
     void context.resume().catch(() => {});
     const level = (volume / 100) ** 1.5;
-    const choice = notifySoundChoice();
-
-    // Your own sound file, if one is chosen and loaded.
-    if (choice === "custom" && customNotifyBuffer) {
+    const playBuffer = (buffer: AudioBuffer) => {
       const source = context.createBufferSource();
       const gain = context.createGain();
-      source.buffer = customNotifyBuffer;
+      source.buffer = buffer;
       gain.gain.value = level;
       source.connect(gain).connect(context.destination);
       source.start(0, 0, NOTIFY_CUSTOM_MAX_SECONDS);
+    };
+    // A conversation's own sound wins over the one chosen in Settings.
+    const chatChoice = conversationKey ? chatSoundChoice(conversationKey) : null;
+    let choice = chatChoice ?? notifySoundChoice();
+
+    if (chatChoice === "custom" && conversationKey) {
+      const ready = chatSoundBuffers.get(conversationKey);
+
+      if (ready) {
+        playBuffer(ready);
+        return;
+      }
+
+      // First use this session: decode, then play. A file that has gone
+      // missing falls back to the Settings sound.
+      void loadChatSound(conversationKey).then((buffer) => {
+        if (buffer) {
+          playBuffer(buffer);
+        } else {
+          lastNotifySoundAt = 0;
+          playNotifySound(true);
+        }
+      });
       return;
+    }
+
+    // Your own sound file, if one is chosen and loaded.
+    if (choice === "custom" && customNotifyBuffer) {
+      playBuffer(customNotifyBuffer);
+      return;
+    }
+
+    if (choice === "custom") {
+      choice = "chime";
     }
 
     const preset = NOTIFY_SOUNDS[choice] ?? NOTIFY_SOUNDS.chime;
@@ -2804,6 +2896,349 @@ async function saveCustomNotifySound(file: File): Promise<void> {
   await store?.setValue(NOTIFY_CUSTOM_STORE_KEY, { name: file.name, bytes });
   customNotifyBuffer = decoded;
   localStorage.setItem(NOTIFY_SOUND_KEY, "custom");
+}
+
+// --- Per-conversation sound -------------------------------------------------
+// A chat can have its own notification sound: a built-in one or a file.
+// Both the choice and the file stay on this device.
+const CHAT_SOUNDS_KEY = "venpoint.notify.sound.chats";
+const chatSoundBuffers = new Map<string, AudioBuffer>();
+
+function chatSoundChoices(): Record<string, string> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(CHAT_SOUNDS_KEY) ?? "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function chatSoundChoice(key: string): string | null {
+  const choices = chatSoundChoices();
+  const stored = Object.hasOwn(choices, key) ? choices[key] : null;
+  return stored === "custom" || (typeof stored === "string" && Object.hasOwn(NOTIFY_SOUNDS, stored)) ? stored : null;
+}
+
+function setChatSoundChoice(key: string, choice: string | null): void {
+  const choices = chatSoundChoices();
+
+  if (choice) {
+    choices[key] = choice;
+  } else {
+    delete choices[key];
+  }
+
+  localStorage.setItem(CHAT_SOUNDS_KEY, JSON.stringify(choices));
+}
+
+async function loadChatSound(key: string): Promise<AudioBuffer | null> {
+  try {
+    const stored = await store?.getValue<{ name: string; bytes: ArrayBuffer }>(`notifySound:${key}`);
+
+    if (!stored) {
+      return null;
+    }
+
+    notifyAudio ??= new AudioContext();
+    const buffer = await notifyAudio.decodeAudioData(stored.bytes.slice(0));
+    chatSoundBuffers.set(key, buffer);
+    return buffer;
+  } catch {
+    return null;
+  }
+}
+
+async function saveChatSound(key: string, file: File): Promise<void> {
+  if (file.size > NOTIFY_CUSTOM_MAX_BYTES) {
+    throw new Error(`That file is ${formatFileSize(file.size)} — sound files are limited to ${formatFileSize(NOTIFY_CUSTOM_MAX_BYTES)}.`);
+  }
+
+  const bytes = await file.arrayBuffer();
+  notifyAudio ??= new AudioContext();
+  let decoded: AudioBuffer;
+
+  try {
+    decoded = await notifyAudio.decodeAudioData(bytes.slice(0));
+  } catch {
+    throw new Error("That file isn't a sound this browser can play. Try an MP3, WAV or OGG.");
+  }
+
+  await store?.setValue(`notifySound:${key}`, { name: file.name, bytes });
+  chatSoundBuffers.set(key, decoded);
+  setChatSoundChoice(key, "custom");
+}
+
+async function clearChatSound(key: string): Promise<void> {
+  setChatSoundChoice(key, null);
+  chatSoundBuffers.delete(key);
+  await store?.deleteValue(`notifySound:${key}`);
+}
+
+// --- Per-conversation wallpaper ---------------------------------------------
+// A picture behind one chat's messages, on this device only. It is scaled
+// down and re-encoded here, so the stored copy carries no metadata.
+type ChatWallpaper = { url: string; dim: number };
+const chatWallpapers = new Map<string, ChatWallpaper | null>();
+const CHAT_WALLPAPER_DEFAULT_DIM = 45;
+
+async function chatWallpaper(key: string): Promise<ChatWallpaper | null> {
+  if (chatWallpapers.has(key)) {
+    return chatWallpapers.get(key) ?? null;
+  }
+
+  let found: ChatWallpaper | null = null;
+
+  try {
+    const stored = await store?.getValue<{ bytes: ArrayBuffer; mimeType: string; dim: number }>(`wallpaper:${key}`);
+
+    if (stored) {
+      found = { url: URL.createObjectURL(new Blob([stored.bytes], { type: stored.mimeType })), dim: stored.dim };
+    }
+  } catch {
+    found = null;
+  }
+
+  chatWallpapers.set(key, found);
+  return found;
+}
+
+async function saveChatWallpaper(key: string, file: File, dim: number): Promise<void> {
+  let bitmap: ImageBitmap;
+
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    throw new Error("That file isn't an image this browser can open.");
+  }
+
+  const scale = Math.min(1, 1920 / bitmap.width, 1200 / bitmap.height);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  const blob = await new Promise<Blob | null>((resolveBlob) => canvas.toBlob(resolveBlob, "image/webp", 0.82));
+
+  if (!blob) {
+    throw new Error("Couldn't prepare that image.");
+  }
+
+  await store?.setValue(`wallpaper:${key}`, { bytes: await blob.arrayBuffer(), mimeType: blob.type, dim });
+  const previous = chatWallpapers.get(key);
+
+  if (previous) {
+    URL.revokeObjectURL(previous.url);
+  }
+
+  chatWallpapers.set(key, { url: URL.createObjectURL(blob), dim });
+}
+
+async function setChatWallpaperDim(key: string, dim: number): Promise<void> {
+  const current = chatWallpapers.get(key);
+  const stored = await store?.getValue<{ bytes: ArrayBuffer; mimeType: string; dim: number }>(`wallpaper:${key}`);
+
+  if (!current || !stored) {
+    return;
+  }
+
+  current.dim = dim;
+  await store?.setValue(`wallpaper:${key}`, { ...stored, dim });
+}
+
+async function clearChatWallpaper(key: string): Promise<void> {
+  const previous = chatWallpapers.get(key);
+
+  if (previous) {
+    URL.revokeObjectURL(previous.url);
+  }
+
+  chatWallpapers.set(key, null);
+  await store?.deleteValue(`wallpaper:${key}`);
+}
+
+function paintChatWallpaper(target: HTMLElement, wallpaper: ChatWallpaper | null): void {
+  target.classList.toggle("has-wallpaper", Boolean(wallpaper));
+
+  if (!wallpaper) {
+    target.style.removeProperty("background-image");
+    return;
+  }
+
+  const shade = `rgba(0, 0, 0, ${Math.min(90, Math.max(0, wallpaper.dim)) / 100})`;
+  target.style.backgroundImage = `linear-gradient(${shade}, ${shade}), url("${wallpaper.url}")`;
+}
+
+// A small centred dialog for the per-chat options. Escape, Close or a click
+// on the backdrop dismisses it.
+function openAppDialog(title: string, build: (close: () => void) => Node[]): void {
+  const closeButton = el("button", { class: "ghost" }, "Close");
+  const panel = el("div", { class: "app-dlg chat-option-dlg" }, el("div", { class: "app-dlg-msg" }, el("b", {}, title)));
+  const overlay = el("div", { class: "app-dlg-overlay" }, panel);
+  const close = () => {
+    document.removeEventListener("keydown", onKey, true);
+    overlay.remove();
+  };
+  const onKey = (event: KeyboardEvent) => {
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      event.preventDefault();
+      close();
+    }
+  };
+
+  panel.append(...build(close), el("div", { class: "app-dlg-actions" }, closeButton));
+  overlay.addEventListener("mousedown", (event) => {
+    if (event.target === overlay) {
+      close();
+    }
+  });
+  closeButton.addEventListener("click", close);
+  document.addEventListener("keydown", onKey, true);
+  document.body.append(overlay);
+}
+
+function openChatSoundDialog(peer: ApiUser): void {
+  const key = peer.username;
+
+  openAppDialog(`Notification sound — ${peer.displayName}`, () => {
+    const status = el("div", { class: "meta chat-sound-status" });
+    const select = el(
+      "select",
+      { class: "chat-sound-select" },
+      el("option", { value: "" }, "Same as Settings"),
+      ...Object.entries(NOTIFY_SOUNDS).map(([id, sound]) => el("option", { value: id }, sound.label)),
+      el("option", { value: "custom" }, "My own file…")
+    ) as HTMLSelectElement;
+    const fileInput = el("input", { type: "file", accept: "audio/*", hidden: "true", class: "chat-sound-file" }) as HTMLInputElement;
+    const fileButton = el("button", { class: "ghost" }, "Choose file");
+    const testButton = el("button", { class: "ghost chat-sound-test" }, "Test");
+    const describe = async () => {
+      const stored = await store?.getValue<{ name: string }>(`notifySound:${key}`);
+      fileButton.hidden = select.value !== "custom";
+      status.textContent =
+        select.value === "custom"
+          ? stored
+            ? `Using “${stored.name}”.`
+            : "Choose a sound file (MP3, WAV or OGG, up to 1 MB; the first 5 seconds play)."
+          : "";
+    };
+
+    select.value = chatSoundChoice(key) ?? "";
+    void describe();
+    select.addEventListener("change", () => {
+      void (async () => {
+        if (select.value === "custom") {
+          const stored = await store?.getValue<{ name: string }>(`notifySound:${key}`);
+
+          // Without a file yet, "custom" only takes effect once one is picked.
+          if (stored) {
+            setChatSoundChoice(key, "custom");
+          } else {
+            fileInput.click();
+          }
+        } else {
+          setChatSoundChoice(key, select.value || null);
+          playNotifySound(true, key);
+        }
+
+        await describe();
+      })();
+    });
+    fileButton.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", () => {
+      const file = fileInput.files?.[0];
+      fileInput.value = "";
+
+      if (!file) {
+        return;
+      }
+
+      void saveChatSound(key, file)
+        .then(async () => {
+          select.value = "custom";
+          await describe();
+          playNotifySound(true, key);
+        })
+        .catch((error) => {
+          select.value = chatSoundChoice(key) ?? "";
+          fileButton.hidden = select.value !== "custom";
+          status.textContent = error instanceof Error ? error.message : "Could not use that file.";
+        });
+    });
+    testButton.addEventListener("click", () => playNotifySound(true, key));
+
+    return [
+      el("div", { class: "profile-row" }, select, fileButton, testButton, fileInput),
+      status,
+      el("div", { class: "meta" }, "Only on this device. The file is never uploaded."),
+    ];
+  });
+}
+
+function openChatWallpaperDialog(peer: ApiUser): void {
+  const key = peer.username;
+
+  openAppDialog(`Wallpaper — ${peer.displayName}`, () => {
+    const status = el("div", { class: "meta chat-wallpaper-status" });
+    const fileInput = el("input", { type: "file", accept: "image/*", hidden: "true", class: "chat-wallpaper-file" }) as HTMLInputElement;
+    const chooseButton = el("button", { class: "ghost" }, "Choose image");
+    const removeButton = el("button", { class: "ghost danger-text chat-wallpaper-remove" }, "Remove");
+    const dimSlider = el("input", { type: "range", min: "0", max: "90", step: "5", class: "chat-wallpaper-dim" }) as HTMLInputElement;
+    const preview = el("div", { class: "chat-wallpaper-preview" });
+    // The open chat repaints in place: a full re-render per slider tick
+    // would be wasteful and would close nothing but flicker everything.
+    const repaint = async () => {
+      const wallpaper = await chatWallpaper(key);
+      paintChatWallpaper(preview, wallpaper);
+      preview.textContent = wallpaper ? "" : "No wallpaper";
+      removeButton.hidden = !wallpaper;
+      dimSlider.disabled = !wallpaper;
+      dimSlider.value = String(wallpaper?.dim ?? CHAT_WALLPAPER_DEFAULT_DIM);
+
+      if (activePeer?.username === key) {
+        const list = document.querySelector<HTMLElement>(".messages");
+
+        if (list) {
+          paintChatWallpaper(list, wallpaper);
+        }
+      }
+    };
+
+    void repaint();
+    chooseButton.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", () => {
+      const file = fileInput.files?.[0];
+      fileInput.value = "";
+
+      if (!file) {
+        return;
+      }
+
+      status.textContent = "Preparing…";
+      void saveChatWallpaper(key, file, Number(dimSlider.value))
+        .then(async () => {
+          status.textContent = "";
+          await repaint();
+        })
+        .catch((error) => {
+          status.textContent = error instanceof Error ? error.message : "Could not use that image.";
+        });
+    });
+    dimSlider.addEventListener("input", () => {
+      void setChatWallpaperDim(key, Number(dimSlider.value)).then(repaint);
+    });
+    removeButton.addEventListener("click", () => {
+      void clearChatWallpaper(key).then(repaint);
+    });
+
+    return [
+      preview,
+      el("div", { class: "profile-row" }, chooseButton, removeButton, fileInput),
+      el("label", { class: "meta chat-wallpaper-dim-row" }, "Darken", dimSlider),
+      status,
+      el("div", { class: "meta" }, "Only on this device. The image is never uploaded."),
+    ];
+  });
 }
 
 // In-page popups: a small stack in the corner of the app itself.
@@ -2897,7 +3332,7 @@ async function maybeNotify(
   const desktopBridge = desktopNotifyBridge();
   const inDesktopShell = Boolean(desktopBridge);
 
-  playNotifySound();
+  playNotifySound(false, conversationKey);
   // The shell also flashes the taskbar button, which clears itself on focus.
   desktopBridge?.requestAttention?.();
 
@@ -5143,6 +5578,64 @@ async function renderMain(): Promise<void> {
       }
     });
 
+    // --- Profile effects ----------------------------------------------------
+    const effectSelect = (className: string, options: Record<string, string>, current: string | null) => {
+      const select = el(
+        "select",
+        { class: className },
+        el("option", { value: "" }, "None"),
+        ...Object.entries(options).map(([id, label]) => el("option", { value: id }, label))
+      ) as HTMLSelectElement;
+      select.value = current ?? "";
+      return select;
+    };
+    const avatarEffectSelect = effectSelect("effect-avatar", AVATAR_EFFECTS, myEffects.avatar);
+    const bubbleEffectSelect = effectSelect("effect-bubble", BUBBLE_EFFECTS, myEffects.bubble);
+    const effectStatus = el("div", { class: "meta effect-status" });
+    const effectPreviewAvatar = el("span", { class: "avatar", style: "width:44px;height:44px;font-size:20px;background:hsl(230 45% 38%)" });
+    const effectPreviewBubble = el(
+      "div",
+      { class: "msg mine effect-preview-bubble" },
+      el("div", { class: "meta" }, "you · now"),
+      el("div", { class: "msg-text" }, "This is how your messages look.")
+    );
+    const refreshEffectPreview = () => {
+      const meName = api.currentUser?.displayName ?? "?";
+      effectPreviewAvatar.textContent = (meName.trim()[0] ?? "?").toUpperCase();
+      void avatarUrlFor(api.currentUser?.username ?? "").then((url) => {
+        if (url) {
+          effectPreviewAvatar.replaceChildren(el("img", { src: url, alt: "" }));
+        }
+      });
+      setEffectClass(effectPreviewAvatar, "fx-ava", avatarEffectSelect.value || null, myAccent);
+      setEffectClass(effectPreviewBubble, "fx-bub", bubbleEffectSelect.value || null, myAccent);
+    };
+    const saveEffects = () => {
+      refreshEffectPreview();
+      void api
+        .setEffects(avatarEffectSelect.value || null, bubbleEffectSelect.value || null)
+        .then(({ avatarEffect, bubbleEffect }) => {
+          myEffects = { avatar: avatarEffect, bubble: bubbleEffect };
+          effectStatus.textContent = "Effects saved.";
+        })
+        .catch((error) => {
+          effectStatus.textContent = error instanceof Error ? error.message : "Could not save the effects.";
+        });
+    };
+    avatarEffectSelect.addEventListener("change", saveEffects);
+    bubbleEffectSelect.addEventListener("change", saveEffects);
+    refreshEffectPreview();
+
+    const effectsToggle = el("input", { type: "checkbox", class: "effects-toggle" }) as HTMLInputElement;
+    effectsToggle.checked = effectsEnabled();
+    effectsToggle.addEventListener("change", () => {
+      if (effectsToggle.checked) {
+        localStorage.removeItem(EFFECTS_OFF_KEY);
+      } else {
+        localStorage.setItem(EFFECTS_OFF_KEY, "1");
+      }
+    });
+
     const typingToggle = el("input", { type: "checkbox", class: "typing-toggle" }) as HTMLInputElement;
     typingToggle.checked = typingIndicatorEnabled();
     typingToggle.addEventListener("change", () => {
@@ -5309,8 +5802,11 @@ async function renderMain(): Promise<void> {
     // Server truth fills anything the local cache doesn't have (fresh device).
     void api
       .getMyProfile()
-      .then(({ statusText, bio, accentColor, fields, appearOffline }) => {
+      .then(({ statusText, bio, accentColor, fields, appearOffline, avatarEffect, bubbleEffect }) => {
         appearOfflineToggle.checked = Boolean(appearOffline);
+        myEffects = { avatar: avatarEffect ?? null, bubble: bubbleEffect ?? null };
+        avatarEffectSelect.value = myEffects.avatar ?? "";
+        bubbleEffectSelect.value = myEffects.bubble ?? "";
         myAppearOffline = Boolean(appearOffline);
 
         if (bio && !bioInput.value) {
@@ -5326,6 +5822,8 @@ async function renderMain(): Promise<void> {
         if (accentColor) {
           accentPicker.value = accentColor;
         }
+
+        refreshEffectPreview();
 
         fields.forEach((field, index) => {
           const row = fieldRows[index];
@@ -5519,6 +6017,20 @@ async function renderMain(): Promise<void> {
           el("div", { class: "settings-section-title" }, "Accent color"),
           el("div", { class: "profile-row" }, accentPicker, clearAccentButton),
           el("div", { class: "meta" }, "Tints your profile card and your name flag in chats."),
+          el("div", { class: "settings-section-title" }, "Effects"),
+          el(
+            "div",
+            { class: "field-row" },
+            el("label", { class: "meta" }, "Profile picture"),
+            avatarEffectSelect,
+            el("label", { class: "meta" }, "Chat bubbles"),
+            bubbleEffectSelect
+          ),
+          el("div", { class: "effect-preview" }, effectPreviewAvatar, effectPreviewBubble),
+          effectStatus,
+          el("div", { class: "meta" }, "Friends see these on your picture and your messages. They use your accent color when you have one."),
+          el("label", { class: "member-pick" }, effectsToggle, "Show profile effects (this device)"),
+          el("div", { class: "meta" }, "Switch off to hide everyone's effects here, yours included. Others still see yours."),
           el("div", { class: "settings-section-title" }, "Presence"),
           el("label", { class: "member-pick" }, appearOfflineToggle, "Appear offline"),
           el(
@@ -5983,6 +6495,7 @@ async function renderMain(): Promise<void> {
   } else {
     const activeGroup = isGroupKey(activePeer.username) ? groupForKey(activePeer.username) : null;
     const history = await loadHistory(activePeer.username);
+    const chatPaper = await chatWallpaper(activePeer.username);
     // Resolve an armed divider: the Nth-from-last received message is where
     // the unread run starts.
     let dividerFresh = false;
@@ -6031,6 +6544,7 @@ async function renderMain(): Promise<void> {
           })()
         )
       );
+      applyUserEffect(bubble, "fx-bub", authorUsername);
 
       if (entry.id) {
         bubble.dataset.mid = entry.id;
@@ -6497,6 +7011,7 @@ async function renderMain(): Promise<void> {
     }
 
     const messageList = el("div", { class: "messages" }, ...withDaySeparators);
+    paintChatWallpaper(messageList, chatPaper);
     // Floats over the bottom of the list whenever the reader is scrolled up;
     // counts what has arrived since they were last at the bottom.
     const jumpButton = el("button", { class: "jump-latest hidden", type: "button" }, "↓ Jump to latest");
@@ -7484,6 +7999,7 @@ async function bootstrapSession(): Promise<void> {
     .getMyProfile()
     .then((profile) => {
       myAccent = profile.accentColor;
+      myEffects = { avatar: profile.avatarEffect ?? null, bubble: profile.bubbleEffect ?? null };
       myAppearOffline = Boolean(profile.appearOffline);
     })
     .catch(() => {});

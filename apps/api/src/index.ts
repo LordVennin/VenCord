@@ -1072,6 +1072,8 @@ route("GET", "/me/profile", ({ req, res }) => {
     statusText: users.getStatusText(session.userId),
     bio: users.getBio(session.userId),
     accentColor: extras.accentColor,
+    avatarEffect: extras.avatarEffect,
+    bubbleEffect: extras.bubbleEffect,
     fields,
     appearOffline: users.getAppearOffline(session.userId),
   });
@@ -1115,6 +1117,39 @@ route("PUT", "/users/me/accent", async ({ req, res }) => {
   users.setAccentColor(session.userId, raw || null);
   notifyFriendsOfProfileChange(session.userId, session.username);
   sendJson(res, 200, { accent: raw || null });
+});
+
+// Profile effects: an animation preset for the avatar and one for chat
+// bubbles. Only ids from these lists are stored — friends' clients turn the
+// id into a CSS class, so nothing free-form ever reaches their page.
+const AVATAR_EFFECTS = new Set(["glow", "pulse", "rainbow", "fire", "frost"]);
+const BUBBLE_EFFECTS = new Set(["glow", "neon", "rainbow", "shimmer", "gradient"]);
+
+route("PUT", "/users/me/effects", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const body = asRecord(await readJsonBody(req));
+  const pick = (value: unknown, allowed: Set<string>, what: string): string | null => {
+    if (value === null || value === undefined || value === "") {
+      return null;
+    }
+
+    if (typeof value !== "string" || !allowed.has(value)) {
+      throw new HttpError(400, "BAD_EFFECT", `Unknown ${what} effect.`);
+    }
+
+    return value;
+  };
+  const avatarEffect = pick(body.avatar, AVATAR_EFFECTS, "avatar");
+  const bubbleEffect = pick(body.bubble, BUBBLE_EFFECTS, "bubble");
+
+  users.setEffects(session.userId, avatarEffect, bubbleEffect);
+  notifyFriendsOfProfileChange(session.userId, session.username);
+  sendJson(res, 200, { avatarEffect, bubbleEffect });
 });
 
 // Free-form profile fields: up to 4 short label/value rows.

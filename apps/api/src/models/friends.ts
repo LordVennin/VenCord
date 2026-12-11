@@ -14,6 +14,8 @@ type FriendEntry = {
   statusText: string | null;
   bio: string | null;
   accentColor: string | null;
+  avatarEffect: string | null;
+  bubbleEffect: string | null;
   fields: Array<{ label: string; value: string }>;
 };
 
@@ -132,7 +134,7 @@ export class FriendRepository {
   listFor(userId: string): FriendState {
     const rows = this.db
       .prepare(
-        `SELECT f.status, f.requested_by, u.username, u.display_name, u.status_text, u.bio, u.accent_color, u.profile_fields
+        `SELECT f.status, f.requested_by, u.username, u.display_name, u.status_text, u.bio, u.accent_color, u.profile_fields, u.avatar_effect, u.bubble_effect
          FROM friendships f
          JOIN users u ON u.id = CASE WHEN f.user_low_id = ? THEN f.user_high_id ELSE f.user_low_id END
          WHERE f.user_low_id = ? OR f.user_high_id = ?
@@ -147,6 +149,8 @@ export class FriendRepository {
       bio: string | null;
       accent_color: string | null;
       profile_fields: string | null;
+      avatar_effect: string | null;
+      bubble_effect: string | null;
     }>;
 
     const state: FriendState = { friends: [], incoming: [], outgoing: [] };
@@ -158,6 +162,8 @@ export class FriendRepository {
         statusText: row.status_text,
         bio: row.bio,
         accentColor: row.accent_color,
+        avatarEffect: row.avatar_effect,
+        bubbleEffect: row.bubble_effect,
         fields: parseFields(row.profile_fields),
       };
 

@@ -21,6 +21,8 @@ export type FriendEntry = {
   statusText: string | null;
   bio: string | null;
   accentColor: string | null;
+  avatarEffect?: string | null;
+  bubbleEffect?: string | null;
   fields: ProfileField[];
 };
 
@@ -387,6 +389,10 @@ export class ApiClient {
     return this.request("PUT", "/users/me/accent", { accent: accent ?? "" });
   }
 
+  setEffects(avatar: string | null, bubble: string | null): Promise<{ avatarEffect: string | null; bubbleEffect: string | null }> {
+    return this.request("PUT", "/users/me/effects", { avatar, bubble });
+  }
+
   setProfileFields(fields: ProfileField[]): Promise<{ fields: ProfileField[] }> {
     return this.request("PUT", "/users/me/fields", { fields });
   }
@@ -399,6 +405,8 @@ export class ApiClient {
     statusText: string | null;
     bio: string | null;
     accentColor: string | null;
+    avatarEffect?: string | null;
+    bubbleEffect?: string | null;
     fields: ProfileField[];
     appearOffline: boolean;
   }> {
