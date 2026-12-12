@@ -35,6 +35,11 @@ contextBridge.exposeInMainWorld("venpointDesktop", Object.freeze({
   cancelUpdate: () => ipcRenderer.invoke("update:cancel"),
   openUpdate: () => ipcRenderer.invoke("update:open"),
   showUpdate: () => ipcRenderer.invoke("update:show"),
+  // Tray: unread dot, bring the window up, and the close-to-tray setting.
+  setUnreadCount: (count) => ipcRenderer.send("shell:unread", Number(count) || 0),
+  showWindow: () => ipcRenderer.send("shell:show"),
+  trayStatus: () => ipcRenderer.invoke("tray:get"),
+  setCloseToTray: (enabled) => ipcRenderer.invoke("tray:set-close-to-tray", Boolean(enabled)),
   setCallActive: (active) => ipcRenderer.invoke("shell:call-active", Boolean(active)),
   setSystemAudioMode: (mode) => ipcRenderer.invoke("system-audio:set-mode", String(mode)),
   // Global push-to-talk: configure the key; receive down/up from the hook.

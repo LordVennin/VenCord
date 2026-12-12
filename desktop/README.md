@@ -33,6 +33,18 @@ On a Wayland session (the default on KDE Plasma) apps cannot position their
 own windows, so the popup lands wherever the compositor puts it — often
 under the mouse pointer. Use system notifications there.
 
+## Tray (closing keeps it running)
+
+Closing the window hides Venpoint to the system tray: messages keep syncing
+and popups, sounds and calls carry on. Click the tray icon (or its menu's
+Open Venpoint) to bring it back, and use Quit Venpoint in that menu to exit.
+The icon shows a red dot while there are unread messages. Launching Venpoint
+again also brings the running copy back; only one copy runs per profile.
+
+Settings → Account → "Closing the window keeps Venpoint running in the tray"
+switches this off. Stock GNOME shows no tray icons without an extension, so
+there it is off unless switched on.
+
 ## Updating (Settings → Account → Check for updates)
 
 The repo is private, so the app asks the Venpoint server, not GitHub. To

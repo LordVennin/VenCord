@@ -2465,9 +2465,22 @@ function totalUnread(): number {
 
 // Surfaces the count where a phone user will actually see it: the tab title
 // and, for an installed PWA, the home-screen icon badge.
+// Desktop app: tray unread dot, and bringing a hidden window back up.
+type DesktopTrayBridge = {
+  setUnreadCount?: (count: number) => void;
+  showWindow?: () => void;
+  trayStatus?: () => Promise<{ closeToTray: boolean; trayLikelyVisible: boolean; hasTray: boolean }>;
+  setCloseToTray?: (enabled: boolean) => Promise<{ closeToTray: boolean }>;
+};
+
+function desktopTray(): DesktopTrayBridge | null {
+  return (window as { venpointDesktop?: DesktopTrayBridge }).venpointDesktop ?? null;
+}
+
 function updateUnreadIndicators(): void {
   const total = totalUnread();
   document.title = total > 0 ? `(${total}) Venpoint` : "Venpoint";
+  desktopTray()?.setUnreadCount?.(total);
 
   const badging = navigator as Navigator & {
     setAppBadge?: (count?: number) => Promise<void>;
@@ -2648,6 +2661,7 @@ async function registerServiceWorker(): Promise<void> {
       const data = event.data as { type?: string; username?: string } | null;
 
       if (data?.type === "open-conversation" && data.username) {
+        desktopTray()?.showWindow?.();
         openConversation(data.username);
       }
 
@@ -3865,6 +3879,7 @@ async function maybeNotify(
     const notification = new Notification(title, options);
     notification.onclick = () => {
       window.focus();
+      desktopTray()?.showWindow?.();
       openConversation(conversationKey);
     };
   } catch (error) {
@@ -5979,6 +5994,31 @@ async function renderMain(): Promise<void> {
     const desktopInfo = desktopUpdateBridge();
     const updateBox = desktopInfo ? desktopUpdateBox() : null;
 
+    // Desktop app (builds with a tray): what closing the window does.
+    const trayBridge = desktopTray();
+    const trayToggle = el("input", { type: "checkbox", class: "close-to-tray" }) as HTMLInputElement;
+    const trayNote = el("div", { class: "meta tray-note" });
+    const trayRow = trayBridge?.trayStatus
+      ? el("div", {}, el("label", { class: "member-pick" }, trayToggle, "Closing the window keeps Venpoint running in the tray"), trayNote)
+      : null;
+
+    if (trayBridge?.trayStatus) {
+      const describe = (on: boolean, likelyVisible: boolean) => {
+        trayNote.textContent = on
+          ? `Messages, popups and calls keep working while the window is closed. Quit from the tray icon's menu.${
+              likelyVisible ? "" : " Your desktop may not show tray icons; opening Venpoint again brings the window back."
+            }`
+          : "Closing the window quits Venpoint.";
+      };
+      void trayBridge.trayStatus().then(({ closeToTray, trayLikelyVisible }) => {
+        trayToggle.checked = closeToTray;
+        describe(closeToTray, trayLikelyVisible);
+        trayToggle.addEventListener("change", () => {
+          void trayBridge.setCloseToTray?.(trayToggle.checked).then(({ closeToTray: now }) => describe(now, trayLikelyVisible));
+        });
+      });
+    }
+
     // Notification style + sound.
     const styleRadio = (value: "app" | "system", label: string) => {
       const input = el("input", { type: "radio", name: "notify-style", value, class: `notify-style-${value}` }) as HTMLInputElement;
@@ -6629,7 +6669,7 @@ async function renderMain(): Promise<void> {
           saveButton,
           passwordStatus,
           ...(updateBox
-            ? [el("div", { class: "settings-section-title" }, "Desktop app"), updateBox]
+            ? [el("div", { class: "settings-section-title" }, "Desktop app"), ...(trayRow ? [trayRow] : []), updateBox]
             : []),
         ],
       },

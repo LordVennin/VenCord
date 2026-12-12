@@ -7,7 +7,7 @@
 // (contextIsolation on, nodeIntegration off, sandboxed). The preload exposes
 // exactly one read-only marker object. Navigation is pinned to the app
 // origin; everything else opens in the system browser.
-const { app, BrowserWindow, desktopCapturer, ipcMain, Menu, MessageChannelMain, powerSaveBlocker, screen, session, shell, utilityProcess } = require("electron");
+const { app, BrowserWindow, desktopCapturer, ipcMain, Menu, MessageChannelMain, nativeImage, Notification, powerSaveBlocker, screen, session, shell, Tray, utilityProcess } = require("electron");
 const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -21,6 +21,20 @@ const shareAudio = require("./share-audio.js");
 if (process.env.VENPOINT_USER_DATA) {
   app.setPath("userData", process.env.VENPOINT_USER_DATA);
 }
+
+// One copy per profile: launching Venpoint again (from the menu, a desktop
+// shortcut, the taskbar) brings back the running one — including when it
+// is hidden in the tray — instead of a second copy fighting over the same
+// account data.
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
+
+app.on("second-instance", () => {
+  showMainWindow();
+});
 
 const APP_URL = process.env.VENPOINT_URL ?? "https://venpoint.fyi";
 
@@ -1004,8 +1018,7 @@ ipcMain.on("toast:click", (event, key) => {
     mainWindow.restore();
   }
 
-  mainWindow.show();
-  mainWindow.focus();
+  showMainWindow();
   mainWindow.webContents.send("notify:open", String(key));
 });
 
@@ -1264,6 +1277,123 @@ function pickShareSource(infoPromise) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Tray icon and close-to-tray. Closing the window hides it: messages keep
+// syncing and popups, sounds and calls carry on. Quit from the tray menu.
+//
+// Plain GNOME shows no tray icons without an extension, so a hidden window
+// would have nothing to click to bring it back: there, closing quits unless
+// the user switches close-to-tray on. Launching Venpoint again always brings
+// the window back either way (single instance, above).
+// ---------------------------------------------------------------------------
+let tray = null;
+let isQuitting = false;
+let unreadCount = 0;
+
+function trayLikelyVisible() {
+  if (process.platform !== "linux") {
+    return true;
+  }
+
+  const desktop = (process.env.XDG_CURRENT_DESKTOP ?? "").toLowerCase();
+  // Ubuntu's GNOME ships the AppIndicator extension; stock GNOME does not.
+  return !(desktop.includes("gnome") && !desktop.includes("ubuntu"));
+}
+
+function closeToTrayEnabled() {
+  const stored = readShellSettings().closeToTray;
+  return stored === "on" || (stored !== "off" && trayLikelyVisible());
+}
+
+function showMainWindow() {
+  if (!app.isReady()) {
+    return;
+  }
+
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function quitVenpoint() {
+  isQuitting = true;
+  app.quit();
+}
+
+function trayImage(unread) {
+  return nativeImage.createFromPath(path.join(__dirname, "tray", unread ? "icon-unread.png" : "icon.png"));
+}
+
+function refreshTray() {
+  if (!tray || tray.isDestroyed()) {
+    return;
+  }
+
+  tray.setImage(trayImage(unreadCount > 0));
+  tray.setToolTip(unreadCount > 0 ? `Venpoint — ${unreadCount} unread` : "Venpoint");
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: unreadCount > 0 ? `Open Venpoint (${unreadCount} unread)` : "Open Venpoint", click: showMainWindow },
+      { type: "separator" },
+      { label: "Quit Venpoint", click: quitVenpoint },
+    ])
+  );
+}
+
+function createTray() {
+  try {
+    tray = new Tray(trayImage(false));
+  } catch (error) {
+    console.warn("Tray icon unavailable:", error.message);
+    tray = null;
+    return;
+  }
+
+  // Windows: left click opens. Linux tray hosts mostly show the menu on any
+  // click; where they report a click, it opens too.
+  tray.on("click", showMainWindow);
+  tray.on("double-click", showMainWindow);
+  refreshTray();
+}
+
+ipcMain.on("shell:unread", (event, count) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    return;
+  }
+
+  const next = Math.max(0, Math.min(9999, Math.floor(Number(count) || 0)));
+
+  if (next !== unreadCount) {
+    unreadCount = next;
+    refreshTray();
+  }
+});
+
+// A notification click in the page: bring the (possibly hidden) window up.
+ipcMain.on("shell:show", (event) => {
+  if (mainWindow && event.sender === mainWindow.webContents) {
+    showMainWindow();
+  }
+});
+
+ipcMain.handle("tray:get", () => ({ closeToTray: closeToTrayEnabled(), trayLikelyVisible: trayLikelyVisible(), hasTray: Boolean(tray) }));
+
+ipcMain.handle("tray:set-close-to-tray", (event, enabled) => {
+  if (mainWindow && event.sender === mainWindow.webContents) {
+    writeShellSettings({ closeToTray: enabled ? "on" : "off" });
+  }
+
+  return { closeToTray: closeToTrayEnabled() };
+});
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -1336,6 +1466,30 @@ function createWindow() {
 
   void mainWindow.loadURL(APP_URL);
   mainWindow.on("focus", () => mainWindow?.flashFrame(false));
+  // Closing hides to the tray (see closeToTrayEnabled); Quit really quits.
+  mainWindow.on("close", (event) => {
+    if (isQuitting || !tray || !closeToTrayEnabled()) {
+      return;
+    }
+
+    event.preventDefault();
+    mainWindow.hide();
+
+    // Say so once, so nobody thinks Venpoint crashed or quit.
+    if (!readShellSettings().trayHintShown) {
+      writeShellSettings({ trayHintShown: true });
+
+      try {
+        new Notification({
+          title: "Venpoint is still running",
+          body: "It keeps running in the tray so messages and calls still reach you. Quit from the tray icon's menu.",
+          icon: path.join(__dirname, "tray", "icon@2x.png"),
+        }).show();
+      } catch {
+        // no notification support: nothing else to do
+      }
+    }
+  });
   mainWindow.on("closed", () => {
     mainWindow = null;
 
@@ -1604,6 +1758,7 @@ app.whenReady().then(() => {
     }
   });
 
+  createTray();
   createWindow();
 
   app.on("activate", () => {
@@ -1611,6 +1766,12 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+});
+
+// Any real quit (tray menu, OS logout or shutdown, the installer) must get
+// past the close-to-tray handler.
+app.on("before-quit", () => {
+  isQuitting = true;
 });
 
 app.on("will-quit", () => {

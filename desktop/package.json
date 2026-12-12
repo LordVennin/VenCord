@@ -28,6 +28,7 @@
       "share-audio.js",
       "picker/**",
       "toast/**",
+      "tray/**",
       "native/build/Release/*.node"
     ],
     "asarUnpack": [

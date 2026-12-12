@@ -36,7 +36,7 @@ function localRequires(relative) {
 }
 
 test("entry points are packaged", () => {
-  for (const entry of ["main.js", "preload.js", "audio-worker.js", "picker/preload.js", "picker/picker.html", "toast/preload.js", "toast/toast.html"]) {
+  for (const entry of ["main.js", "preload.js", "audio-worker.js", "picker/preload.js", "picker/picker.html", "toast/preload.js", "toast/toast.html", "tray/icon.png", "tray/icon@2x.png", "tray/icon-unread.png", "tray/icon-unread@2x.png"]) {
     assert.ok(packaged(entry), `${entry} missing from build.files`);
   }
 });
@@ -80,6 +80,10 @@ test("main.js keeps its load-bearing definitions", () => {
     'ipcMain.handle("system-audio:diagnose"',
     'ipcMain.handle("ptt:set-key"',
     "app.whenReady().then(",
+    "function createTray(",
+    "function showMainWindow(",
+    "requestSingleInstanceLock(",
+    'app.on("before-quit"',
   ]) {
     assert.ok(main.includes(needle), `main.js lost ${needle}`);
   }
