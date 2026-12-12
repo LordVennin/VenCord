@@ -3794,3 +3794,32 @@ body[data-shell="rail"] .typing-line {
   font-size: 12px;
   margin-bottom: 4px;
 }
+
+/* Settings → Profile: the current banner, at the profile card's proportions. */
+.banner-preview {
+  width: 100%;
+  max-width: 400px;
+  aspect-ratio: 400 / 120;
+  border-radius: 8px;
+  border: 1px solid var(--edge);
+  background: linear-gradient(120deg, var(--band-a), var(--band-b));
+  background-size: cover;
+  background-position: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 8px;
+  box-sizing: border-box;
+}
+
+.banner-preview:not(.has-banner)[style*="--pa"] {
+  background: linear-gradient(120deg, var(--pa), color-mix(in srgb, var(--pa) 45%, #000));
+}
+
+.banner-preview .meta {
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+}

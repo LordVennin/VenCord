@@ -6424,6 +6424,27 @@ async function renderMain(): Promise<void> {
     });
 
     const removeBannerButton = el("button", { class: "ghost" }, "Remove banner");
+    // What friends see across the top of your profile card, at its shape.
+    const bannerPreview = el("div", { class: "banner-preview" }, el("span", { class: "meta" }, "Loading…"));
+    removeBannerButton.hidden = true;
+
+    if (me) {
+      if (myAccent) {
+        bannerPreview.style.setProperty("--pa", myAccent);
+      }
+
+      void bannerUrlFor(me.username).then((url) => {
+        if (url) {
+          bannerPreview.style.backgroundImage = `url("${url}")`;
+          bannerPreview.replaceChildren();
+          bannerPreview.classList.add("has-banner");
+          removeBannerButton.hidden = false;
+        } else {
+          bannerPreview.replaceChildren(el("span", { class: "meta" }, "No banner — friends see a plain color strip"));
+        }
+      });
+    }
+
     removeBannerButton.addEventListener("click", () => {
       void api
         .deleteBanner()
@@ -6562,6 +6583,7 @@ async function renderMain(): Promise<void> {
           el("div", { class: "settings-section-title" }, "Avatar"),
           el("div", { class: "profile-row" }, avatarPreview, uploadButton, removeAvatarButton, avatarInput),
           el("div", { class: "settings-section-title" }, "Banner"),
+          bannerPreview,
           el("div", { class: "profile-row" }, bannerButton, removeBannerButton, bannerInput),
           el("div", { class: "meta" }, "A wide image across your profile card and behind your widget on friends' Home screens."),
           el("div", { class: "settings-section-title" }, "Accent color"),
