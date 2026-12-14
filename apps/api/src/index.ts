@@ -14,6 +14,8 @@ import {
   UserInputValidationError,
   UserRepository,
   normalizeUsername,
+  IMAGE_KINDS,
+  type ImageKind,
 } from "./models/user.ts";
 import {
   MailboxRepository,
@@ -263,6 +265,7 @@ const AVATAR_UPLOADS_PER_HOUR = envLimit("RATE_LIMIT_AVATAR_UPLOADS_PER_HOUR", 1
 // the expected size.
 const MAX_AVATAR_BYTES = 256 * 1024;
 const MAX_BANNER_BYTES = 1024 * 1024;
+const MAX_NAMEPLATE_BYTES = 512 * 1024;
 const MAX_WALLPAPER_BYTES = 2 * 1024 * 1024;
 const WALLPAPER_UPLOADS_PER_HOUR = envLimit("RATE_LIMIT_WALLPAPER_UPLOADS_PER_HOUR", 20);
 const WALLPAPER_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
@@ -1075,6 +1078,8 @@ route("GET", "/me/profile", ({ req, res }) => {
     statusText: users.getStatusText(session.userId),
     bio: users.getBio(session.userId),
     accentColor: extras.accentColor,
+    imagePositions: users.getImagePositions(session.userId),
+    hasNameplate: Boolean(users.getNameplate(session.username)),
     avatarEffect: extras.avatarEffect,
     bubbleEffect: extras.bubbleEffect,
     fields,
@@ -1225,6 +1230,7 @@ route("PUT", "/users/me/banner", async ({ req, res }) => {
   requireImageBytes(bytes, mimeType, "banner");
 
   users.setBanner(session.userId, bytes, mimeType);
+  users.setImagePosition(session.userId, "banner", null);
   notifyFriendsOfProfileChange(session.userId, session.username);
   sendJson(res, 200, { ok: true });
 });
@@ -1237,6 +1243,7 @@ route("DELETE", "/users/me/banner", ({ req, res }) => {
   }
 
   users.setBanner(session.userId, null, null);
+  users.setImagePosition(session.userId, "banner", null);
   notifyFriendsOfProfileChange(session.userId, session.username);
   sendJson(res, 200, { ok: true });
 });
@@ -1271,6 +1278,112 @@ route("GET", "/users/:username/banner", ({ req, res, params }) => {
   res.end(Buffer.from(banner.bytes));
 });
 
+// Nameplate: a wide image behind your row in friends' chat lists. Same
+// rules and audience as the banner.
+route("PUT", "/users/me/nameplate", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  takeRateLimit(`avatar:${session.userId}`, AVATAR_UPLOADS_PER_HOUR, 60 * 60 * 1000);
+  const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+
+  if (!AVATAR_MIME_TYPES.has(mimeType)) {
+    throw new HttpError(400, "UNSUPPORTED_NAMEPLATE_TYPE", "Nameplates must be PNG, JPEG, WebP or GIF.");
+  }
+
+  const bytes = await readRawBody(req, MAX_NAMEPLATE_BYTES);
+
+  if (bytes.length === 0) {
+    throw new HttpError(400, "EMPTY_NAMEPLATE", "Nameplate body is empty.");
+  }
+
+  requireImageBytes(bytes, mimeType, "nameplate");
+  users.setNameplate(session.userId, bytes, mimeType);
+  users.setImagePosition(session.userId, "nameplate", null);
+  notifyFriendsOfProfileChange(session.userId, session.username);
+  sendJson(res, 200, { ok: true });
+});
+
+route("DELETE", "/users/me/nameplate", ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  users.setNameplate(session.userId, null, null);
+  users.setImagePosition(session.userId, "nameplate", null);
+  notifyFriendsOfProfileChange(session.userId, session.username);
+  sendJson(res, 200, { ok: true });
+});
+
+route("GET", "/users/:username/nameplate", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const nameplate = users.getNameplate(decodeURIComponent(params.username));
+
+  if (!nameplate) {
+    throw new HttpError(404, "NO_NAMEPLATE", "No nameplate set.");
+  }
+
+  const etag = `"${nameplate.updatedAt}"`;
+
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, { ETag: etag });
+    res.end();
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": nameplate.mimeType,
+    "Content-Length": nameplate.bytes.length,
+    "Cache-Control": "private, no-cache",
+    ETag: etag,
+  });
+  res.end(Buffer.from(nameplate.bytes));
+});
+
+// Where an image is anchored inside its frame (avatar circle, banner strip,
+// nameplate row), as percentages; null puts it back in the centre.
+route("PUT", "/users/me/image-position", async ({ req, res }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const body = asRecord(await readJsonBody(req));
+  const kind = body.kind;
+
+  if (typeof kind !== "string" || !(IMAGE_KINDS as string[]).includes(kind)) {
+    throw new HttpError(400, "BAD_IMAGE_KIND", "kind must be avatar, banner or nameplate.");
+  }
+
+  let position: [number, number] | null = null;
+
+  if (body.x !== null && body.x !== undefined) {
+    const x = Number(body.x);
+    const y = Number(body.y);
+
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new HttpError(400, "BAD_IMAGE_POSITION", "x and y must be numbers from 0 to 100.");
+    }
+
+    position = [Math.round(Math.min(100, Math.max(0, x)) * 10) / 10, Math.round(Math.min(100, Math.max(0, y)) * 10) / 10];
+  }
+
+  const positions = users.setImagePosition(session.userId, kind as ImageKind, position);
+  notifyFriendsOfProfileChange(session.userId, session.username);
+  sendJson(res, 200, { imagePositions: positions });
+});
+
 route("PUT", "/users/me/avatar", async ({ req, res }) => {
   const session = requireActiveSession(req, res);
 
@@ -1294,6 +1407,7 @@ route("PUT", "/users/me/avatar", async ({ req, res }) => {
   requireImageBytes(bytes, mimeType, "avatar");
 
   users.setAvatar(session.userId, bytes, mimeType);
+  users.setImagePosition(session.userId, "avatar", null);
   notifyFriendsOfProfileChange(session.userId, session.username);
   sendJson(res, 200, { ok: true });
 });
@@ -1306,6 +1420,7 @@ route("DELETE", "/users/me/avatar", ({ req, res }) => {
   }
 
   users.setAvatar(session.userId, null, null);
+  users.setImagePosition(session.userId, "avatar", null);
   notifyFriendsOfProfileChange(session.userId, session.username);
   sendJson(res, 200, { ok: true });
 });

@@ -489,11 +489,48 @@ test("profile bio and banner: friend-visible, limits enforced, ETag reads", asyn
   await zola.api.request("PUT", "/users/me/effects", { avatar: null, bubble: "neon" });
   assert.equal((await zola.api.request("GET", "/me/profile")).avatarEffect, null);
 
-  // Bad accent, unknown effect ids, too many fields, oversize labels: refused.
+  // Nameplate + image positions: friends see a version and the anchors;
+  // a new upload re-centres that image; nonsense positions are refused.
+  const plateBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9, 9]);
+  const plateUp = await fetch(`${API_BASE}/users/me/nameplate`, {
+    method: "PUT",
+    headers: { "Content-Type": "image/png", Authorization: `Bearer ${zola.token}` },
+    body: plateBytes,
+  });
+  assert.equal(plateUp.status, 200);
+  await zola.api.request("PUT", "/users/me/image-position", { kind: "nameplate", x: 12.34, y: 150 });
+  await zola.api.request("PUT", "/users/me/image-position", { kind: "avatar", x: 0, y: 40 });
+  type Placed = { username: string; nameplateVersion: string | null; imagePositions: Record<string, [number, number]> };
+  const placed = ((await zeke.api.request("GET", "/friends")).friends as Placed[]).find((entry) => entry.username === "zola");
+  assert.ok(placed?.nameplateVersion);
+  assert.deepEqual(placed?.imagePositions, { nameplate: [12.3, 100], avatar: [0, 40] });
+  const plateRead = await fetch(`${API_BASE}/users/zola/nameplate`, { headers: { Authorization: `Bearer ${zeke.token}` } });
+  assert.deepEqual(new Uint8Array(await plateRead.arrayBuffer()), plateBytes);
+  const ownProfile = await zola.api.request("GET", "/me/profile");
+  assert.equal(ownProfile.hasNameplate, true);
+  const plateAgain = await fetch(`${API_BASE}/users/me/nameplate`, {
+    method: "PUT",
+    headers: { "Content-Type": "image/png", Authorization: `Bearer ${zola.token}` },
+    body: plateBytes,
+  });
+  assert.equal(plateAgain.status, 200);
+  assert.deepEqual((await zola.api.request("GET", "/me/profile")).imagePositions, { avatar: [0, 40] });
+  await zola.api.request("DELETE", "/users/me/nameplate");
+  assert.equal(((await zeke.api.request("GET", "/friends")).friends as Placed[]).find((entry) => entry.username === "zola")?.nameplateVersion, null);
+  const fakePlate = await fetch(`${API_BASE}/users/me/nameplate`, {
+    method: "PUT",
+    headers: { "Content-Type": "image/png", Authorization: `Bearer ${zola.token}` },
+    body: new TextEncoder().encode("<svg onload=alert(1)>"),
+  });
+  assert.equal(fakePlate.status, 400);
+
+  // Bad accent, unknown effect ids, bad positions, too many fields, oversize labels: refused.
   for (const bad of [
     ["/users/me/accent", { accent: "red" }],
     ["/users/me/effects", { avatar: "x\" onload=alert(1)", bubble: null }],
     ["/users/me/effects", { avatar: null, bubble: "glow fx-ava-fire" }],
+    ["/users/me/image-position", { kind: "background-image", x: 1, y: 1 }],
+    ["/users/me/image-position", { kind: "banner", x: "left", y: 1 }],
     ["/users/me/fields", { fields: Array.from({ length: 5 }, (_, i) => ({ label: `l${i}`, value: "v" })) }],
     ["/users/me/fields", { fields: [{ label: "x".repeat(25), value: "v" }] }],
   ] as const) {

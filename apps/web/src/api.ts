@@ -26,8 +26,13 @@ export type FriendEntry = {
   accentColor: string | null;
   avatarEffect?: string | null;
   bubbleEffect?: string | null;
+  imagePositions?: ImagePositions;
+  nameplateVersion?: string | null;
   fields: ProfileField[];
 };
+
+export type ImageKind = "avatar" | "banner" | "nameplate";
+export type ImagePositions = Partial<Record<ImageKind, [number, number]>>;
 
 export type FriendState = {
   friends: FriendEntry[];
@@ -462,6 +467,8 @@ export class ApiClient {
     accentColor: string | null;
     avatarEffect?: string | null;
     bubbleEffect?: string | null;
+    imagePositions?: ImagePositions;
+    hasNameplate?: boolean;
     fields: ProfileField[];
     appearOffline: boolean;
   }> {
@@ -488,6 +495,52 @@ export class ApiClient {
         typeof payload.message === "string" ? payload.message : "Banner upload failed."
       );
     }
+  }
+
+  async uploadNameplate(bytes: Blob): Promise<void> {
+    const response = await fetch("/api/users/me/nameplate", {
+      method: "PUT",
+      headers: {
+        "Content-Type": bytes.type || "image/webp",
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+      body: bytes,
+    });
+
+    this.absorbRefreshedToken(response);
+
+    if (!response.ok) {
+      const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      throw new ApiError(
+        response.status,
+        typeof payload.code === "string" ? payload.code : "UNKNOWN",
+        typeof payload.message === "string" ? payload.message : "Nameplate upload failed."
+      );
+    }
+  }
+
+  deleteNameplate(): Promise<{ ok: boolean }> {
+    return this.request("DELETE", "/users/me/nameplate");
+  }
+
+  async fetchNameplate(username: string): Promise<Blob | null> {
+    const response = await fetch(`/api/users/${encodeURIComponent(username)}/nameplate`, {
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    return response.blob();
+  }
+
+  setImagePosition(kind: ImageKind, position: [number, number] | null): Promise<{ imagePositions: ImagePositions }> {
+    return this.request("PUT", "/users/me/image-position", {
+      kind,
+      x: position ? position[0] : null,
+      y: position ? position[1] : null,
+    });
   }
 
   deleteBanner(): Promise<{ ok: boolean }> {

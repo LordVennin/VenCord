@@ -89,6 +89,16 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     db.exec("ALTER TABLE users ADD COLUMN bubble_effect TEXT;");
   }
 
+  // Nameplate: a wide image behind the user's row in friends' chat lists.
+  // Image positions: where each profile image is anchored when cropped to
+  // its frame ({ avatar: [x, y], banner: [x, y], nameplate: [x, y] }, in %).
+  if (!userColumns.some((column) => column.name === "nameplate")) {
+    db.exec("ALTER TABLE users ADD COLUMN nameplate BLOB;");
+    db.exec("ALTER TABLE users ADD COLUMN nameplate_type TEXT;");
+    db.exec("ALTER TABLE users ADD COLUMN nameplate_updated_at TEXT;");
+    db.exec("ALTER TABLE users ADD COLUMN image_positions TEXT;");
+  }
+
   // Appear offline: while set, /presence reports this user as offline —
   // nothing else changes (messages, calls, and streams work as usual).
   if (!userColumns.some((column) => column.name === "appear_offline")) {

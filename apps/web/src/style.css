@@ -3823,3 +3823,55 @@ body[data-shell="rail"] .typing-line {
   border-radius: 6px;
   font-size: 12px;
 }
+
+/* ---------------------------------------------------------------------------
+   Nameplates: a picture behind a row in the chat list (and behind your own
+   name above it). The inline style layers a darkening gradient over it.
+--------------------------------------------------------------------------- */
+.contact.has-nameplate,
+.me.has-nameplate {
+  color: #fff;
+  border-radius: 6px;
+}
+
+.contact.has-nameplate .contact-name,
+.contact.has-nameplate .contact-status,
+.me.has-nameplate small {
+  color: #fff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+
+.me.has-nameplate {
+  padding: 6px 8px;
+}
+
+/* The picture would hide the usual hover/selected tint: outline instead. */
+.contact.has-nameplate:hover {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 35%, transparent);
+}
+
+.contact.has-nameplate.active {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.nameplate-preview {
+  max-width: 260px;
+  border: 1px solid var(--edge);
+  margin-bottom: 8px;
+  cursor: default;
+}
+
+/* Drag-to-reposition frames (Settings → Profile). */
+.repositionable {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.repositionable.dragging {
+  cursor: grabbing;
+}
+
+.repositionable img {
+  pointer-events: none;
+}

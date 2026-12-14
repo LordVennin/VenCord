@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { parseImagePositions, type ImagePositions } from "./user.ts";
 
 // Friendships are the consent layer: the server refuses to hand out key
 // bundles or accept mail between users who are neither friends nor members of
@@ -16,6 +17,8 @@ type FriendEntry = {
   accentColor: string | null;
   avatarEffect: string | null;
   bubbleEffect: string | null;
+  imagePositions: ImagePositions;
+  nameplateVersion: string | null;
   fields: Array<{ label: string; value: string }>;
 };
 
@@ -134,7 +137,7 @@ export class FriendRepository {
   listFor(userId: string): FriendState {
     const rows = this.db
       .prepare(
-        `SELECT f.status, f.requested_by, u.username, u.display_name, u.status_text, u.bio, u.accent_color, u.profile_fields, u.avatar_effect, u.bubble_effect
+        `SELECT f.status, f.requested_by, u.username, u.display_name, u.status_text, u.bio, u.accent_color, u.profile_fields, u.avatar_effect, u.bubble_effect, u.image_positions, u.nameplate_updated_at
          FROM friendships f
          JOIN users u ON u.id = CASE WHEN f.user_low_id = ? THEN f.user_high_id ELSE f.user_low_id END
          WHERE f.user_low_id = ? OR f.user_high_id = ?
@@ -151,6 +154,8 @@ export class FriendRepository {
       profile_fields: string | null;
       avatar_effect: string | null;
       bubble_effect: string | null;
+      image_positions: string | null;
+      nameplate_updated_at: string | null;
     }>;
 
     const state: FriendState = { friends: [], incoming: [], outgoing: [] };
@@ -164,6 +169,8 @@ export class FriendRepository {
         accentColor: row.accent_color,
         avatarEffect: row.avatar_effect,
         bubbleEffect: row.bubble_effect,
+        imagePositions: parseImagePositions(row.image_positions),
+        nameplateVersion: row.nameplate_updated_at,
         fields: parseFields(row.profile_fields),
       };
 

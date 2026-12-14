@@ -231,6 +231,49 @@ export class UserRepository {
     };
   }
 
+  setNameplate(userId: string, bytes: Uint8Array | null, mimeType: string | null, now = new Date()): void {
+    this.db
+      .prepare("UPDATE users SET nameplate = ?, nameplate_type = ?, nameplate_updated_at = ? WHERE id = ?")
+      .run(bytes, mimeType, bytes ? now.toISOString() : null, userId);
+  }
+
+  getNameplate(username: string): { bytes: Uint8Array; mimeType: string; updatedAt: string } | undefined {
+    const row = this.db
+      .prepare("SELECT nameplate, nameplate_type, nameplate_updated_at FROM users WHERE username = ?")
+      .get(normalizeUsername(username)) as
+      | { nameplate: Uint8Array | null; nameplate_type: string | null; nameplate_updated_at: string | null }
+      | undefined;
+
+    if (!row?.nameplate || !row.nameplate_type) {
+      return undefined;
+    }
+
+    return { bytes: row.nameplate, mimeType: row.nameplate_type, updatedAt: row.nameplate_updated_at ?? "" };
+  }
+
+  getImagePositions(userId: string): ImagePositions {
+    const row = this.db.prepare("SELECT image_positions FROM users WHERE id = ?").get(userId) as
+      | { image_positions: string | null }
+      | undefined;
+    return parseImagePositions(row?.image_positions ?? null);
+  }
+
+  // Sets one image's anchor, or clears it (back to centred) with null.
+  setImagePosition(userId: string, kind: ImageKind, position: [number, number] | null): ImagePositions {
+    const next = this.getImagePositions(userId);
+
+    if (position) {
+      next[kind] = position;
+    } else {
+      delete next[kind];
+    }
+
+    this.db
+      .prepare("UPDATE users SET image_positions = ? WHERE id = ?")
+      .run(Object.keys(next).length > 0 ? JSON.stringify(next) : null, userId);
+    return next;
+  }
+
   setBanner(userId: string, bytes: Uint8Array | null, mimeType: string | null, now = new Date()): void {
     this.db
       .prepare("UPDATE users SET banner = ?, banner_type = ?, banner_updated_at = ? WHERE id = ?")
@@ -310,4 +353,33 @@ export class UserRepository {
     return row ? mapUserRow(row) : undefined;
   }
 
+}
+
+export type ImageKind = "avatar" | "banner" | "nameplate";
+export type ImagePositions = Partial<Record<ImageKind, [number, number]>>;
+export const IMAGE_KINDS: ImageKind[] = ["avatar", "banner", "nameplate"];
+
+// Stored JSON is re-validated on the way out: two numbers 0-100 per kind.
+export function parseImagePositions(raw: string | null): ImagePositions {
+  const result: ImagePositions = {};
+
+  try {
+    const parsed = JSON.parse(raw ?? "{}") as Record<string, unknown>;
+
+    for (const kind of IMAGE_KINDS) {
+      const value = parsed?.[kind];
+
+      if (
+        Array.isArray(value) &&
+        value.length === 2 &&
+        value.every((part) => typeof part === "number" && Number.isFinite(part) && part >= 0 && part <= 100)
+      ) {
+        result[kind] = [value[0], value[1]];
+      }
+    }
+  } catch {
+    // unreadable: everything centred
+  }
+
+  return result;
 }

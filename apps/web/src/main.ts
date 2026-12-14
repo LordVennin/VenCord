@@ -7,6 +7,8 @@ import {
   type ApiUser,
   type EmoteSummary,
   type FriendState,
+  type ImageKind,
+  type ImagePositions,
   type MuteState,
 } from "./api.ts";
 import { dayLabel, messageStamp } from "./timestamps.ts";
@@ -1616,38 +1618,47 @@ function avatarEl(username: string, displayName: string, size: number, isGroup =
   // caused). Inserting into a briefly-detached node is harmless.
   void avatarUrlFor(username).then((url) => {
     if (url) {
-      wrap.replaceChildren(el("img", { src: url, alt: "" }));
+      const img = el("img", { src: url, alt: "" });
+
+      if (!isGroup) {
+        img.style.objectPosition = imagePosition(username, "avatar");
+      }
+
+      wrap.replaceChildren(img);
     }
   });
 
   return wrap;
 }
 
-// Downscales a picked image to a small square before upload: a phone photo
-// becomes a few KB of WebP instead of a multi-MB original.
-async function resizeAvatar(file: File): Promise<Blob> {
+// Scales a picked picture down to cover a frame of at least minW×minH,
+// keeping up to maxW×maxH of it (centred) so there is room to drag it into
+// place afterwards. A phone photo becomes a few dozen KB of WebP.
+async function resizeCover(file: File, minW: number, minH: number, maxW: number, maxH: number): Promise<Blob> {
   const bitmap = await createImageBitmap(file);
-  const side = 192;
+  const scale = Math.max(minW / bitmap.width, minH / bitmap.height);
+  const width = Math.max(1, Math.round(Math.min(bitmap.width * scale, maxW)));
+  const height = Math.max(1, Math.round(Math.min(bitmap.height * scale, maxH)));
   const canvas = document.createElement("canvas");
-  canvas.width = side;
-  canvas.height = side;
-  const context = canvas.getContext("2d")!;
-  // Cover-crop the center square.
-  const source = Math.min(bitmap.width, bitmap.height);
-  const sx = (bitmap.width - source) / 2;
-  const sy = (bitmap.height - source) / 2;
-  context.drawImage(bitmap, sx, sy, source, source, 0, 0, side, side);
+  canvas.width = width;
+  canvas.height = height;
+  const sw = width / scale;
+  const sh = height / scale;
+  canvas.getContext("2d")!.drawImage(bitmap, (bitmap.width - sw) / 2, (bitmap.height - sh) / 2, sw, sh, 0, 0, width, height);
   bitmap.close();
 
-  const blob = await new Promise<Blob | null>((resolvePromise) =>
-    canvas.toBlob(resolvePromise, "image/webp", 0.85)
-  );
+  const blob = await new Promise<Blob | null>((resolvePromise) => canvas.toBlob(resolvePromise, "image/webp", 0.85));
 
   if (!blob) {
     throw new Error("Could not process that image.");
   }
 
   return blob;
+}
+
+// Avatars: at least 192px on the short side, up to 3× that on the long one.
+function resizeAvatar(file: File): Promise<Blob> {
+  return resizeCover(file, 192, 192, 576, 576);
 }
 
 // Banners: same fetch/cache mechanics as avatars, keyed separately. They
@@ -1678,6 +1689,202 @@ function invalidateBanner(username: string): void {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Image positions: where each profile image sits inside its frame when the
+// frame crops it (avatar circle, banner strip, nameplate row), as x/y
+// percentages. Set by dragging in Settings → Profile; centred by default.
+// ---------------------------------------------------------------------------
+let myImagePositions: ImagePositions = {};
+// Version of my own nameplate (null: none), for the header and the cache.
+let myNameplateVersion: string | null = null;
+
+function imagePositionOf(username: string, kind: ImageKind): [number, number] {
+  const positions =
+    username === api.currentUser?.username
+      ? myImagePositions
+      : friendState.friends.find((entry) => entry.username === username)?.imagePositions ?? {};
+  return positions[kind] ?? [50, 50];
+}
+
+function imagePosition(username: string, kind: ImageKind): string {
+  const [x, y] = imagePositionOf(username, kind);
+  return `${x}% ${y}%`;
+}
+
+// Nameplates: a wide image behind someone's row in the chat list. Only
+// fetched for people who have one (the friend listing says so, with a
+// version that changes on every upload).
+const nameplateFetches = new Map<string, Promise<string | null>>();
+
+function nameplateVersionOf(username: string): string | null {
+  if (username === api.currentUser?.username) {
+    return myNameplateVersion;
+  }
+
+  return friendState.friends.find((entry) => entry.username === username)?.nameplateVersion ?? null;
+}
+
+function nameplateUrlFor(username: string): Promise<string | null> {
+  const version = nameplateVersionOf(username);
+
+  if (!version) {
+    return Promise.resolve(null);
+  }
+
+  const key = `${username}|${version}`;
+  let pending = nameplateFetches.get(key);
+
+  if (!pending) {
+    pending = api
+      .fetchNameplate(username)
+      .then((blob) => (blob ? URL.createObjectURL(blob) : null))
+      .catch(() => null);
+    nameplateFetches.set(key, pending);
+  }
+
+  return pending;
+}
+
+// Paints a nameplate behind a row, darkened on the text side so names stay
+// readable over any picture.
+function paintNameplate(target: HTMLElement, username: string): void {
+  if (!nameplateVersionOf(username)) {
+    return;
+  }
+
+  void nameplateUrlFor(username).then((url) => {
+    if (!url) {
+      return;
+    }
+
+    target.classList.add("has-nameplate");
+    target.style.backgroundImage = `linear-gradient(90deg, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0.45) 55%, rgba(0, 0, 0, 0.15) 100%), url("${url}")`;
+    target.style.backgroundSize = "auto, cover";
+    target.style.backgroundRepeat = "no-repeat";
+    target.style.backgroundPosition = `0 0, ${imagePosition(username, "nameplate")}`;
+  });
+}
+
+// Drag-to-reposition for a profile image inside its frame. The frame shows
+// the picture as a cover-fitted background (mode "background") or holds a
+// cover-fitted <img> (mode "object"); dragging moves which part shows, and
+// letting go reports the new anchor. Double-click re-centres.
+function enableReposition(
+  frame: HTMLElement,
+  mode: "background" | "object",
+  start: () => [number, number],
+  onPreview: (position: [number, number]) => void,
+  onCommit: (position: [number, number] | null) => void
+): void {
+  frame.classList.add("repositionable");
+  frame.title = "Drag to choose which part shows · double-click to centre";
+  let drag: { x0: number; y0: number; px: number; py: number; spanX: number; spanY: number; id: number } | null = null;
+
+  const imageSize = async (): Promise<{ width: number; height: number } | null> => {
+    if (mode === "object") {
+      const img = frame.querySelector("img");
+      return img && img.naturalWidth ? { width: img.naturalWidth, height: img.naturalHeight } : null;
+    }
+
+    // The picture is the background's url() layer (any gradient on top is
+    // only shading).
+    const match = /url\("?([^")]+)"?\)/.exec(frame.style.backgroundImage);
+    const src = match?.[1];
+
+    if (!src) {
+      return null;
+    }
+
+    const probe = new Image();
+    probe.src = src;
+
+    try {
+      await probe.decode();
+    } catch {
+      return null;
+    }
+
+    return { width: probe.naturalWidth, height: probe.naturalHeight };
+  };
+
+  frame.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) {
+      return;
+    }
+
+    const pointerId = event.pointerId;
+    const x0 = event.clientX;
+    const y0 = event.clientY;
+    event.preventDefault();
+    void imageSize().then((size) => {
+      if (!size) {
+        return;
+      }
+
+      const box = frame.getBoundingClientRect();
+      const scale = Math.max(box.width / size.width, box.height / size.height);
+      const [px, py] = start();
+      drag = {
+        x0,
+        y0,
+        px,
+        py,
+        // How far (px) the picture overhangs the frame on each axis: the
+        // whole 0-100% range of the anchor moves across that distance.
+        spanX: Math.max(0, size.width * scale - box.width),
+        spanY: Math.max(0, size.height * scale - box.height),
+        id: pointerId,
+      };
+
+      try {
+        frame.setPointerCapture(pointerId);
+      } catch {
+        // pointer already released
+      }
+
+      frame.classList.add("dragging");
+    });
+  });
+
+  const current = (event: PointerEvent): [number, number] => {
+    const d = drag!;
+    const clamp = (value: number) => Math.round(Math.min(100, Math.max(0, value)) * 10) / 10;
+    // Dragging right shows more of the left side: the anchor moves left.
+    return [
+      d.spanX > 0 ? clamp(d.px - ((event.clientX - d.x0) / d.spanX) * 100) : d.px,
+      d.spanY > 0 ? clamp(d.py - ((event.clientY - d.y0) / d.spanY) * 100) : d.py,
+    ];
+  };
+
+  frame.addEventListener("pointermove", (event) => {
+    if (drag && event.pointerId === drag.id) {
+      onPreview(current(event));
+    }
+  });
+
+  const finish = (event: PointerEvent) => {
+    if (!drag || event.pointerId !== drag.id) {
+      return;
+    }
+
+    const moved = Math.abs(event.clientX - drag.x0) + Math.abs(event.clientY - drag.y0) > 2;
+    const position = current(event);
+    drag = null;
+    frame.classList.remove("dragging");
+
+    if (moved) {
+      onCommit(position);
+    }
+  };
+
+  frame.addEventListener("pointerup", finish);
+  frame.addEventListener("pointercancel", finish);
+  frame.addEventListener("dblclick", () => {
+    onPreview([50, 50]);
+    onCommit(null);
+  });
+}
+
 // Animated profile images (GIF / animated WebP) keep their original bytes:
 // a canvas resize would freeze them on the first frame. Stills go through
 // the usual downscale.
@@ -1700,28 +1907,14 @@ async function prepareProfileImage(
   return resize(file);
 }
 
-// Cover-crop to a wide 3:1 strip — banner uploads stay small like avatars.
-async function resizeBanner(file: File): Promise<Blob> {
-  const bitmap = await createImageBitmap(file);
-  const width = 900;
-  const height = 300;
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext("2d")!;
-  const scale = Math.max(width / bitmap.width, height / bitmap.height);
-  const sw = width / scale;
-  const sh = height / scale;
-  context.drawImage(bitmap, (bitmap.width - sw) / 2, (bitmap.height - sh) / 2, sw, sh, 0, 0, width, height);
-  bitmap.close();
+// Banners: cover a 900×300 strip, keeping up to 1800×900 to reposition.
+function resizeBanner(file: File): Promise<Blob> {
+  return resizeCover(file, 900, 300, 1800, 900);
+}
 
-  const blob = await new Promise<Blob | null>((resolvePromise) => canvas.toBlob(resolvePromise, "image/webp", 0.85));
-
-  if (!blob) {
-    throw new Error("Could not process that image.");
-  }
-
-  return blob;
+// Nameplates: cover a 600×120 row, keeping up to 1200×480 to reposition.
+function resizeNameplate(file: File): Promise<Blob> {
+  return resizeCover(file, 600, 120, 1200, 480);
 }
 
 // Home wallpaper: purely local decoration (a data URL in localStorage),
@@ -1843,6 +2036,7 @@ function openProfileCard(username: string, displayName: string): void {
   void bannerUrlFor(username).then((url) => {
     if (url) {
       banner.style.backgroundImage = `url(${url})`;
+      banner.style.backgroundPosition = imagePosition(username, "banner");
     }
   });
 
@@ -5440,6 +5634,10 @@ async function renderMain(): Promise<void> {
             ? [el("span", { class: `unread-badge${contactMuted ? " dim" : ""}` }, unread > 99 ? "99+" : String(unread))]
             : [])
         );
+        if (!isGroup) {
+          paintNameplate(item, contact.username);
+        }
+
         item.addEventListener("click", () => {
           // Picking a result finishes the search: clear the filter so the
           // full list (groups included — search results never contain them)
@@ -5606,8 +5804,10 @@ async function renderMain(): Promise<void> {
     })();
   });
 
+  const meRow = el("div", { class: "me" }, el("span", {}, user.displayName, el("small", {}, `@${user.username}`)), logoutButton);
+  paintNameplate(meRow, user.username);
   const headerChildren: Array<Node> = [
-    el("div", { class: "me" }, el("span", {}, user.displayName, el("small", {}, `@${user.username}`)), logoutButton),
+    meRow,
     search,
   ];
 
@@ -6247,7 +6447,36 @@ async function renderMain(): Promise<void> {
     });
     statusInput.addEventListener("blur", commitStatus);
 
-    const avatarPreview = me ? avatarEl(me.username, me.displayName, 44) : el("span", {});
+    const avatarPreview = me ? avatarEl(me.username, me.displayName, 72) : el("span", {});
+    // Saves where a profile image sits in its frame (dragged in a preview).
+    const savePosition = (kind: ImageKind, position: [number, number] | null) => {
+      void api
+        .setImagePosition(kind, position)
+        .then(({ imagePositions }) => {
+          myImagePositions = imagePositions;
+          profileStatus.textContent = position ? "Position saved." : "Centred.";
+        })
+        .catch((error) => {
+          profileStatus.textContent = error instanceof Error ? error.message : "Could not save the position.";
+        });
+    };
+
+    if (me) {
+      enableReposition(
+        avatarPreview,
+        "object",
+        () => imagePositionOf(me.username, "avatar"),
+        ([x, y]) => {
+          const img = avatarPreview.querySelector("img");
+
+          if (img) {
+            img.style.objectPosition = `${x}% ${y}%`;
+          }
+        },
+        (position) => savePosition("avatar", position)
+      );
+    }
+
     const avatarInput = el("input", { type: "file", accept: "image/*", hidden: "true" }) as HTMLInputElement;
     const uploadButton = el("button", { class: "ghost" }, "Change avatar");
     uploadButton.addEventListener("click", () => avatarInput.click());
@@ -6263,6 +6492,7 @@ async function renderMain(): Promise<void> {
         try {
           const resized = await prepareProfileImage(file, resizeAvatar, 256 * 1024, "avatar");
           await api.uploadAvatar(resized);
+          delete myImagePositions.avatar;
           invalidateAvatar(me.username);
           profileNotice = "Avatar updated.";
           await renderMain();
@@ -6414,6 +6644,7 @@ async function renderMain(): Promise<void> {
         try {
           const resized = await prepareProfileImage(file, resizeBanner, 1024 * 1024, "banner");
           await api.uploadBanner(resized);
+          delete myImagePositions.banner;
           invalidateBanner(me.username);
           profileNotice = "Banner updated.";
           await renderMain();
@@ -6436,9 +6667,19 @@ async function renderMain(): Promise<void> {
       void bannerUrlFor(me.username).then((url) => {
         if (url) {
           bannerPreview.style.backgroundImage = `url("${url}")`;
+          bannerPreview.style.backgroundPosition = imagePosition(me.username, "banner");
           bannerPreview.replaceChildren();
           bannerPreview.classList.add("has-banner");
           removeBannerButton.hidden = false;
+          enableReposition(
+            bannerPreview,
+            "background",
+            () => imagePositionOf(me.username, "banner"),
+            ([x, y]) => {
+              bannerPreview.style.backgroundPosition = `${x}% ${y}%`;
+            },
+            (position) => savePosition("banner", position)
+          );
         } else {
           bannerPreview.replaceChildren(el("span", { class: "meta" }, "No banner — friends see a plain color strip"));
         }
@@ -6458,6 +6699,73 @@ async function renderMain(): Promise<void> {
         })
         .catch((error) => {
           profileStatus.textContent = error instanceof Error ? error.message : "Could not remove banner.";
+        });
+    });
+
+    // --- Nameplate: the picture behind your row in friends' chat lists -------
+    const nameplateInput = el("input", { type: "file", accept: "image/*", hidden: "true", class: "nameplate-file" }) as HTMLInputElement;
+    const nameplateButton = el("button", { class: "ghost" }, "Change nameplate");
+    const removeNameplateButton = el("button", { class: "ghost remove-nameplate" }, "Remove nameplate");
+    removeNameplateButton.hidden = !myNameplateVersion;
+    // Drawn like a row in the chat list, so you see what friends see.
+    const nameplatePreview = el(
+      "div",
+      { class: "contact nameplate-preview" },
+      el("span", { class: "avatar-wrap" }, me ? avatarEl(me.username, me.displayName, 34) : el("span", {})),
+      el(
+        "span",
+        { class: "contact-text" },
+        el("span", { class: "contact-name" }, me ? `${me.displayName} (@${me.username})` : ""),
+        el("span", { class: "contact-status" }, myNameplateVersion ? "" : "No nameplate yet")
+      )
+    );
+
+    if (me) {
+      paintNameplate(nameplatePreview, me.username);
+      enableReposition(
+        nameplatePreview,
+        "background",
+        () => imagePositionOf(me.username, "nameplate"),
+        ([x, y]) => {
+          nameplatePreview.style.backgroundPosition = `0 0, ${x}% ${y}%`;
+        },
+        (position) => savePosition("nameplate", position)
+      );
+    }
+
+    nameplateButton.addEventListener("click", () => nameplateInput.click());
+    nameplateInput.addEventListener("change", () => {
+      const file = nameplateInput.files?.[0];
+      nameplateInput.value = "";
+
+      if (!file || !me) {
+        return;
+      }
+
+      void (async () => {
+        try {
+          const resized = await prepareProfileImage(file, resizeNameplate, 512 * 1024, "nameplate");
+          await api.uploadNameplate(resized);
+          delete myImagePositions.nameplate;
+          myNameplateVersion = String(Date.now());
+          profileNotice = "Nameplate updated.";
+          await renderMain();
+        } catch (error) {
+          profileStatus.textContent = error instanceof Error ? error.message : "Nameplate upload failed.";
+        }
+      })();
+    });
+    removeNameplateButton.addEventListener("click", () => {
+      void api
+        .deleteNameplate()
+        .then(async () => {
+          delete myImagePositions.nameplate;
+          myNameplateVersion = null;
+          profileNotice = "Nameplate removed.";
+          await renderMain();
+        })
+        .catch((error) => {
+          profileStatus.textContent = error instanceof Error ? error.message : "Could not remove the nameplate.";
         });
     });
 
@@ -6586,6 +6894,14 @@ async function renderMain(): Promise<void> {
           bannerPreview,
           el("div", { class: "profile-row" }, bannerButton, removeBannerButton, bannerInput),
           el("div", { class: "meta" }, "A wide image across your profile card and behind your widget on friends' Home screens."),
+          el("div", { class: "settings-section-title" }, "Nameplate"),
+          nameplatePreview,
+          el("div", { class: "profile-row" }, nameplateButton, removeNameplateButton, nameplateInput),
+          el(
+            "div",
+            { class: "meta" },
+            "A picture behind your name in friends' chat lists. Drag any of these pictures to choose which part shows; double-click to centre."
+          ),
           el("div", { class: "settings-section-title" }, "Accent color"),
           el("div", { class: "profile-row" }, accentPicker, clearAccentButton),
           el("div", { class: "meta" }, "Tints your profile card and your name flag in chats."),
@@ -7008,6 +7324,7 @@ async function renderMain(): Promise<void> {
             cardHead.classList.add("has-banner");
             cardHead.style.backgroundImage =
               `linear-gradient(to right, var(--panel) 30%, color-mix(in srgb, var(--panel) 55%, transparent) 60%, transparent 100%), url(${url})`;
+            cardHead.style.backgroundPosition = `0 0, ${imagePosition(key, "banner")}`;
           }
         });
       }
@@ -8650,6 +8967,14 @@ async function bootstrapSession(): Promise<void> {
       myAccent = profile.accentColor;
       myEffects = { avatar: profile.avatarEffect ?? null, bubble: profile.bubbleEffect ?? null };
       myAppearOffline = Boolean(profile.appearOffline);
+      const positions = profile.imagePositions ?? {};
+      const nameplate = profile.hasNameplate ? "loaded" : null;
+
+      if (JSON.stringify(positions) !== JSON.stringify(myImagePositions) || nameplate !== myNameplateVersion) {
+        myImagePositions = positions;
+        myNameplateVersion = nameplate;
+        void renderMain();
+      }
     })
     .catch(() => {});
 
