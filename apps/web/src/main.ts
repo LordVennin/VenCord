@@ -1386,7 +1386,7 @@ function parkLiveMedia(): Set<HTMLElement> {
       continue;
     }
 
-    if (node instanceof HTMLVideoElement && !node.paused && !node.ended) {
+    if (node instanceof HTMLMediaElement && !node.paused && !node.ended) {
       playing.add(node);
     }
 
@@ -1409,6 +1409,12 @@ function restoreLiveMedia(playing: Set<HTMLElement>): void {
       }
 
       liveMedia.delete(key);
+
+      // A detached player keeps playing unseen; stop it first.
+      if (node instanceof HTMLMediaElement) {
+        node.pause();
+      }
+
       node.remove();
       continue;
     }
@@ -1416,7 +1422,7 @@ function restoreLiveMedia(playing: Set<HTMLElement>): void {
     moveKeepingState(slot.parentNode, node, slot);
     slot.remove();
 
-    if (node instanceof HTMLVideoElement && playing.has(node) && node.paused) {
+    if (node instanceof HTMLMediaElement && playing.has(node) && node.paused) {
       void node.play().catch(() => {});
     }
   }
@@ -5287,7 +5293,7 @@ async function sendFileTo(
     iv: encrypted.iv,
     hash: encrypted.hash,
     name: file.name,
-    mimeType: file.type || "application/octet-stream",
+    mimeType: inferMimeType(file.name, file.type),
     size: plainBytes.byteLength,
     expiresAt: uploaded.expiresAt,
     ...(dimensions ?? {}),
@@ -5333,6 +5339,38 @@ async function getAttachmentBytes(pointer: AttachmentPointer): Promise<ArrayBuff
 // path is what caused layout (and scroll) jumps on every render.
 const previewUrlCache = new Map<string, string>();
 
+// Audio and video files play in the message. The sender's system labels
+// most files (audio/mpeg, video/mp4, …); some leave the type blank, so the
+// file name's extension decides then.
+const MEDIA_EXTENSIONS: Record<string, string> = {
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/ogg",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
+  flac: "audio/flac",
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+};
+
+function inferMimeType(name: string, declared: string): string {
+  if (declared && declared !== "application/octet-stream") {
+    return declared;
+  }
+
+  const extension = name.toLowerCase().split(".").pop() ?? "";
+  return MEDIA_EXTENSIONS[extension] ?? (declared || "application/octet-stream");
+}
+
+function mediaKindOf(pointer: AttachmentPointer): "audio" | "video" | null {
+  const type = inferMimeType(pointer.name, pointer.mimeType);
+  return type.startsWith("audio/") ? "audio" : type.startsWith("video/") ? "video" : null;
+}
+
 async function getPreviewUrl(pointer: AttachmentPointer): Promise<string> {
   const cached = previewUrlCache.get(pointer.blobId);
 
@@ -5341,7 +5379,7 @@ async function getPreviewUrl(pointer: AttachmentPointer): Promise<string> {
   }
 
   const bytes = await getAttachmentBytes(pointer);
-  const url = URL.createObjectURL(new Blob([bytes], { type: pointer.mimeType }));
+  const url = URL.createObjectURL(new Blob([bytes], { type: inferMimeType(pointer.name, pointer.mimeType) }));
   previewUrlCache.set(pointer.blobId, url);
   return url;
 }
@@ -7706,7 +7744,43 @@ async function renderMain(): Promise<void> {
         }
       }
 
-      if (pointer.mimeType.startsWith("video/")) {
+      if (mediaKindOf(pointer) === "audio") {
+        // Same click-to-load as video: nothing is downloaded until asked.
+        // The player rides the live-media slot, so a redraw (a message
+        // arriving) does not stop the song.
+        const audioKey = `audio:${pointer.blobId}`;
+        const placeholder = el(
+          "button",
+          { class: "attachment-audio-placeholder", type: "button" },
+          pointer.spoiler ? "🙈 Spoiler audio — click to load" : `▶ Play ${pointer.name} (${formatFileSize(pointer.size)})`
+        );
+
+        placeholder.addEventListener("click", () => {
+          (placeholder as HTMLButtonElement).disabled = true;
+          placeholder.textContent = "Loading…";
+
+          void getPreviewUrl(pointer)
+            .then((url) => {
+              const audio = el("audio", { class: "attachment-audio", controls: "true", preload: "metadata", src: url }) as HTMLAudioElement;
+              liveMedia.set(audioKey, audio);
+              audio.addEventListener("error", () => {
+                liveMedia.delete(audioKey);
+                audio.remove();
+                status.textContent = `This audio format (${inferMimeType(pointer.name, pointer.mimeType)}) can't play in the app — use Download instead.`;
+              });
+              placeholder.replaceWith(audio);
+              void audio.play().catch(() => {});
+            })
+            .catch(() => {
+              placeholder.remove();
+              status.textContent = "Audio unavailable (attachment expired on the server).";
+            });
+        });
+
+        bubble.append(liveMediaSlot(audioKey) ?? placeholder);
+      }
+
+      if (mediaKindOf(pointer) === "video") {
         // Click-to-load, like YouTube embeds: scrolling past history must
         // not decrypt-and-download megabytes per video. The placeholder
         // reserves a stable box; the player swaps in at the same spot.

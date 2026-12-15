@@ -1810,6 +1810,33 @@ body[data-shell="rail"] .msg.mine.sticker-msg {
   background: var(--bg);
 }
 
+.attachment-audio-placeholder {
+  display: block;
+  width: min(100%, 360px);
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px dashed var(--text-muted);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.attachment-audio-placeholder:hover {
+  border-color: var(--text);
+}
+
+.attachment-audio {
+  display: block;
+  width: min(100%, 360px);
+  margin-top: 6px;
+}
+
 .attachment-actions {
   margin-top: 6px;
 }
