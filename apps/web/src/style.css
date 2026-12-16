@@ -1831,10 +1831,75 @@ body[data-shell="rail"] .msg.mine.sticker-msg {
   border-color: var(--text);
 }
 
+/* Venpoint's audio player: play, seek, time on one line; volume beside
+   them, or below on a narrow screen. */
 .attachment-audio {
-  display: block;
-  width: min(100%, 360px);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  width: 340px;
+  max-width: 100%;
+  box-sizing: border-box;
   margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--edge);
+}
+
+.attachment-audio audio {
+  display: none;
+}
+
+.attachment-audio button {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.attachment-audio .audio-mute {
+  width: 26px;
+  height: 26px;
+  background: none;
+  border: none;
+  font-size: 15px;
+}
+
+.attachment-audio .audio-seek {
+  flex: 1 1 120px;
+  min-width: 100px;
+}
+
+.attachment-audio .audio-time {
+  flex: none;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.attachment-audio .audio-volume-group {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.attachment-audio .audio-volume {
+  width: 80px;
+}
+
+/* The accent colour fills the track up to the thumb. */
+.attachment-audio input[type="range"] {
+  accent-color: var(--accent);
 }
 
 .attachment-actions {

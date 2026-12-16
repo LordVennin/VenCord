@@ -1360,6 +1360,12 @@ function moveKeepingState(parent: Node, node: Node, before: Node | null): void {
   parent.insertBefore(node, before);
 }
 
+// The <audio>/<video> inside a live-media node (the node itself, or a
+// player wrapper around it).
+function mediaIn(node: HTMLElement): HTMLMediaElement | null {
+  return node instanceof HTMLMediaElement ? node : node.querySelector("audio, video");
+}
+
 function liveMediaSlot(key: string): HTMLElement | null {
   return liveMedia.has(key) ? el("span", { class: "live-media-slot", "data-live-key": key }) : null;
 }
@@ -1386,8 +1392,10 @@ function parkLiveMedia(): Set<HTMLElement> {
       continue;
     }
 
-    if (node instanceof HTMLMediaElement && !node.paused && !node.ended) {
-      playing.add(node);
+    const media = mediaIn(node);
+
+    if (media && !media.paused && !media.ended) {
+      playing.add(media);
     }
 
     moveKeepingState(mediaParking, node, null);
@@ -1411,9 +1419,7 @@ function restoreLiveMedia(playing: Set<HTMLElement>): void {
       liveMedia.delete(key);
 
       // A detached player keeps playing unseen; stop it first.
-      if (node instanceof HTMLMediaElement) {
-        node.pause();
-      }
+      mediaIn(node)?.pause();
 
       node.remove();
       continue;
@@ -1422,8 +1428,10 @@ function restoreLiveMedia(playing: Set<HTMLElement>): void {
     moveKeepingState(slot.parentNode, node, slot);
     slot.remove();
 
-    if (node instanceof HTMLMediaElement && playing.has(node) && node.paused) {
-      void node.play().catch(() => {});
+    const media = mediaIn(node);
+
+    if (media && playing.has(media) && media.paused) {
+      void media.play().catch(() => {});
     }
   }
 }
@@ -5371,6 +5379,112 @@ function mediaKindOf(pointer: AttachmentPointer): "audio" | "video" | null {
   return type.startsWith("audio/") ? "audio" : type.startsWith("video/") ? "video" : null;
 }
 
+// Venpoint's own audio player. The browser's built-in controls collapse to
+// a blank bar in a narrow message bubble and their volume pop-out misbehaves
+// inside the chat, so this draws play/pause, a seek bar, the time and a
+// volume slider itself. The volume is remembered for every player.
+const MEDIA_VOLUME_KEY = "venpoint.media.volume";
+
+function formatPlayTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    return "0:00";
+  }
+
+  const whole = Math.floor(seconds);
+  const hours = Math.floor(whole / 3600);
+  const minutes = Math.floor((whole % 3600) / 60);
+  const rest = String(whole % 60).padStart(2, "0");
+  return hours > 0 ? `${hours}:${String(minutes).padStart(2, "0")}:${rest}` : `${minutes}:${rest}`;
+}
+
+function buildAudioPlayer(url: string): HTMLElement {
+  const audio = el("audio", { preload: "metadata", src: url }) as HTMLAudioElement;
+  const playButton = el("button", { class: "audio-play", type: "button", title: "Play", "aria-label": "Play" }, "▶");
+  const seek = el("input", { type: "range", class: "audio-seek", min: "0", max: "1000", step: "1", value: "0", "aria-label": "Seek" }) as HTMLInputElement;
+  const time = el("span", { class: "audio-time" }, "0:00 / 0:00");
+  const muteButton = el("button", { class: "audio-mute", type: "button", title: "Mute", "aria-label": "Mute" }, "🔊");
+  const volume = el("input", { type: "range", class: "audio-volume", min: "0", max: "100", step: "1", "aria-label": "Volume" }) as HTMLInputElement;
+  const storedVolume = Number(localStorage.getItem(MEDIA_VOLUME_KEY) ?? "100");
+  volume.value = String(Number.isFinite(storedVolume) ? Math.min(100, Math.max(0, storedVolume)) : 100);
+  audio.volume = Number(volume.value) / 100;
+  let seeking = false;
+
+  const paint = () => {
+    const playing = !audio.paused && !audio.ended;
+    playButton.textContent = playing ? "⏸" : "▶";
+    playButton.title = playing ? "Pause" : "Play";
+    playButton.setAttribute("aria-label", playButton.title);
+
+    if (!seeking && Number.isFinite(audio.duration) && audio.duration > 0) {
+      seek.value = String(Math.round((audio.currentTime / audio.duration) * 1000));
+    }
+
+    time.textContent = `${formatPlayTime(audio.currentTime)} / ${formatPlayTime(audio.duration)}`;
+    const level = audio.muted ? 0 : audio.volume;
+    muteButton.textContent = level === 0 ? "🔇" : level < 0.5 ? "🔉" : "🔊";
+  };
+
+  playButton.addEventListener("click", () => {
+    if (audio.paused || audio.ended) {
+      void audio.play().catch(() => {});
+    } else {
+      audio.pause();
+    }
+  });
+  seek.addEventListener("input", () => {
+    seeking = true;
+
+    if (Number.isFinite(audio.duration)) {
+      time.textContent = `${formatPlayTime((Number(seek.value) / 1000) * audio.duration)} / ${formatPlayTime(audio.duration)}`;
+    }
+  });
+  seek.addEventListener("change", () => {
+    if (Number.isFinite(audio.duration)) {
+      audio.currentTime = (Number(seek.value) / 1000) * audio.duration;
+    }
+
+    seeking = false;
+    paint();
+  });
+  volume.addEventListener("input", () => {
+    audio.volume = Number(volume.value) / 100;
+    audio.muted = audio.volume === 0;
+
+    try {
+      localStorage.setItem(MEDIA_VOLUME_KEY, volume.value);
+    } catch {
+      // the level still applies to this player
+    }
+
+    paint();
+  });
+  muteButton.addEventListener("click", () => {
+    audio.muted = !audio.muted;
+
+    if (!audio.muted && audio.volume === 0) {
+      audio.volume = 0.5;
+      volume.value = "50";
+    }
+
+    paint();
+  });
+
+  for (const name of ["play", "pause", "ended", "timeupdate", "loadedmetadata", "durationchange", "volumechange"]) {
+    audio.addEventListener(name, paint);
+  }
+
+  paint();
+  return el(
+    "div",
+    { class: "attachment-audio" },
+    audio,
+    playButton,
+    seek,
+    time,
+    el("span", { class: "audio-volume-group" }, muteButton, volume)
+  );
+}
+
 async function getPreviewUrl(pointer: AttachmentPointer): Promise<string> {
   const cached = previewUrlCache.get(pointer.blobId);
 
@@ -7761,14 +7875,15 @@ async function renderMain(): Promise<void> {
 
           void getPreviewUrl(pointer)
             .then((url) => {
-              const audio = el("audio", { class: "attachment-audio", controls: "true", preload: "metadata", src: url }) as HTMLAudioElement;
-              liveMedia.set(audioKey, audio);
+              const player = buildAudioPlayer(url);
+              const audio = player.querySelector("audio")!;
+              liveMedia.set(audioKey, player);
               audio.addEventListener("error", () => {
                 liveMedia.delete(audioKey);
-                audio.remove();
+                player.remove();
                 status.textContent = `This audio format (${inferMimeType(pointer.name, pointer.mimeType)}) can't play in the app — use Download instead.`;
               });
-              placeholder.replaceWith(audio);
+              placeholder.replaceWith(player);
               void audio.play().catch(() => {});
             })
             .catch(() => {
