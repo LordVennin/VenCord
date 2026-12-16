@@ -966,8 +966,28 @@ test("sliding sessions and rate limits on a hardened server", async () => {
     assert.equal(lockedOut.status, 429);
     assert.equal(((await lockedOut.json()) as Json).code, "RATE_LIMITED");
 
-    // --- Registration cap: 5/hour/IP (one used above), the 6th is rejected.
-    for (let i = 0; i < 4; i += 1) {
+    // --- Picture cooldown: one change per picture per 30 s. A rejected file
+    // does not start the clock; another kind of picture is unaffected.
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    assert.equal((await register("cooldown_user")).status, 201);
+    const coolToken = ((await (await login("cooldown_user", "correct-horse-battery")).json()) as Json).token as string;
+    const put = (kind: string, body: Uint8Array) =>
+      fetch(`${base}/users/me/${kind}`, {
+        method: "PUT",
+        headers: { "Content-Type": "image/png", Authorization: `Bearer ${coolToken}` },
+        body,
+      });
+    assert.equal((await put("avatar", new TextEncoder().encode("not a png"))).status, 400);
+    assert.equal((await put("avatar", png)).status, 200, "a rejected file must not start the cooldown");
+    const tooSoon = await put("avatar", png);
+    assert.equal(tooSoon.status, 429);
+    const tooSoonBody = (await tooSoon.json()) as Json;
+    assert.equal(tooSoonBody.code, "IMAGE_COOLDOWN");
+    assert.match(String(tooSoonBody.message), /profile picture again in \d+ seconds?/);
+    assert.equal((await put("banner", png)).status, 200);
+
+    // --- Registration cap: 5/hour/IP (two used above), the 6th is rejected.
+    for (let i = 0; i < 3; i += 1) {
       assert.equal((await register(`filler_${i}`)).status, 201);
     }
     assert.equal((await register("one_too_many")).status, 429);

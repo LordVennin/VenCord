@@ -1000,12 +1000,65 @@ route("GET", "/me/storage", ({ req, res }) => {
 
 // Profile edits ping every friend's connected devices so their UI updates
 // live — same mechanism friend requests use.
-function notifyFriendsOfProfileChange(userId: string, username: string): void {
+//
+// Each ping makes every friend's devices re-fetch the friend list and the
+// changed pictures, so a burst of edits (dragging a picture into place,
+// trying banners) is folded: the first change pings at once, later ones
+// within PROFILE_PING_INTERVAL share one ping at the end of the interval.
+const PROFILE_PING_INTERVAL_MS = rateLimitsDisabled ? 0 : envLimit("PROFILE_PING_INTERVAL_SECONDS", 30) * 1000;
+const profilePings = new Map<string, { lastAt: number; timer: ReturnType<typeof setTimeout> | null; username: string }>();
+
+function sendProfilePing(userId: string, username: string): void {
   for (const friendId of friends.friendUserIds(userId)) {
     for (const device of devices.listActiveByUserId(friendId)) {
       eventBus.notify(device.id, `profile:${username}`);
     }
   }
+}
+
+function notifyFriendsOfProfileChange(userId: string, username: string): void {
+  const state = profilePings.get(userId) ?? { lastAt: 0, timer: null, username };
+  state.username = username;
+  profilePings.set(userId, state);
+  const wait = state.lastAt + PROFILE_PING_INTERVAL_MS - Date.now();
+
+  if (wait <= 0) {
+    state.lastAt = Date.now();
+    sendProfilePing(userId, username);
+    return;
+  }
+
+  if (!state.timer) {
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      state.lastAt = Date.now();
+      sendProfilePing(userId, state.username);
+    }, wait);
+    state.timer.unref?.();
+  }
+}
+
+// Profile pictures (avatar, banner, nameplate): each can be replaced at most
+// once per PROFILE_IMAGE_COOLDOWN. Only a successful upload starts the
+// clock, so a rejected file can be retried straight away.
+const PROFILE_IMAGE_COOLDOWN_MS = envLimit("PROFILE_IMAGE_COOLDOWN_SECONDS", 30) * 1000;
+const lastImageChange = new Map<string, number>();
+
+function checkImageCooldown(userId: string, kind: string, label: string): void {
+  if (rateLimitsDisabled) {
+    return;
+  }
+
+  const wait = (lastImageChange.get(`${userId}:${kind}`) ?? 0) + PROFILE_IMAGE_COOLDOWN_MS - Date.now();
+
+  if (wait > 0) {
+    const seconds = Math.ceil(wait / 1000);
+    throw new HttpError(429, "IMAGE_COOLDOWN", `You can change your ${label} again in ${seconds} second${seconds === 1 ? "" : "s"}.`);
+  }
+}
+
+function markImageChange(userId: string, kind: string): void {
+  lastImageChange.set(`${userId}:${kind}`, Date.now());
 }
 
 route("PUT", "/users/me/profile", async ({ req, res }) => {
@@ -1214,6 +1267,7 @@ route("PUT", "/users/me/banner", async ({ req, res }) => {
     return;
   }
 
+  checkImageCooldown(session.userId, "banner", "banner");
   takeRateLimit(`avatar:${session.userId}`, AVATAR_UPLOADS_PER_HOUR, 60 * 60 * 1000);
   const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
 
@@ -1230,6 +1284,7 @@ route("PUT", "/users/me/banner", async ({ req, res }) => {
   requireImageBytes(bytes, mimeType, "banner");
 
   users.setBanner(session.userId, bytes, mimeType);
+  markImageChange(session.userId, "banner");
   users.setImagePosition(session.userId, "banner", null);
   notifyFriendsOfProfileChange(session.userId, session.username);
   sendJson(res, 200, { ok: true });
@@ -1287,6 +1342,7 @@ route("PUT", "/users/me/nameplate", async ({ req, res }) => {
     return;
   }
 
+  checkImageCooldown(session.userId, "nameplate", "nameplate");
   takeRateLimit(`avatar:${session.userId}`, AVATAR_UPLOADS_PER_HOUR, 60 * 60 * 1000);
   const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
 
@@ -1302,6 +1358,7 @@ route("PUT", "/users/me/nameplate", async ({ req, res }) => {
 
   requireImageBytes(bytes, mimeType, "nameplate");
   users.setNameplate(session.userId, bytes, mimeType);
+  markImageChange(session.userId, "nameplate");
   users.setImagePosition(session.userId, "nameplate", null);
   notifyFriendsOfProfileChange(session.userId, session.username);
   sendJson(res, 200, { ok: true });
@@ -1391,6 +1448,7 @@ route("PUT", "/users/me/avatar", async ({ req, res }) => {
     return;
   }
 
+  checkImageCooldown(session.userId, "avatar", "profile picture");
   takeRateLimit(`avatar:${session.userId}`, AVATAR_UPLOADS_PER_HOUR, 60 * 60 * 1000);
   const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
 
@@ -1407,6 +1465,7 @@ route("PUT", "/users/me/avatar", async ({ req, res }) => {
   requireImageBytes(bytes, mimeType, "avatar");
 
   users.setAvatar(session.userId, bytes, mimeType);
+  markImageChange(session.userId, "avatar");
   users.setImagePosition(session.userId, "avatar", null);
   notifyFriendsOfProfileChange(session.userId, session.username);
   sendJson(res, 200, { ok: true });
