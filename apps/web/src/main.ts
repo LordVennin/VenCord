@@ -1002,20 +1002,20 @@ function openConversationMenu(peer: ApiUser, x: number, y: number): void {
   const muted = isConversationMuted(key);
   const parts: Node[] = [
     el("div", { class: "meta menu-title" }, peer.displayName),
-    item(pinned ? "📌 Unpin from top" : "📌 Pin to top", () => {
+    item(pinned ? "Unpin from top" : "Pin to top", () => {
       setChatPinned(key, !pinned);
       void renderMain();
     }),
-    item(muted ? "🔔 Unmute" : "🔕 Mute", async () => {
+    item(muted ? "Unmute" : "Mute", async () => {
       muteState = await (muted ? api.unmuteConversation(key) : api.muteConversation(key));
       void renderMain();
     }),
-    item("🔊 Notification sound…", () => openChatSoundDialog(peer)),
-    item("🖼 Wallpaper…", () => openChatWallpaperDialog(peer)),
-    ...(group ? [item("🏷 Nameplate…", () => openGroupNameplateDialog(peer))] : []),
+    item("Notification sound…", () => openChatSoundDialog(peer)),
+    item("Wallpaper…", () => openChatWallpaperDialog(peer)),
+    ...(group ? [item("Nameplate…", () => openGroupNameplateDialog(peer))] : []),
     // Clears the messages but keeps the chat in the list (Delete chat below
     // also removes it from the list).
-    item("🧹 Clear message history", async () => {
+    item("Clear message history", async () => {
       if (!window.confirm(`Delete your copy of the messages with ${peer.displayName} on this device? The chat stays in your list. ${group ? "Other members" : `${peer.displayName}`} and your other devices keep their copies.`)) {
         return;
       }
@@ -1024,7 +1024,7 @@ function openConversationMenu(peer: ApiUser, x: number, y: number): void {
       void renderMain();
     }),
     item(
-      group ? "🗑 Hide group chat" : "🗑 Delete chat",
+      group ? "Hide group chat" : "Delete chat",
       async () => {
         const question = group
           ? `Hide ${peer.displayName}? Its messages stored on this device are deleted and the chat leaves your list until the next group message. You stay a member; other devices keep their copies.`
