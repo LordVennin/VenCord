@@ -1921,6 +1921,12 @@ test("group identity: any member renames and re-pictures; outsiders get 404", as
   });
   assert.equal(wallpaperRead.status, 200);
   assert.deepEqual(new Uint8Array(await wallpaperRead.arrayBuffer()), pictureBytes);
+  const wallpaperTag = wallpaperRead.headers.get("etag");
+  assert.ok(wallpaperTag);
+  const wallpaperAgain = await fetch(`${API_BASE}/groups/${groupId}/wallpaper`, {
+    headers: { Authorization: `Bearer ${ursula.token}`, "If-None-Match": wallpaperTag! },
+  });
+  assert.equal(wallpaperAgain.status, 304, "an unchanged wallpaper is revalidated, not re-sent");
 
   for (const [method, path, body] of [
     ["GET", "wallpaper", undefined],

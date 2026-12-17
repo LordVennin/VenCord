@@ -1915,11 +1915,22 @@ route("GET", "/groups/:groupId/wallpaper", ({ req, res, params }) => {
     throw new HttpError(404, "NO_WALLPAPER", "No wallpaper set.");
   }
 
+  // Revalidated, not re-sent: an unchanged wallpaper costs a 304, the same
+  // as avatars and banners.
+  const etag = `"${wallpaper.updatedAt}"`;
+
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, { ETag: etag });
+    res.end();
+    return;
+  }
+
   res.writeHead(200, {
     "Content-Type": wallpaper.mimeType,
     "Content-Length": wallpaper.bytes.length,
     "Cache-Control": "private, no-cache",
     "X-Content-Type-Options": "nosniff",
+    ETag: etag,
   });
   res.end(wallpaper.bytes);
 });
