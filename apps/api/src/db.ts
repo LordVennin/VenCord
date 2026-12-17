@@ -21,6 +21,13 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
+  // Replaced or removed data (profile and group pictures, wallpapers,
+  // nameplates, …) is overwritten with zeros, not left behind in free
+  // space where a copy of the file could still reveal it. The write-ahead
+  // log is cut back after each checkpoint so old page copies don't linger
+  // there either.
+  db.exec("PRAGMA secure_delete = ON;");
+  db.exec("PRAGMA journal_size_limit = 4194304;");
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
@@ -322,6 +329,20 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
       FOREIGN KEY (user_id) REFERENCES users (id)
     );
   `);
+
+  // One-time cleanup for databases created before secure_delete: VACUUM
+  // rebuilds the file without the free space older deletions left behind.
+  // (Attachments live in files, so the database is small and this is quick.)
+  if (dbPath !== ":memory:") {
+    db.exec("CREATE TABLE IF NOT EXISTS maintenance (task TEXT PRIMARY KEY, done_at TEXT NOT NULL);");
+    const purged = db.prepare("SELECT 1 FROM maintenance WHERE task = 'secure-delete-vacuum'").get();
+
+    if (!purged) {
+      db.exec("VACUUM;");
+      db.prepare("INSERT INTO maintenance (task, done_at) VALUES ('secure-delete-vacuum', ?)").run(new Date().toISOString());
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+  }
 
   return db;
 }
