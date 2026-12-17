@@ -15,6 +15,7 @@ export type Group = {
   createdAt: string;
   members: string[]; // usernames, sorted
   wallpaper: { updatedAt: string; options: WallpaperOptions } | null;
+  nameplate: { updatedAt: string; position: [number, number] } | null;
 };
 
 export class GroupValidationError extends Error {
@@ -61,6 +62,25 @@ export function normalizeWallpaperOptions(value: unknown): WallpaperOptions {
     blur: bounded(raw.blur, 20, DEFAULT_WALLPAPER_OPTIONS.blur),
     fit: raw.fit === "contain" || raw.fit === "tile" ? raw.fit : "cover",
   };
+}
+
+// Stored anchors are re-checked on the way out: two numbers from 0 to 100.
+function parseNameplatePosition(raw: string | null): [number, number] {
+  try {
+    const value = JSON.parse(raw ?? "null") as unknown;
+
+    if (
+      Array.isArray(value) &&
+      value.length === 2 &&
+      value.every((part) => typeof part === "number" && Number.isFinite(part) && part >= 0 && part <= 100)
+    ) {
+      return [value[0], value[1]];
+    }
+  } catch {
+    // unreadable: centred
+  }
+
+  return [50, 50];
 }
 
 function parseWallpaperOptions(raw: string | null): WallpaperOptions {
@@ -162,14 +182,14 @@ export class GroupRepository {
     const rows = this.db
       .prepare(
         `SELECT g.id, g.name, g.creator_user_id, cu.username AS creator_username, g.created_at,
-                g.wallpaper_updated_at, g.wallpaper_options
+                g.wallpaper_updated_at, g.wallpaper_options, g.nameplate_updated_at, g.nameplate_position
          FROM groups g
          JOIN group_members gm ON gm.group_id = g.id
          LEFT JOIN users cu ON cu.id = g.creator_user_id
          WHERE gm.user_id = ?
          ORDER BY g.created_at DESC`
       )
-      .all(userId) as Array<{ id: string; name: string; creator_user_id: string; creator_username: string | null; created_at: string; wallpaper_updated_at: string | null; wallpaper_options: string | null }>;
+      .all(userId) as Array<{ id: string; name: string; creator_user_id: string; creator_username: string | null; created_at: string; wallpaper_updated_at: string | null; wallpaper_options: string | null; nameplate_updated_at: string | null; nameplate_position: string | null }>;
 
     const memberStatement = this.db.prepare(
       `SELECT u.username
@@ -188,6 +208,9 @@ export class GroupRepository {
       members: (memberStatement.all(row.id) as Array<{ username: string }>).map((member) => member.username),
       wallpaper: row.wallpaper_updated_at
         ? { updatedAt: row.wallpaper_updated_at, options: parseWallpaperOptions(row.wallpaper_options) }
+        : null,
+      nameplate: row.nameplate_updated_at
+        ? { updatedAt: row.nameplate_updated_at, position: parseNameplatePosition(row.nameplate_position) }
         : null,
     }));
   }
@@ -237,6 +260,39 @@ export class GroupRepository {
         .prepare("UPDATE groups SET wallpaper_options = ? WHERE id = ? AND wallpaper IS NOT NULL")
         .run(JSON.stringify(options), groupId.trim()).changes > 0
     );
+  }
+
+  // The shared nameplate: any member may set, move or remove it. A new
+  // picture starts centred.
+  setNameplate(groupId: string, bytes: Buffer | null, mimeType: string | null, now = new Date()): void {
+    this.db
+      .prepare(
+        "UPDATE groups SET nameplate = ?, nameplate_type = ?, nameplate_updated_at = ?, nameplate_position = NULL WHERE id = ?"
+      )
+      .run(bytes, mimeType, bytes ? now.toISOString() : null, groupId.trim());
+  }
+
+  // Returns false when the group has no nameplate to move.
+  setNameplatePosition(groupId: string, position: [number, number] | null): boolean {
+    return (
+      this.db
+        .prepare("UPDATE groups SET nameplate_position = ? WHERE id = ? AND nameplate IS NOT NULL")
+        .run(position ? JSON.stringify(position) : null, groupId.trim()).changes > 0
+    );
+  }
+
+  getNameplate(groupId: string): { bytes: Buffer; mimeType: string; updatedAt: string } | null {
+    const row = this.db
+      .prepare("SELECT nameplate, nameplate_type, nameplate_updated_at FROM groups WHERE id = ?")
+      .get(groupId.trim()) as
+      | { nameplate: Uint8Array | null; nameplate_type: string | null; nameplate_updated_at: string | null }
+      | undefined;
+
+    if (!row?.nameplate || !row.nameplate_type || !row.nameplate_updated_at) {
+      return null;
+    }
+
+    return { bytes: Buffer.from(row.nameplate), mimeType: row.nameplate_type, updatedAt: row.nameplate_updated_at };
   }
 
   getWallpaper(groupId: string): { bytes: Buffer; mimeType: string; updatedAt: string } | null {

@@ -241,6 +241,15 @@ export function createDatabase(configuredPath?: string): DatabaseSync {
     db.exec("ALTER TABLE groups ADD COLUMN wallpaper_options TEXT;");
   }
 
+  // Shared group nameplate: the picture behind the group's row in every
+  // member's chat list, plus where it is anchored ([x, y] in %).
+  if (!groupColumns.some((column) => column.name === "nameplate")) {
+    db.exec("ALTER TABLE groups ADD COLUMN nameplate BLOB;");
+    db.exec("ALTER TABLE groups ADD COLUMN nameplate_type TEXT;");
+    db.exec("ALTER TABLE groups ADD COLUMN nameplate_updated_at TEXT;");
+    db.exec("ALTER TABLE groups ADD COLUMN nameplate_position TEXT;");
+  }
+
   // Friendships: the consent layer for who may contact whom. One row per
   // pair (lower user id first); pending = an open request from requested_by.
   db.exec(`

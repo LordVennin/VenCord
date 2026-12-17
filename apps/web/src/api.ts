@@ -10,6 +10,7 @@ export type ApiGroup = {
   createdAt: string;
   members: string[];
   wallpaper?: { updatedAt: string; options: WallpaperOptions } | null;
+  nameplate?: { updatedAt: string; position: [number, number] } | null;
 };
 
 export type WallpaperOptions = { dim: number; fade: number; blur: number; fit: "cover" | "contain" | "tile" };
@@ -337,6 +338,51 @@ export class ApiClient {
         typeof payload.message === "string" ? payload.message : "Could not upload the wallpaper."
       );
     }
+  }
+
+  async setGroupNameplate(groupId: string, bytes: Blob): Promise<void> {
+    const response = await fetch(`/api/groups/${encodeURIComponent(groupId)}/nameplate`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": bytes.type || "image/webp",
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+      body: bytes,
+    });
+
+    this.absorbRefreshedToken(response);
+
+    if (!response.ok) {
+      const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      throw new ApiError(
+        response.status,
+        typeof payload.code === "string" ? payload.code : "UPLOAD_FAILED",
+        typeof payload.message === "string" ? payload.message : "Could not upload the nameplate."
+      );
+    }
+  }
+
+  setGroupNameplatePosition(groupId: string, position: [number, number] | null): Promise<{ position: [number, number] }> {
+    return this.request("PUT", `/groups/${encodeURIComponent(groupId)}/nameplate/position`, {
+      x: position ? position[0] : null,
+      y: position ? position[1] : null,
+    });
+  }
+
+  deleteGroupNameplate(groupId: string): Promise<{ ok: boolean }> {
+    return this.request("DELETE", `/groups/${encodeURIComponent(groupId)}/nameplate`);
+  }
+
+  async fetchGroupNameplate(groupId: string): Promise<Blob | null> {
+    const response = await fetch(`/api/groups/${encodeURIComponent(groupId)}/nameplate`, {
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    return response.blob();
   }
 
   setGroupWallpaperOptions(groupId: string, options: WallpaperOptions): Promise<{ options: WallpaperOptions }> {

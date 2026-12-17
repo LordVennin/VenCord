@@ -1011,6 +1011,7 @@ function openConversationMenu(peer: ApiUser, x: number, y: number): void {
     }),
     item("🔊 Notification sound…", () => openChatSoundDialog(peer)),
     item("🖼 Wallpaper…", () => openChatWallpaperDialog(peer)),
+    ...(group ? [item("🏷 Nameplate…", () => openGroupNameplateDialog(peer))] : []),
     item(
       group ? "🗑 Hide group chat" : "🗑 Delete chat",
       async () => {
@@ -1713,6 +1714,11 @@ let myImagePositions: ImagePositions = {};
 let myNameplateVersion: string | null = null;
 
 function imagePositionOf(username: string, kind: ImageKind): [number, number] {
+  // Groups have a shared nameplate (and nothing else positioned).
+  if (isGroupKey(username)) {
+    return kind === "nameplate" ? groupForKey(username)?.nameplate?.position ?? [50, 50] : [50, 50];
+  }
+
   const positions =
     username === api.currentUser?.username
       ? myImagePositions
@@ -1731,6 +1737,10 @@ function imagePosition(username: string, kind: ImageKind): string {
 const nameplateFetches = new Map<string, Promise<string | null>>();
 
 function nameplateVersionOf(username: string): string | null {
+  if (isGroupKey(username)) {
+    return groupForKey(username)?.nameplate?.updatedAt ?? null;
+  }
+
   if (username === api.currentUser?.username) {
     return myNameplateVersion;
   }
@@ -1749,8 +1759,8 @@ function nameplateUrlFor(username: string): Promise<string | null> {
   let pending = nameplateFetches.get(key);
 
   if (!pending) {
-    pending = api
-      .fetchNameplate(username)
+    const group = groupForKey(username);
+    pending = (group ? api.fetchGroupNameplate(group.id) : api.fetchNameplate(username))
       .then((blob) => (blob ? URL.createObjectURL(blob) : null))
       .catch(() => null);
     nameplateFetches.set(key, pending);
@@ -1760,9 +1770,15 @@ function nameplateUrlFor(username: string): Promise<string | null> {
 }
 
 // Paints a nameplate behind a row, darkened on the text side so names stay
-// readable over any picture.
+// readable over any picture. Without one, any earlier picture is cleared.
 function paintNameplate(target: HTMLElement, username: string): void {
   if (!nameplateVersionOf(username)) {
+    target.classList.remove("has-nameplate");
+
+    for (const property of ["background-image", "background-size", "background-repeat", "background-position"]) {
+      target.style.removeProperty(property);
+    }
+
     return;
   }
 
@@ -3947,6 +3963,112 @@ function desktopUpdateBox(): HTMLElement {
   return updateBoxElement;
 }
 
+// A group's shared nameplate: the picture behind its row in every member's
+// chat list. Any member can set, drag into place or remove it.
+function openGroupNameplateDialog(peer: ApiUser): void {
+  const key = peer.username;
+
+  openAppDialog(`Nameplate — ${peer.displayName}`, () => {
+    const status = el("div", { class: "meta group-nameplate-status" });
+    const fileInput = el("input", { type: "file", accept: "image/*", hidden: "true", class: "group-nameplate-file" }) as HTMLInputElement;
+    const chooseButton = el("button", { class: "ghost" }, "Choose image");
+    const removeButton = el("button", { class: "ghost danger-text group-nameplate-remove" }, "Remove");
+    // Drawn like the group's row in the chat list.
+    const preview = el(
+      "div",
+      { class: "contact nameplate-preview group-nameplate-preview" },
+      el("span", { class: "avatar-wrap" }, avatarEl(key, peer.displayName, 34, true)),
+      el("span", { class: "contact-text" }, el("span", { class: "contact-name" }, peer.displayName))
+    );
+    const repaint = () => {
+      const has = Boolean(nameplateVersionOf(key));
+      paintNameplate(preview, key);
+      removeButton.hidden = !has;
+      status.textContent = has ? "Drag the picture to choose which part shows · double-click to centre." : "No nameplate yet.";
+    };
+    const failed = (fallback: string) => (error: unknown) => {
+      status.textContent = error instanceof Error ? error.message : fallback;
+    };
+
+    enableReposition(
+      preview,
+      "background",
+      () => imagePositionOf(key, "nameplate"),
+      ([x, y]) => {
+        preview.style.backgroundPosition = `0 0, ${x}% ${y}%`;
+      },
+      (position) => {
+        const group = groupForKey(key);
+
+        if (!group?.nameplate) {
+          return;
+        }
+
+        void api
+          .setGroupNameplatePosition(group.id, position)
+          .then(({ position: saved }) => {
+            group.nameplate!.position = saved;
+            status.textContent = position ? "Position saved." : "Centred.";
+            void renderMain();
+          })
+          .catch(failed("Could not save the position."));
+      }
+    );
+
+    repaint();
+    chooseButton.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", () => {
+      const file = fileInput.files?.[0];
+      fileInput.value = "";
+      const group = groupForKey(key);
+
+      if (!file || !group) {
+        return;
+      }
+
+      status.textContent = "Uploading…";
+      void (async () => {
+        try {
+          const prepared = await prepareProfileImage(file, resizeNameplate, 512 * 1024, "nameplate");
+          await api.setGroupNameplate(group.id, prepared);
+          await refreshGroups();
+          repaint();
+          void renderMain();
+        } catch (error) {
+          failed("Could not use that image.")(error);
+        }
+      })();
+    });
+    removeButton.addEventListener("click", () => {
+      const group = groupForKey(key);
+
+      if (!group) {
+        return;
+      }
+
+      void api
+        .deleteGroupNameplate(group.id)
+        .then(async () => {
+          await refreshGroups();
+          repaint();
+          void renderMain();
+        })
+        .catch(failed("Could not remove the nameplate."));
+    });
+
+    return [
+      preview,
+      el("div", { class: "profile-row" }, chooseButton, removeButton, fileInput),
+      status,
+      el(
+        "div",
+        { class: "meta" },
+        "Shared: everyone in this group sees this nameplate, and any member can change it (once every 30 seconds). It is stored on the Venpoint server like the group picture, not end-to-end encrypted."
+      ),
+    ];
+  });
+}
+
 // In-page popups: a small stack in the corner of the app itself.
 function showInAppToast(conversationKey: string, title: string, body: string): void {
   let stack = document.querySelector<HTMLElement>(".toast-stack");
@@ -5786,9 +5908,7 @@ async function renderMain(): Promise<void> {
             ? [el("span", { class: `unread-badge${contactMuted ? " dim" : ""}` }, unread > 99 ? "99+" : String(unread))]
             : [])
         );
-        if (!isGroup) {
-          paintNameplate(item, contact.username);
-        }
+        paintNameplate(item, contact.username);
 
         item.addEventListener("click", () => {
           // Picking a result finishes the search: clear the filter so the

@@ -1900,6 +1900,115 @@ route("DELETE", "/groups/:groupId/wallpaper", ({ req, res, params }) => {
   sendJson(res, 200, { ok: true });
 });
 
+// Shared group nameplate: the picture behind the group's row in every
+// member's chat list. Any member sets, moves or removes it; plain
+// server-side data like the group picture. One change per 30 s per group.
+route("PUT", "/groups/:groupId/nameplate", async ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+  requireMembership(groupId, session.userId);
+  checkImageCooldown(`group:${groupId}`, "nameplate", "group's nameplate");
+  const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+
+  if (!AVATAR_MIME_TYPES.has(mimeType)) {
+    throw new HttpError(400, "UNSUPPORTED_NAMEPLATE_TYPE", "Nameplates must be PNG, JPEG, WebP or GIF.");
+  }
+
+  const bytes = await readRawBody(req, MAX_NAMEPLATE_BYTES);
+
+  if (bytes.length === 0) {
+    throw new HttpError(400, "EMPTY_NAMEPLATE", "Nameplate body is empty.");
+  }
+
+  requireImageBytes(bytes, mimeType, "nameplate");
+  groups.setNameplate(groupId, bytes, mimeType);
+  markImageChange(`group:${groupId}`, "nameplate");
+  notifyGroupMembers(groupId);
+  sendJson(res, 200, { ok: true });
+});
+
+route("PUT", "/groups/:groupId/nameplate/position", async ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+  requireMembership(groupId, session.userId);
+  const body = asRecord(await readJsonBody(req));
+  let position: [number, number] | null = null;
+
+  if (body.x !== null && body.x !== undefined) {
+    const x = Number(body.x);
+    const y = Number(body.y);
+
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new HttpError(400, "BAD_IMAGE_POSITION", "x and y must be numbers from 0 to 100.");
+    }
+
+    position = [Math.round(Math.min(100, Math.max(0, x)) * 10) / 10, Math.round(Math.min(100, Math.max(0, y)) * 10) / 10];
+  }
+
+  if (!groups.setNameplatePosition(groupId, position)) {
+    throw new HttpError(404, "NO_NAMEPLATE", "This group has no nameplate yet.");
+  }
+
+  notifyGroupMembers(groupId);
+  sendJson(res, 200, { position: position ?? [50, 50] });
+});
+
+route("DELETE", "/groups/:groupId/nameplate", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+  requireMembership(groupId, session.userId);
+  groups.setNameplate(groupId, null, null);
+  notifyGroupMembers(groupId);
+  sendJson(res, 200, { ok: true });
+});
+
+route("GET", "/groups/:groupId/nameplate", ({ req, res, params }) => {
+  const session = requireActiveSession(req, res);
+
+  if (!session) {
+    return;
+  }
+
+  const groupId = decodeURIComponent(params.groupId);
+  requireMembership(groupId, session.userId);
+  const nameplate = groups.getNameplate(groupId);
+
+  if (!nameplate) {
+    throw new HttpError(404, "NO_NAMEPLATE", "No nameplate set.");
+  }
+
+  const etag = `"${nameplate.updatedAt}"`;
+
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, { ETag: etag });
+    res.end();
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": nameplate.mimeType,
+    "Content-Length": nameplate.bytes.length,
+    "Cache-Control": "private, no-cache",
+    ETag: etag,
+  });
+  res.end(nameplate.bytes);
+});
+
 route("GET", "/groups/:groupId/wallpaper", ({ req, res, params }) => {
   const session = requireActiveSession(req, res);
 

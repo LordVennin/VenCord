@@ -1944,6 +1944,45 @@ test("group identity: any member renames and re-pictures; outsiders get 404", as
 
   await ursula.api.request("DELETE", `/groups/${groupId}/wallpaper`);
   assert.equal(await wallpaperOf(vic), null);
+
+  // Shared nameplate: same rules — any member sets/moves/removes it, every
+  // member sees the version and anchor, outsiders get 404.
+  type NameplateView = { id: string; nameplate: { updatedAt: string; position: [number, number] } | null };
+  const nameplateOf = async (actor: typeof vic) =>
+    ((await actor.api.request("GET", "/groups")).groups as NameplateView[]).find((group) => group.id === groupId)?.nameplate;
+  assert.equal(await nameplateOf(ursula), null);
+  const plateUpload = await fetch(`${API_BASE}/groups/${groupId}/nameplate`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${vic.token}`, "Content-Type": "image/png" },
+    body: pictureBytes,
+  });
+  assert.equal(plateUpload.status, 200);
+  assert.deepEqual((await nameplateOf(ursula))?.position, [50, 50]);
+  await ursula.api.request("PUT", `/groups/${groupId}/nameplate/position`, { x: 20, y: 140 });
+  assert.deepEqual((await nameplateOf(vic))?.position, [20, 100]);
+  const plateRead = await fetch(`${API_BASE}/groups/${groupId}/nameplate`, { headers: { Authorization: `Bearer ${ursula.token}` } });
+  assert.deepEqual(new Uint8Array(await plateRead.arrayBuffer()), pictureBytes);
+  const plateAgain = await fetch(`${API_BASE}/groups/${groupId}/nameplate`, {
+    headers: { Authorization: `Bearer ${ursula.token}`, "If-None-Match": plateRead.headers.get("etag")! },
+  });
+  assert.equal(plateAgain.status, 304);
+
+  for (const [method, path, body] of [
+    ["GET", "nameplate", undefined],
+    ["PUT", "nameplate", pictureBytes],
+    ["PUT", "nameplate/position", JSON.stringify({ x: 1, y: 1 })],
+    ["DELETE", "nameplate", undefined],
+  ] as const) {
+    const outsider = await fetch(`${API_BASE}/groups/${groupId}/${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${wren.token}`, "Content-Type": typeof body === "string" ? "application/json" : "image/png" },
+      body,
+    });
+    assert.equal(outsider.status, 404, `outsider ${method} ${path}`);
+  }
+
+  await vic.api.request("DELETE", `/groups/${groupId}/nameplate`);
+  assert.equal(await nameplateOf(ursula), null);
 });
 
 test("presence: online means a live event stream, visible to friends only", async () => {
