@@ -30,6 +30,7 @@ import {
 import { arrayBufferToBase64 } from "./b64.ts";
 import { guardRender } from "./pointer-guard.ts";
 import { stripImageMetadata } from "./image-metadata.ts";
+import { eyeSlashIcon } from "./icons.ts";
 import {
   activeCallKey,
   buildAudioSettings,
@@ -7556,8 +7557,8 @@ async function renderMain(): Promise<void> {
 
       const hideButton = el(
         "button",
-        { class: "ghost home-card-hide", title: "Hide from Home (handy while screen sharing)" },
-        "🙈"
+        { class: "ghost home-card-hide", title: "Hide from Home (handy while screen sharing)", "aria-label": "Hide from Home" },
+        eyeSlashIcon(15)
       );
       hideButton.addEventListener("click", (event) => {
         event.stopPropagation();
@@ -7986,7 +7987,9 @@ async function renderMain(): Promise<void> {
         const placeholder = el(
           "button",
           { class: "attachment-audio-placeholder", type: "button" },
-          pointer.spoiler ? "🙈 Spoiler audio — click to load" : `▶ Play ${pointer.name} (${formatFileSize(pointer.size)})`
+          ...(pointer.spoiler
+            ? [eyeSlashIcon(15), "Spoiler audio — click to load"]
+            : [`▶ Play ${pointer.name} (${formatFileSize(pointer.size)})`])
         );
 
         placeholder.addEventListener("click", () => {
@@ -8023,7 +8026,7 @@ async function renderMain(): Promise<void> {
         const placeholder = el(
           "button",
           { class: "attachment-video-placeholder", type: "button" },
-          pointer.spoiler ? `🙈 Spoiler video — click to load` : `▶ Play video (${formatFileSize(pointer.size)})`
+          ...(pointer.spoiler ? [eyeSlashIcon(16), "Spoiler video — click to load"] : [`▶ Play video (${formatFileSize(pointer.size)})`])
         );
 
         placeholder.addEventListener("click", () => {
@@ -8837,7 +8840,8 @@ async function renderMain(): Promise<void> {
       const spoilerToggle = el(
         "button",
         { class: `ghost chip-spoiler${staged.spoiler ? " active" : ""}`, title: staged.spoiler ? "Sending as spoiler — click to unmark" : "Mark as spoiler (blurred until clicked)" },
-        staged.spoiler ? "🙈 spoiler" : "🙈"
+        eyeSlashIcon(14),
+        ...(staged.spoiler ? ["Spoiler"] : [])
       );
       spoilerToggle.addEventListener("click", () => {
         staged.spoiler = !staged.spoiler;

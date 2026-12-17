@@ -1,5 +1,6 @@
 import { LocalAudioTrack, RemoteAudioTrack, Room, RoomEvent, ScreenSharePresets, Track } from "livekit-client";
 import { guardRender } from "./pointer-guard.ts";
+import { hiddenScreenIcon } from "./icons.ts";
 
 // Voice calls through the LiveKit SFU. This module owns all call state and
 // renders its own DOM subtree: speaking indicators and track changes update
@@ -1751,41 +1752,6 @@ function noAudioHint(): string {
   return "You are sharing without audio — for sound, share a tab (or entire screen on Windows) and tick the share-audio checkbox at the bottom of the picker";
 }
 
-// Icon for "hide this stream": a monitor with an X through the screen.
-// Drawn in the text colour, so it follows the theme and hover state.
-function hiddenScreenIcon(): SVGSVGElement {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("width", "16");
-  svg.setAttribute("height", "16");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "2");
-  svg.setAttribute("stroke-linecap", "round");
-  svg.setAttribute("stroke-linejoin", "round");
-  svg.setAttribute("aria-hidden", "true");
-  svg.classList.add("hidden-screen-icon");
-
-  const parts: Array<[string, Record<string, string>]> = [
-    ["rect", { x: "2.5", y: "3.5", width: "19", height: "13", rx: "2" }], // screen
-    ["path", { d: "M8 20.5h8M12 16.5v4" }], // stand
-    ["path", { d: "M9 7.5l6 5M15 7.5l-6 5" }], // the X
-  ];
-
-  for (const [tag, attributes] of parts) {
-    const shape = document.createElementNS(ns, tag);
-
-    for (const [name, value] of Object.entries(attributes)) {
-      shape.setAttribute(name, value);
-    }
-
-    svg.append(shape);
-  }
-
-  return svg;
-}
-
 // The share's sound arrives as a separate ScreenShareAudio track; the slider
 // drives RemoteAudioTrack.setVolume so the level applies no matter which
 // hidden element plays it. Mounted once per panel (a rebuilt slider would
@@ -1900,7 +1866,7 @@ function syncShareSlot(): void {
         ownShareHidden = false;
         syncShareSlot();
       });
-      hiddenRowEntries.push(el("span", "hidden-share-chip", "\ud83d\ude48 your preview hidden", showOwn));
+      hiddenRowEntries.push(el("span", "hidden-share-chip", hiddenScreenIcon(14), "your preview hidden", showOwn));
     } else {
       ownShareHidden = false; // share ended while collapsed
     }

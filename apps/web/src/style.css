@@ -4192,3 +4192,32 @@ body[data-shell="rail"] .typing-line {
   flex: none;
   display: block;
 }
+
+/* Line icons (icons.ts) sit inline with any text beside them. */
+.line-icon {
+  flex: none;
+  display: inline-block;
+  vertical-align: -0.2em;
+}
+
+.home-card-hide,
+.chip-spoiler {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.home-card-hide {
+  padding: 3px 5px;
+}
+
+.attachment-video-placeholder:has(.eye-slash-icon),
+.attachment-audio-placeholder:has(.eye-slash-icon) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.attachment-video-placeholder:has(.eye-slash-icon) {
+  justify-content: center;
+}
