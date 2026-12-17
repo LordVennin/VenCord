@@ -2234,7 +2234,12 @@ export async function buildAudioSettings(): Promise<HTMLElement> {
   const optionBox = (head: Node, description?: string, ...extra: Node[]): HTMLElement =>
     el("div", "call-option-box", head, ...(description ? [el("div", "meta call-option-desc", description)] : []), ...extra);
   const section = (title: string, ...boxes: Node[]): HTMLElement =>
-    el("div", "call-settings-section", el("div", "call-settings-title", title), ...boxes);
+    el(
+      "div",
+      `call-settings-section call-settings-${title.toLowerCase().replace(/[^a-z]+/g, "-")}`,
+      el("div", "call-settings-title", title),
+      ...boxes
+    );
   const deviceBoxes: HTMLElement[] = [];
   const streamingBoxes: HTMLElement[] = [];
 
