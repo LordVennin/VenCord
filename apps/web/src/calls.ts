@@ -471,6 +471,10 @@ let monitorAudioTrack: MediaStreamTrack | null = null;
 
 type DesktopMarker = {
   platform?: string;
+  // Whether auto gain may move the OS microphone volume (enabled: the saved
+  // choice; applied: what this launch is running with).
+  agcSystemVolume?: () => Promise<{ enabled: boolean; applied: boolean }>;
+  setAgcSystemVolume?: (enabled: boolean) => Promise<{ enabled: boolean; applied: boolean }>;
   systemAudioStatus?: () => Promise<{
     state: string;
     detail: string;
@@ -2224,6 +2228,15 @@ function syncShareSlot(): void {
 export async function buildAudioSettings(): Promise<HTMLElement> {
   const room = active?.room ?? null;
   const row = el("div", "call-devices");
+  // Every option sits in its own box, with a line saying what it does;
+  // boxes are grouped under headings (Devices, Microphone, Streaming,
+  // Push to talk).
+  const optionBox = (head: Node, description?: string, ...extra: Node[]): HTMLElement =>
+    el("div", "call-option-box", head, ...(description ? [el("div", "meta call-option-desc", description)] : []), ...extra);
+  const section = (title: string, ...boxes: Node[]): HTMLElement =>
+    el("div", "call-settings-section", el("div", "call-settings-title", title), ...boxes);
+  const deviceBoxes: HTMLElement[] = [];
+  const streamingBoxes: HTMLElement[] = [];
 
   const addSelect = async (kind: MediaDeviceKind, label: string, storageKey: string) => {
     let allDevices: MediaDeviceInfo[];
@@ -2262,7 +2275,7 @@ export async function buildAudioSettings(): Promise<HTMLElement> {
       });
     });
 
-    row.append(el("label", "call-device", el("span", "meta", label), select));
+    deviceBoxes.push(optionBox(el("label", "call-device", el("span", "call-option-name", label), select)));
   };
 
   await addSelect("audioinput", "Microphone", MIC_DEVICE_KEY);
@@ -2284,12 +2297,17 @@ export async function buildAudioSettings(): Promise<HTMLElement> {
   }
 
   qualitySelect.addEventListener("change", () => rememberDevice(SHARE_QUALITY_KEY, qualitySelect.value));
-  row.append(el("label", "call-device", el("span", "meta", "Share quality"), qualitySelect));
+  streamingBoxes.push(
+    optionBox(
+      el("label", "call-device", el("span", "call-option-name", "Stream quality"), qualitySelect),
+      "Applies to the next stream you start. 720p uses half the bandwidth."
+    )
+  );
 
   // Mic processing: the browser DSP toggles restart the mic with new
   // constraints; the gate is our own worklet with a live threshold slider.
   const proc = micProcSettings();
-  const procRow = el("div", "call-micproc");
+  const marker = desktopMarker();
 
   const gateSlider = document.createElement("input");
   gateSlider.type = "range";
@@ -2309,7 +2327,42 @@ export async function buildAudioSettings(): Promise<HTMLElement> {
     }
   });
 
-  const addToggle = (label: string, key: "ns" | "ec" | "agc" | "gate") => {
+  // Auto gain's sub-option (desktop app): whether it may also move the
+  // computer's own microphone volume. Off by default; the shell decides at
+  // launch, so a change applies after a restart.
+  let agcSystemBox: HTMLElement | null = null;
+  let agcSystemInput: HTMLInputElement | null = null;
+
+  if (marker?.agcSystemVolume && marker.setAgcSystemVolume) {
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.className = "agc-system-volume";
+    const note = el("div", "meta call-option-desc agc-system-note");
+    const describeSystem = (enabled: boolean, applied: boolean) => {
+      note.textContent =
+        (enabled
+          ? "On: auto gain may also turn your computer's microphone volume up or down, which can leave you very quiet in later calls."
+          : "Off (recommended): auto gain only evens out your voice inside Venpoint and never touches your computer's microphone volume.") +
+        (enabled !== applied ? " Restart Venpoint to apply." : "");
+    };
+    void marker.agcSystemVolume().then(({ enabled, applied }) => {
+      input.checked = enabled;
+      describeSystem(enabled, applied);
+      input.addEventListener("change", () => {
+        void marker.setAgcSystemVolume!(input.checked).then((next) => describeSystem(next.enabled, next.applied));
+      });
+    });
+    agcSystemInput = input;
+    agcSystemBox = el(
+      "div",
+      "call-option-sub",
+      el("label", "call-micproc-toggle", input, el("span", "call-option-name", "Let auto gain change my computer's microphone volume")),
+      note
+    );
+  }
+
+  const procBoxes: HTMLElement[] = [];
+  const addToggle = (label: string, key: "ns" | "ec" | "agc" | "gate", description: string, ...extra: Node[]) => {
     const box = document.createElement("input");
     box.type = "checkbox";
     box.checked = proc[key];
@@ -2320,23 +2373,40 @@ export async function buildAudioSettings(): Promise<HTMLElement> {
         gateSlider.disabled = !box.checked;
       }
 
+      if (key === "agc" && agcSystemInput) {
+        agcSystemInput.disabled = !box.checked;
+      }
+
       if (active) {
         void applyMicProcessing(active.room);
       }
     });
-    procRow.append(el("label", "call-micproc-toggle", box, el("span", "meta", label)));
+    procBoxes.push(optionBox(el("label", "call-micproc-toggle", box, el("span", "call-option-name", label)), description, ...extra));
   };
 
-  addToggle("Noise suppression", "ns");
-  addToggle("Echo cancel", "ec");
-  addToggle("Auto gain", "agc");
-  addToggle("Noise gate", "gate");
-  procRow.append(el("label", "call-micproc-toggle", el("span", "meta", "Gate threshold"), gateSlider));
-  row.append(procRow);
+  if (agcSystemInput) {
+    agcSystemInput.disabled = !proc.agc;
+  }
+
+  addToggle(
+    "Auto gain",
+    "agc",
+    marker
+      ? "Evens out your voice so you are neither too quiet nor too loud."
+      : "Evens out your voice so you are neither too quiet nor too loud. In a web browser it may also change your computer's microphone volume; the desktop app can prevent that.",
+    ...(agcSystemBox ? [agcSystemBox] : [])
+  );
+  addToggle("Noise suppression", "ns", "Filters out background noise. It can make your voice very quiet; leave it off unless you need it.");
+  addToggle("Echo cancellation", "ec", "Stops others hearing themselves when you use speakers instead of headphones.");
+  addToggle(
+    "Noise gate",
+    "gate",
+    "Mutes your mic below a set loudness, so breathing and keyboard noise stay out.",
+    el("label", "call-micproc-toggle call-gate-threshold", el("span", "meta", "Threshold"), gateSlider)
+  );
 
   // Linux desktop: the share-audio capture sink is opt-out for people whose
   // routing must not be touched (mixer interfaces with per-app channels).
-  const marker = desktopMarker();
 
   if (desktopPlatform() === "linux" && marker?.setSystemAudioMode) {
     const captureBox = document.createElement("input");
@@ -2351,17 +2421,11 @@ export async function buildAudioSettings(): Promise<HTMLElement> {
     captureBox.addEventListener("change", () => {
       void marker.setSystemAudioMode?.(captureBox.checked ? "auto" : "off");
     });
-    row.append(
-      el(
-        "div",
-        "call-capture-mode",
-        el("label", "call-micproc-toggle", captureBox, el("span", "meta", "Capture system audio for streams")),
-        el(
-          "div",
-          "meta",
-          "While you stream, Venpoint makes a capture sink your default output so your friends hear your game. " +
-            "Turn this off if you route apps to specific channels of an audio interface — your routing is then never touched (streams go out without system audio)."
-        )
+    streamingBoxes.push(
+      optionBox(
+        el("label", "call-micproc-toggle", captureBox, el("span", "call-option-name", "Capture system audio for streams")),
+        "While you stream, Venpoint makes a capture sink your default output so your friends hear your game. " +
+          "Turn this off if you route apps to specific channels of an audio interface — your routing is then never touched (streams go out without system audio)."
       )
     );
   }
@@ -2389,7 +2453,7 @@ export async function buildAudioSettings(): Promise<HTMLElement> {
         }
       })();
     });
-    row.append(el("div", "call-diag", diagButton, diagStatus));
+    streamingBoxes.push(optionBox(el("div", "call-diag", diagButton, diagStatus), "For troubleshooting stream audio: copies a report to paste to whoever is helping."));
   }
 
   // Push to talk.
@@ -2457,12 +2521,17 @@ export async function buildAudioSettings(): Promise<HTMLElement> {
   });
 
   pttRow.append(
-    el("label", "call-micproc-toggle", pttBox, el("span", "meta", "Push to talk")),
+    el("label", "call-micproc-toggle", pttBox, el("span", "call-option-name", "Push to talk")),
     keyButton,
     clearButton,
     pttStatus
   );
-  row.append(pttRow);
+  row.append(
+    ...(deviceBoxes.length > 0 ? [section("Devices", ...deviceBoxes)] : []),
+    section("Microphone", ...procBoxes),
+    section("Streaming", ...streamingBoxes),
+    section("Push to talk", optionBox(pttRow, "Your mic only sends while you hold the key."))
+  );
   describe();
   return row;
 }

@@ -40,6 +40,9 @@ contextBridge.exposeInMainWorld("venpointDesktop", Object.freeze({
   showWindow: () => ipcRenderer.send("shell:show"),
   trayStatus: () => ipcRenderer.invoke("tray:get"),
   setCloseToTray: (enabled) => ipcRenderer.invoke("tray:set-close-to-tray", Boolean(enabled)),
+  // Whether auto gain may move the computer's microphone volume.
+  agcSystemVolume: () => ipcRenderer.invoke("mic:get-agc-system"),
+  setAgcSystemVolume: (enabled) => ipcRenderer.invoke("mic:set-agc-system", Boolean(enabled)),
   setCallActive: (active) => ipcRenderer.invoke("shell:call-active", Boolean(active)),
   setSystemAudioMode: (mode) => ipcRenderer.invoke("system-audio:set-mode", String(mode)),
   // Global push-to-talk: configure the key; receive down/up from the hook.

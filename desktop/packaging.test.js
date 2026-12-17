@@ -84,6 +84,7 @@ test("main.js keeps its load-bearing definitions", () => {
     "function showMainWindow(",
     "requestSingleInstanceLock(",
     'app.on("before-quit"',
+    "WebRtcAllowInputVolumeAdjustment",
   ]) {
     assert.ok(main.includes(needle), `main.js lost ${needle}`);
   }

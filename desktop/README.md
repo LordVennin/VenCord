@@ -33,6 +33,15 @@ On a Wayland session (the default on KDE Plasma) apps cannot position their
 own windows, so the popup lands wherever the compositor puts it — often
 under the mouse pointer. Use system notifications there.
 
+## Microphone volume and auto gain
+
+Auto gain evens out your voice. In the desktop app it does that inside
+Venpoint only: it is not allowed to move the computer's own microphone
+volume, which it otherwise turns down on loud moments (game audio, a stream
+starting) and doesn't always restore, leaving people very quiet in calls.
+Settings → Audio & calls → Auto gain → "Let auto gain change my computer's
+microphone volume" allows it again; the change applies after a restart.
+
 ## Tray (closing keeps it running)
 
 Closing the window hides Venpoint to the system tray: messages keep syncing

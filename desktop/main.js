@@ -63,6 +63,17 @@ if (process.platform === "win32") {
   disabledFeatures.push("WebRtcAllowWgcWindowCapturer");
 }
 
+// Auto gain (the call's mic leveller) may also move the OS microphone
+// volume; it turns it down on loud moments (game audio, a stream starting)
+// and doesn't always bring it back, leaving people very quiet in calls.
+// Unless the user allows it in Settings, the leveller only works inside the
+// app. Decided at launch, so a change applies after a restart.
+const agcSystemVolumeAtLaunch = readShellSettings().agcSystemVolume === "on";
+
+if (!agcSystemVolumeAtLaunch) {
+  disabledFeatures.push("WebRtcAllowInputVolumeAdjustment");
+}
+
 app.commandLine.appendSwitch("disable-features", disabledFeatures.join(","));
 
 // Chromium throttles renderers it considers hidden (tabbed-out, covered by a
@@ -1382,6 +1393,19 @@ ipcMain.on("shell:show", (event) => {
   if (mainWindow && event.sender === mainWindow.webContents) {
     showMainWindow();
   }
+});
+
+ipcMain.handle("mic:get-agc-system", () => ({
+  enabled: readShellSettings().agcSystemVolume === "on",
+  applied: agcSystemVolumeAtLaunch,
+}));
+
+ipcMain.handle("mic:set-agc-system", (event, enabled) => {
+  if (mainWindow && event.sender === mainWindow.webContents) {
+    writeShellSettings({ agcSystemVolume: enabled ? "on" : "off" });
+  }
+
+  return { enabled: readShellSettings().agcSystemVolume === "on", applied: agcSystemVolumeAtLaunch };
 });
 
 ipcMain.handle("tray:get", () => ({ closeToTray: closeToTrayEnabled(), trayLikelyVisible: trayLikelyVisible(), hasTray: Boolean(tray) }));

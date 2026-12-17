@@ -3967,3 +3967,97 @@ body[data-shell="rail"] .typing-line {
 .repositionable img {
   pointer-events: none;
 }
+
+/* ---------------------------------------------------------------------------
+   Audio settings (in-call 🎧 panel and Settings → Audio & calls): options
+   grouped under headings, each in its own box with a line of explanation.
+--------------------------------------------------------------------------- */
+.call-devices {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.call-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.call-settings-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.call-option-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel-raised);
+  border: 1px solid var(--edge);
+}
+
+.call-option-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.call-option-desc {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.call-option-box .call-device {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.call-option-box .call-device select {
+  max-width: 100%;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+/* A sub-option belongs to the box above it: indented, with a rule. */
+.call-option-sub {
+  margin-top: 4px;
+  padding: 8px 0 0 12px;
+  border-top: 1px solid var(--edge);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.call-option-sub input:disabled + .call-option-name {
+  opacity: 0.5;
+}
+
+.call-gate-threshold {
+  margin-top: 2px;
+}
+
+.call-option-box .call-ptt {
+  margin-top: 0;
+}
+
+.call-option-box .call-diag {
+  margin-top: 0;
+}
+
+/* The general input rule (full width, padded) would stretch these
+   checkboxes across the box, away from their names. */
+.call-micproc-toggle input[type="checkbox"] {
+  width: auto;
+  flex: none;
+  padding: 0;
+  margin: 0;
+}
