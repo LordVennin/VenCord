@@ -4221,3 +4221,21 @@ body[data-shell="rail"] .typing-line {
 .attachment-video-placeholder:has(.eye-slash-icon) {
   justify-content: center;
 }
+
+/* Chat right-click menu: a thin line between options. */
+.conversation-menu {
+  gap: 0;
+}
+
+.conversation-menu > button {
+  border-radius: 0;
+  padding: 7px 10px;
+}
+
+.conversation-menu > button + button {
+  border-top: 1px solid var(--edge);
+}
+
+.conversation-menu > .menu-title {
+  padding-bottom: 6px;
+}

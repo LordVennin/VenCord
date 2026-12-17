@@ -1013,6 +1013,16 @@ function openConversationMenu(peer: ApiUser, x: number, y: number): void {
     item("🔊 Notification sound…", () => openChatSoundDialog(peer)),
     item("🖼 Wallpaper…", () => openChatWallpaperDialog(peer)),
     ...(group ? [item("🏷 Nameplate…", () => openGroupNameplateDialog(peer))] : []),
+    // Clears the messages but keeps the chat in the list (Delete chat below
+    // also removes it from the list).
+    item("🧹 Clear message history", async () => {
+      if (!window.confirm(`Delete your copy of the messages with ${peer.displayName} on this device? The chat stays in your list. ${group ? "Other members" : `${peer.displayName}`} and your other devices keep their copies.`)) {
+        return;
+      }
+
+      await store?.deleteValue(`history:${key}`);
+      void renderMain();
+    }),
     item(
       group ? "🗑 Hide group chat" : "🗑 Delete chat",
       async () => {
@@ -7265,7 +7275,7 @@ async function renderMain(): Promise<void> {
           el(
             "div",
             { class: "meta" },
-            "Messages live only on your devices (that's the E2EE deal), so deleting them here is per-device and permanent. Each conversation also has a 🗑 in its header."
+            "Messages live only on your devices (that's the E2EE deal), so deleting them here is per-device and permanent. To clear one conversation, right-click it in the chat list and choose Clear message history."
           ),
         ],
       },
@@ -8562,22 +8572,7 @@ async function renderMain(): Promise<void> {
           return pinsButton;
         })(),
         muteButton,
-        verifyButton,
-        (() => {
-          const clearButton = el(
-            "button",
-            { class: "ghost chat-clear", title: "Delete this conversation's messages from this device" },
-            "🗑"
-          );
-          clearButton.addEventListener("click", () => {
-            if (!window.confirm("Delete your local copy of this conversation's messages? Other devices and the other person keep theirs.")) {
-              return;
-            }
-
-            void store?.deleteValue(`history:${activePeer!.username}`).then(() => renderMain());
-          });
-          return clearButton;
-        })()
+        verifyButton
       )
     );
 
