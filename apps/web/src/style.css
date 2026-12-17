@@ -4168,3 +4168,27 @@ body[data-shell="rail"] .typing-line {
     grid-column: auto;
   }
 }
+
+/* "Hide" on a stream: a boxed button with the monitor-crossed-out icon,
+   so it reads as a control even over a busy video. */
+.share-view-btn.share-hide-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  font-size: 13px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--panel) 85%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text) 30%, transparent);
+  border-radius: 6px;
+}
+
+.share-view-btn.share-hide-btn:hover {
+  background: var(--panel-raised);
+  border-color: color-mix(in srgb, var(--text) 55%, transparent);
+}
+
+.hidden-screen-icon {
+  flex: none;
+  display: block;
+}
