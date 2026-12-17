@@ -2231,8 +2231,17 @@ export async function buildAudioSettings(): Promise<HTMLElement> {
   // Every option sits in its own box, with a line saying what it does;
   // boxes are grouped under headings (Devices, Microphone, Streaming,
   // Push to talk).
-  const optionBox = (head: Node, description?: string, ...extra: Node[]): HTMLElement =>
-    el("div", "call-option-box", head, ...(description ? [el("div", "meta call-option-desc", description)] : []), ...extra);
+  // The compact 🎧 panel hides the explanation lines; they stay available
+  // as the box's tooltip.
+  const optionBox = (head: Node, description?: string, ...extra: Node[]): HTMLElement => {
+    const box = el("div", "call-option-box", head, ...(description ? [el("div", "meta call-option-desc", description)] : []), ...extra);
+
+    if (description) {
+      box.title = description;
+    }
+
+    return box;
+  };
   const section = (title: string, ...boxes: Node[]): HTMLElement =>
     el(
       "div",
@@ -2349,6 +2358,8 @@ export async function buildAudioSettings(): Promise<HTMLElement> {
           ? "On: auto gain may also turn your computer's microphone volume up or down, which can leave you very quiet in later calls."
           : "Off (recommended): auto gain only evens out your voice inside Venpoint and never touches your computer's microphone volume.") +
         (enabled !== applied ? " Restart Venpoint to apply." : "");
+      // Shown even in the compact panel while a restart is pending.
+      note.classList.toggle("needs-restart", enabled !== applied);
     };
     void marker.agcSystemVolume().then(({ enabled, applied }) => {
       input.checked = enabled;
