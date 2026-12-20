@@ -8378,7 +8378,27 @@ async function renderMain(): Promise<void> {
       document.querySelector(".attachment-tray")?.remove();
     };
 
-    sendButton.addEventListener("click", () => submit());
+    // Tapping Send must not take focus from the message box: on a phone that
+    // closes the keyboard after every message. The button never takes focus
+    // (its click still fires), and if the box was being typed in it keeps
+    // focus — re-applied inside the tap, where phones allow the keyboard to
+    // stay.
+    let typingWhenPressed = false;
+    const keepComposerFocus = (event: Event) => {
+      typingWhenPressed = document.activeElement === input;
+      event.preventDefault();
+    };
+    sendButton.addEventListener("pointerdown", keepComposerFocus);
+    sendButton.addEventListener("mousedown", keepComposerFocus);
+    sendButton.addEventListener("click", () => {
+      submit();
+
+      if (typingWhenPressed && document.activeElement !== input) {
+        input.focus({ preventScroll: true });
+      }
+
+      typingWhenPressed = false;
+    });
     input.addEventListener("keydown", (event) => {
       // Enter sends; Shift+Enter inserts a line break (the textarea's
       // default). An IME still composing owns Enter until it commits.
