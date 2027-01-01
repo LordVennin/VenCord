@@ -1939,7 +1939,9 @@ async function prepareProfileImage(
 
   if (isAnimatedImage(file.type, raw)) {
     if (raw.byteLength > capBytes) {
-      throw new Error(`Animated ${what}s can't be shrunk without losing the animation — keep them under ${formatFileSize(capBytes)}.`);
+      throw new Error(
+        `Animated ${what}s can't be shrunk without losing the animation — keep them under ${formatFileSize(capBytes)} (that one is ${formatFileSize(raw.byteLength)}).`
+      );
     }
 
     return new Blob([raw], { type: file.type });
@@ -5038,6 +5040,20 @@ let stagedAttachments: StagedAttachment[] = [];
 // constantly during a chat), and a message written only into the old
 // error element vanished before anyone — on a phone, everyone — saw it.
 let composerNotice = "";
+
+// The group members panel's message line (name/picture errors, "Uploading…").
+// Module state for the same reason as composerNotice: the panel is rebuilt
+// on every redraw — returning from the file picker triggers one — and a
+// message written only into the old element vanished before anyone saw it.
+let groupPanelNotice: { groupId: string; text: string } | null = null;
+
+function showGroupNotice(groupId: string, text: string): void {
+  groupPanelNotice = text ? { groupId, text } : null;
+
+  for (const line of document.querySelectorAll(".group-identity-status")) {
+    line.textContent = text;
+  }
+}
 
 // What the outbound queue is doing with a file right now, for the progress
 // bar above the composer. Module state for the same reason as the notice;
@@ -8730,16 +8746,21 @@ async function renderMain(): Promise<void> {
       // Group identity is communal: any member can rename or re-picture it.
       const renameInput = el("input", { placeholder: "group name" });
       renameInput.value = activeGroup.name;
-      const renameStatus = el("span", { class: "meta" });
+      const groupId = activeGroup.id;
+      const renameStatus = el(
+        "span",
+        { class: "meta group-identity-status" },
+        groupPanelNotice?.groupId === groupId ? groupPanelNotice.text : ""
+      );
       const renameButton = el("button", { class: "ghost" }, "Rename");
       renameButton.addEventListener("click", () => {
-        renameStatus.textContent = "";
+        showGroupNotice(groupId, "");
         void api
-          .renameGroup(activeGroup.id, renameInput.value.trim())
+          .renameGroup(groupId, renameInput.value.trim())
           .then(() => refreshGroups())
           .then(() => renderMain())
           .catch((error) => {
-            renameStatus.textContent = error instanceof Error ? error.message : "Rename failed.";
+            showGroupNotice(groupId, error instanceof Error ? error.message : "Rename failed.");
           });
       });
 
@@ -8756,26 +8777,29 @@ async function renderMain(): Promise<void> {
 
         // Same path as personal pictures: an animated GIF (or animated WebP)
         // is kept as it is, since redrawing it would keep only the first frame.
+        showGroupNotice(groupId, "Uploading picture…");
         void prepareProfileImage(file, resizeAvatar, 256 * 1024, "group picture")
-          .then((blob) => api.setGroupAvatar(activeGroup.id, blob))
+          .then((blob) => api.setGroupAvatar(groupId, blob))
           .then(() => {
-            invalidateAvatar(activeGroup ? groupKeyFor(activeGroup.id) : "");
+            showGroupNotice(groupId, "");
+            invalidateAvatar(groupKeyFor(groupId));
             return renderMain();
           })
           .catch((error) => {
-            renameStatus.textContent = error instanceof Error ? error.message : "Picture upload failed.";
+            showGroupNotice(groupId, error instanceof Error ? error.message : "Picture upload failed.");
           });
       });
       const pictureRemove = el("button", { class: "ghost" }, "Remove picture");
       pictureRemove.addEventListener("click", () => {
         void api
-          .deleteGroupAvatar(activeGroup.id)
+          .deleteGroupAvatar(groupId)
           .then(() => {
-            invalidateAvatar(activeGroup ? groupKeyFor(activeGroup.id) : "");
+            showGroupNotice(groupId, "");
+            invalidateAvatar(groupKeyFor(groupId));
             return renderMain();
           })
           .catch((error) => {
-            renameStatus.textContent = error instanceof Error ? error.message : "Could not remove the picture.";
+            showGroupNotice(groupId, error instanceof Error ? error.message : "Could not remove the picture.");
           });
       });
       const identityRow = el(
