@@ -3256,8 +3256,30 @@ function canvasBlurSupported(): boolean {
   return Boolean(context && typeof context.filter === "string");
 }
 
+// Whether a wallpaper moves (GIF, or WebP with animation frames). Checked
+// once per picture.
+const animatedWallpapers = new WeakMap<Blob, boolean>();
+
+async function wallpaperIsAnimated(wallpaper: ChatWallpaper): Promise<boolean> {
+  let known = animatedWallpapers.get(wallpaper.blob);
+
+  if (known === undefined) {
+    const head = await wallpaper.blob.slice(0, 64).arrayBuffer().catch(() => new ArrayBuffer(0));
+    known = isAnimatedImage(wallpaper.blob.type, head);
+    animatedWallpapers.set(wallpaper.blob, known);
+  }
+
+  return known;
+}
+
 async function ensureWallpaperBlur(wallpaper: ChatWallpaper): Promise<void> {
   const amount = wallpaper.options.blur;
+
+  // A blurred copy would be a single still frame: an animated wallpaper
+  // always shows as it is (the dialog greys out Blur for it).
+  if (await wallpaperIsAnimated(wallpaper)) {
+    return;
+  }
 
   if (wallpaper.blurred && wallpaper.blurred.amount !== amount) {
     URL.revokeObjectURL(wallpaper.blurred.url);
@@ -3369,6 +3391,20 @@ async function chatWallpaper(key: string): Promise<ChatWallpaper | null> {
 const WALLPAPER_MAX_BYTES = 2 * 1024 * 1024;
 
 async function prepareWallpaper(file: File): Promise<Blob> {
+  // Animated GIF/WebP is kept as it is: redrawing it would keep only the
+  // first frame, so it can't be shrunk, only size-checked.
+  const raw = await file.arrayBuffer();
+
+  if (isAnimatedImage(file.type, raw)) {
+    if (raw.byteLength > WALLPAPER_MAX_BYTES) {
+      throw new Error(
+        `Animated wallpapers can't be shrunk without losing the animation — keep them under ${formatFileSize(WALLPAPER_MAX_BYTES)} (that one is ${formatFileSize(raw.byteLength)}).`
+      );
+    }
+
+    return new Blob([raw], { type: file.type });
+  }
+
   let bitmap: ImageBitmap;
 
   try {
@@ -3616,6 +3652,7 @@ function openChatWallpaperDialog(peer: ApiUser): void {
       el("option", { value: "tile" }, "Tile")
     ) as HTMLSelectElement;
     const blurRow = el("label", { class: "meta chat-wallpaper-option" }, "Blur", blurSlider);
+    const blurNote = el("div", { class: "meta chat-wallpaper-blur-note", hidden: "" }, "Blur isn't available for animated wallpapers.");
     blurRow.hidden = !canvasBlurSupported();
     const preview = el("div", { class: "chat-wallpaper-preview" });
     const controls = [dimSlider, fadeSlider, blurSlider, fitSelect];
@@ -3653,6 +3690,9 @@ function openChatWallpaperDialog(peer: ApiUser): void {
         control.disabled = !wallpaper;
       }
 
+      const animated = wallpaper ? await wallpaperIsAnimated(wallpaper) : false;
+      blurSlider.disabled = !wallpaper || animated;
+      blurNote.hidden = !animated;
       paint(wallpaper);
     };
     const failed = (fallback: string) => (error: unknown) => {
@@ -3700,6 +3740,7 @@ function openChatWallpaperDialog(peer: ApiUser): void {
       el("label", { class: "meta chat-wallpaper-option" }, "Darken", dimSlider),
       el("label", { class: "meta chat-wallpaper-option" }, "Fade edges", fadeSlider),
       blurRow,
+      blurNote,
       el("label", { class: "meta chat-wallpaper-option" }, "Layout", fitSelect),
       status,
       el(

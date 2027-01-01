@@ -1914,6 +1914,19 @@ test("group identity: any member renames and re-pictures; outsiders get 404", as
     body: pictureBytes,
   });
   assert.equal(wallpaperUpload.status, 200);
+  // Animated wallpapers (GIF) are accepted as they are.
+  const gifWallpaper = await fetch(`${API_BASE}/groups/${groupId}/wallpaper`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${vic.token}`, "Content-Type": "image/gif" },
+    body: new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0]),
+  });
+  assert.equal(gifWallpaper.status, 200);
+  const backToPng = await fetch(`${API_BASE}/groups/${groupId}/wallpaper`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${vic.token}`, "Content-Type": "image/png" },
+    body: pictureBytes,
+  });
+  assert.equal(backToPng.status, 200);
   await vic.api.request("PUT", `/groups/${groupId}/wallpaper/options`, { dim: 500, fade: 35, blur: -3, fit: "url(evil)" });
   assert.deepEqual((await wallpaperOf(ursula))?.options, { dim: 90, fade: 35, blur: 0, fit: "cover" });
   const wallpaperRead = await fetch(`${API_BASE}/groups/${groupId}/wallpaper`, {

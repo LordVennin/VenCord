@@ -4239,3 +4239,7 @@ body[data-shell="rail"] .typing-line {
 .conversation-menu > .menu-title {
   padding-bottom: 6px;
 }
+
+.chat-wallpaper-blur-note[hidden] {
+  display: none;
+}

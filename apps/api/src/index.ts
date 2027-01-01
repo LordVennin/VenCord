@@ -268,7 +268,7 @@ const MAX_BANNER_BYTES = 1024 * 1024;
 const MAX_NAMEPLATE_BYTES = 512 * 1024;
 const MAX_WALLPAPER_BYTES = 2 * 1024 * 1024;
 const WALLPAPER_UPLOADS_PER_HOUR = envLimit("RATE_LIMIT_WALLPAPER_UPLOADS_PER_HOUR", 20);
-const WALLPAPER_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+const WALLPAPER_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const MAX_BIO_LENGTH = 400;
 const MAX_PROFILE_FIELDS = 4;
 const MAX_FIELD_LABEL_LENGTH = 24;
@@ -1852,7 +1852,7 @@ route("PUT", "/groups/:groupId/wallpaper", async ({ req, res, params }) => {
   const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
 
   if (!WALLPAPER_MIME_TYPES.has(mimeType)) {
-    throw new HttpError(400, "UNSUPPORTED_WALLPAPER_TYPE", "Wallpapers must be PNG, JPEG, or WebP.");
+    throw new HttpError(400, "UNSUPPORTED_WALLPAPER_TYPE", "Wallpapers must be PNG, JPEG, WebP or GIF.");
   }
 
   const bytes = await readRawBody(req, MAX_WALLPAPER_BYTES);
