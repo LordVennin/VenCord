@@ -8713,7 +8713,9 @@ async function renderMain(): Promise<void> {
           return;
         }
 
-        void resizeAvatar(file)
+        // Same path as personal pictures: an animated GIF (or animated WebP)
+        // is kept as it is, since redrawing it would keep only the first frame.
+        void prepareProfileImage(file, resizeAvatar, 256 * 1024, "group picture")
           .then((blob) => api.setGroupAvatar(activeGroup.id, blob))
           .then(() => {
             invalidateAvatar(activeGroup ? groupKeyFor(activeGroup.id) : "");

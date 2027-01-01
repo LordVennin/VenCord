@@ -1272,7 +1272,7 @@ route("PUT", "/users/me/banner", async ({ req, res }) => {
   const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
 
   if (!AVATAR_MIME_TYPES.has(mimeType)) {
-    throw new HttpError(400, "UNSUPPORTED_BANNER_TYPE", "Banners must be PNG, JPEG, or WebP.");
+    throw new HttpError(400, "UNSUPPORTED_BANNER_TYPE", "Banners must be PNG, JPEG, WebP or GIF.");
   }
 
   const bytes = await readRawBody(req, MAX_BANNER_BYTES);
@@ -1453,7 +1453,7 @@ route("PUT", "/users/me/avatar", async ({ req, res }) => {
   const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
 
   if (!AVATAR_MIME_TYPES.has(mimeType)) {
-    throw new HttpError(400, "UNSUPPORTED_AVATAR_TYPE", "Avatars must be PNG, JPEG, or WebP.");
+    throw new HttpError(400, "UNSUPPORTED_AVATAR_TYPE", "Pictures must be PNG, JPEG, WebP or GIF.");
   }
 
   const bytes = await readRawBody(req, MAX_AVATAR_BYTES);
@@ -1774,7 +1774,7 @@ route("PUT", "/groups/:groupId/avatar", async ({ req, res, params }) => {
   const mimeType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
 
   if (!AVATAR_MIME_TYPES.has(mimeType)) {
-    throw new HttpError(400, "UNSUPPORTED_AVATAR_TYPE", "Avatars must be PNG, JPEG, or WebP.");
+    throw new HttpError(400, "UNSUPPORTED_AVATAR_TYPE", "Pictures must be PNG, JPEG, WebP or GIF.");
   }
 
   const bytes = await readRawBody(req, MAX_AVATAR_BYTES);
